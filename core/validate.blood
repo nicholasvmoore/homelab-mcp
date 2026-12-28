@@ -113,9 +113,14 @@ priv fn redact_prefix(s: str, prefix_lower: str) -> (str, bool) {
             .Some(idx) => {
                 out.push_str(s[pos..idx])
                 out.push_str(s[idx..(idx + plen)])
+                let cur = idx + plen
+                // Preserve leading whitespace/opening quotes/backslashes around the secret value.
+                while cur < n && (s.byte(cur) == ' ' || s.byte(cur) == '"' || s.byte(cur) == '\'' || s.byte(cur) == '\\') {
+                    out.push_byte(s.byte(cur))
+                    cur += 1
+                }
                 out.push_str("[REDACTED]")
                 changed = true
-                let cur = idx + plen
                 while cur < n && is_token_byte(s.byte(cur)) {
                     cur += 1
                 }
@@ -136,12 +141,13 @@ pub fn sanitize_output(raw: str, max_bytes: u64) -> SanitizedOutput {
     let (s2, r2) = redact_prefix(s1, "pveapitoken=")
     let (s3, r3) = redact_prefix(s2, "basic ")
     let (s4, r4) = redact_prefix(s3, "token=")
-    let redacted = r1 || r2 || r3 || r4
-    if s4.len() <= max_bytes {
-        SanitizedOutput { text: move s4, truncated: false, redacted }
+    let (s5, r5) = redact_prefix(s4, "\"token\":")
+    let redacted = r1 || r2 || r3 || r4 || r5
+    if s5.len() <= max_bytes {
+        SanitizedOutput { text: move s5, truncated: false, redacted }
     } else {
-        let cut = s4.floor_char_boundary(max_bytes)
-        let clipped = s4[0..cut].clone()
+        let cut = s5.floor_char_boundary(max_bytes)
+        let clipped = s5[0..cut].clone()
         SanitizedOutput { text: move clipped, truncated: true, redacted }
     }
 }

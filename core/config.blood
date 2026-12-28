@@ -190,6 +190,9 @@ pub fn validate_config(cfg: ObsConfig) -> () fails { ConfigError } {
     }
     for i in 0..cfg.upstreams.len() {
         validate_ident(cfg.upstreams[i].name)?
+        if cfg.upstreams[i].name.contains("__") {
+            fail .InvalidName
+        }
         if cfg.upstreams[i].command.is_empty()
             || cfg.upstreams[i].command.len() > 512
             || has_control_char(cfg.upstreams[i].command)
@@ -199,7 +202,7 @@ pub fn validate_config(cfg: ObsConfig) -> () fails { ConfigError } {
         if cfg.upstreams[i].description.len() > 256 || has_control_char(cfg.upstreams[i].description) {
             fail .InvalidName
         }
-        if cfg.upstreams[i].timeout_s < 1 || cfg.upstreams[i].timeout_s > 60 {
+        if cfg.upstreams[i].timeout_s < 1 || cfg.upstreams[i].timeout_s > 20 {
             fail .InvalidBounds
         }
         for k in 0..cfg.upstreams[i].args.len() {
@@ -209,6 +212,9 @@ pub fn validate_config(cfg: ObsConfig) -> () fails { ConfigError } {
         }
         for k in 0..cfg.upstreams[i].allowed_tools.len() {
             validate_ident(cfg.upstreams[i].allowed_tools[k])?
+            if cfg.upstreams[i].allowed_tools[k].contains("__") {
+                fail .InvalidName
+            }
             for m in 0..k {
                 if cfg.upstreams[i].allowed_tools[m] == cfg.upstreams[i].allowed_tools[k] {
                     fail .DuplicateName
