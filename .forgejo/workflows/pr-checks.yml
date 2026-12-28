@@ -31,6 +31,7 @@ jobs:
           set -euo pipefail
           export PATH="$HOME/.blood/bin:/usr/local/bin:$PATH"
           if command -v blood >/dev/null 2>&1; then
+            blood pkg fetch --frozen
             blood test
             blood check
           else
@@ -68,7 +69,8 @@ jobs:
           fi
           echo "::add-mask::$WEBHOOK_URL"
           PAYLOAD="$(python3 -c 'import json, os; print(json.dumps({"action":"synchronized","role":"reviewer","number":int(os.environ["PR_NUMBER"]),"repository":{"full_name":os.environ["GITHUB_REPOSITORY"]},"pull_request":{"number":int(os.environ["PR_NUMBER"]),"title":os.environ.get("PR_TITLE",""),"html_url":os.environ.get("PR_URL",""),"base":{"ref":os.environ.get("BASE_REF","master")},"head":{"sha":os.environ.get("HEAD_SHA","")}}}))')"
-          curl -fsS -X POST -H 'Content-Type: application/json' -H "Idempotency-Key: homelab-mcp-review-${PR_NUMBER}-${HEAD_SHA}" -d "$PAYLOAD" "$WEBHOOK_URL" >/dev/null
+          HTTP_CODE="$(curl -fsS -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -H "Idempotency-Key: homelab-mcp-review-${PR_NUMBER}-${HEAD_SHA}" -d "$PAYLOAD" "$WEBHOOK_URL")"
+          echo "Triggered T3 Code PR reviewer webhook (status=${HTTP_CODE}, fallback=${USING_FALLBACK})"
 
   security-audit:
     name: Security Reviewer
@@ -123,4 +125,5 @@ jobs:
           fi
           echo "::add-mask::$WEBHOOK_URL"
           PAYLOAD="$(python3 -c 'import json, os; print(json.dumps({"action":"synchronized","role":"security-reviewer","number":int(os.environ["PR_NUMBER"]),"repository":{"full_name":os.environ["GITHUB_REPOSITORY"]},"pull_request":{"number":int(os.environ["PR_NUMBER"]),"title":os.environ.get("PR_TITLE",""),"html_url":os.environ.get("PR_URL",""),"base":{"ref":os.environ.get("BASE_REF","master")},"head":{"sha":os.environ.get("HEAD_SHA","")}}}))')"
-          curl -fsS -X POST -H 'Content-Type: application/json' -H "Idempotency-Key: homelab-mcp-sec-${PR_NUMBER}-${HEAD_SHA}" -d "$PAYLOAD" "$WEBHOOK_URL" >/dev/null
+          HTTP_CODE="$(curl -fsS -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -H "Idempotency-Key: homelab-mcp-sec-${PR_NUMBER}-${HEAD_SHA}" -d "$PAYLOAD" "$WEBHOOK_URL")"
+          echo "Triggered T3 Security Reviewer webhook (status=${HTTP_CODE})"
