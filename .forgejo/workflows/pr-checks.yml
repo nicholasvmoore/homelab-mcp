@@ -59,7 +59,9 @@ jobs:
           fi
           USING_FALLBACK=0
           if [ -n "${LOCAL_HEALTH_URL:-}" ] && [ -n "${FALLBACK_WEBHOOK_URL:-}" ]; then
-            if ! curl -fsS --max-time 5 "$LOCAL_HEALTH_URL" | grep -q '"status":"ok"'; then
+            if HEALTH_BODY="$(curl -fsS --max-time 5 "$LOCAL_HEALTH_URL")" && [[ "$HEALTH_BODY" == *'"status":"ok"'* ]]; then
+              :
+            else
               echo "Primary reviewer health check failed; selecting fallback reviewer webhook"
               WEBHOOK_URL="$FALLBACK_WEBHOOK_URL"
               USING_FALLBACK=1
@@ -70,7 +72,7 @@ jobs:
           fi
           echo "::add-mask::$WEBHOOK_URL"
           PAYLOAD="$(python3 -c 'import json, os; print(json.dumps({"action":"synchronized","role":"reviewer","number":int(os.environ["PR_NUMBER"]),"repository":{"full_name":os.environ["GITHUB_REPOSITORY"]},"pull_request":{"number":int(os.environ["PR_NUMBER"]),"title":os.environ.get("PR_TITLE",""),"html_url":os.environ.get("PR_URL",""),"base":{"ref":os.environ.get("BASE_REF","master")},"head":{"sha":os.environ.get("HEAD_SHA","")}}}))')"
-          HTTP_CODE="$(curl -fsS -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -H "Idempotency-Key: homelab-mcp-review-${PR_NUMBER}-${HEAD_SHA}" -d "$PAYLOAD" "$WEBHOOK_URL")"
+          HTTP_CODE="$(curl -fsS --max-time 15 -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -H "Idempotency-Key: homelab-mcp-review-${PR_NUMBER}-${HEAD_SHA}" -d "$PAYLOAD" "$WEBHOOK_URL")"
           echo "Triggered T3 Code PR reviewer webhook (status=${HTTP_CODE}, fallback=${USING_FALLBACK})"
 
   security-audit:
@@ -126,5 +128,5 @@ jobs:
           fi
           echo "::add-mask::$WEBHOOK_URL"
           PAYLOAD="$(python3 -c 'import json, os; print(json.dumps({"action":"synchronized","role":"security-reviewer","number":int(os.environ["PR_NUMBER"]),"repository":{"full_name":os.environ["GITHUB_REPOSITORY"]},"pull_request":{"number":int(os.environ["PR_NUMBER"]),"title":os.environ.get("PR_TITLE",""),"html_url":os.environ.get("PR_URL",""),"base":{"ref":os.environ.get("BASE_REF","master")},"head":{"sha":os.environ.get("HEAD_SHA","")}}}))')"
-          HTTP_CODE="$(curl -fsS -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -H "Idempotency-Key: homelab-mcp-sec-${PR_NUMBER}-${HEAD_SHA}" -d "$PAYLOAD" "$WEBHOOK_URL")"
+          HTTP_CODE="$(curl -fsS --max-time 15 -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -H "Idempotency-Key: homelab-mcp-sec-${PR_NUMBER}-${HEAD_SHA}" -d "$PAYLOAD" "$WEBHOOK_URL")"
           echo "Triggered T3 Security Reviewer webhook (status=${HTTP_CODE})"
