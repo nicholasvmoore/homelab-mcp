@@ -14,7 +14,17 @@ jobs:
     runs-on: homelab-deploy
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout PR head
+        shell: bash
+        env:
+          SERVER_URL: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          git clone --no-checkout --depth 1 "${SERVER_URL}/${REPO}.git" .
+          git fetch --depth 1 origin "refs/pull/${PR_NUMBER}/head"
+          git checkout --detach FETCH_HEAD
       - name: Run Blood proofs and typecheck
         shell: bash
         run: |
@@ -50,7 +60,17 @@ jobs:
     runs-on: homelab-deploy
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout PR head
+        shell: bash
+        env:
+          SERVER_URL: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          git clone --no-checkout --depth 1 "${SERVER_URL}/${REPO}.git" .
+          git fetch --depth 1 origin "refs/pull/${PR_NUMBER}/head"
+          git checkout --detach FETCH_HEAD
       - name: Static security & public sanitation gate
         shell: bash
         run: |
