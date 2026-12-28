@@ -40,6 +40,7 @@ jobs:
         shell: bash
         env:
           WEBHOOK_URL: ${{ secrets.T3_REVIEW_WEBHOOK_URL }}
+          WEBHOOK_HOST: ${{ vars.T3_WEBHOOK_HOST }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_URL: ${{ github.event.pull_request.html_url }}
@@ -50,6 +51,9 @@ jobs:
           if [ -z "${WEBHOOK_URL:-}" ]; then
             echo "T3_REVIEW_WEBHOOK_URL not set; configure repo secret to enable automated code reviewer webhook."
             exit 0
+          fi
+          if [ -n "${WEBHOOK_HOST:-}" ]; then
+            WEBHOOK_URL="$(python3 -c 'import os, urllib.parse; u=urllib.parse.urlsplit(os.environ["WEBHOOK_URL"]); h=os.environ["WEBHOOK_HOST"]; netloc=h if not u.port else f"{h}:{u.port}"; print(urllib.parse.urlunsplit((u.scheme, netloc, u.path, u.query, u.fragment)))')"
           fi
           echo "::add-mask::$WEBHOOK_URL"
           PAYLOAD="$(python3 -c 'import json, os; print(json.dumps({"action":"synchronized","role":"reviewer","number":int(os.environ["PR_NUMBER"]),"repository":{"full_name":os.environ["GITHUB_REPOSITORY"]},"pull_request":{"number":int(os.environ["PR_NUMBER"]),"title":os.environ.get("PR_TITLE",""),"html_url":os.environ.get("PR_URL",""),"base":{"ref":os.environ.get("BASE_REF","master")},"head":{"sha":os.environ.get("HEAD_SHA","")}}}))')"
@@ -83,7 +87,7 @@ jobs:
             exit 1
           fi
           # 3. Verify no private IPs or secrets leaked
-          if git grep -IEn 'BEGIN.*PRIVATE KEY|192\.168\.|100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.' -- ':!.agents/rules/*' ':!.opencode/*' ':!.forgejo/*'; then
+          if git --no-pager grep -IEn 'BEGIN.*PRIVATE KEY|192\.168\.|100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.' -- ':!.agents/rules/*' ':!.opencode/*' ':!.forgejo/*'; then
             echo "::error::Potential private IP or secret key found in public repo"
             exit 1
           fi
@@ -91,6 +95,7 @@ jobs:
         shell: bash
         env:
           WEBHOOK_URL: ${{ secrets.T3_SECURITY_REVIEW_WEBHOOK_URL }}
+          WEBHOOK_HOST: ${{ vars.T3_WEBHOOK_HOST }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_URL: ${{ github.event.pull_request.html_url }}
@@ -101,6 +106,9 @@ jobs:
           if [ -z "${WEBHOOK_URL:-}" ]; then
             echo "T3_SECURITY_REVIEW_WEBHOOK_URL not set; configure repo secret to enable automated security reviewer webhook."
             exit 0
+          fi
+          if [ -n "${WEBHOOK_HOST:-}" ]; then
+            WEBHOOK_URL="$(python3 -c 'import os, urllib.parse; u=urllib.parse.urlsplit(os.environ["WEBHOOK_URL"]); h=os.environ["WEBHOOK_HOST"]; netloc=h if not u.port else f"{h}:{u.port}"; print(urllib.parse.urlunsplit((u.scheme, netloc, u.path, u.query, u.fragment)))')"
           fi
           echo "::add-mask::$WEBHOOK_URL"
           PAYLOAD="$(python3 -c 'import json, os; print(json.dumps({"action":"synchronized","role":"security-reviewer","number":int(os.environ["PR_NUMBER"]),"repository":{"full_name":os.environ["GITHUB_REPOSITORY"]},"pull_request":{"number":int(os.environ["PR_NUMBER"]),"title":os.environ.get("PR_TITLE",""),"html_url":os.environ.get("PR_URL",""),"base":{"ref":os.environ.get("BASE_REF","master")},"head":{"sha":os.environ.get("HEAD_SHA","")}}}))')"
