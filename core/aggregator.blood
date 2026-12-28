@@ -139,6 +139,24 @@ pub fn extract_mcp_call_response(stdout: str) -> Option<str> {
     .None
 }
 
+priv fn mcp_response_error_text(line: str) -> Option<str> {
+    let val = match try std.json.decode<std.json.Value>(line) {
+        .Ok(v) => move v
+        .Err(_) => return .None
+    }
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "error" {
+                    return .Some(std.json.encode(values[i]))
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
 pub fn handle_upstream_call(cfg: ObsConfig, full_name: str, args_json: str) -> mcp.Tool.Result needs { UpstreamRunner } {
     let .Some((upstream_name, tool_name)) = split_upstream_tool(full_name) else {
         return mcp.Tool.Result.error("unknown tool: $full_name")
@@ -156,6 +174,10 @@ pub fn handle_upstream_call(cfg: ObsConfig, full_name: str, args_json: str) -> m
     let raw = match try UpstreamRunner.call_tool(u.command.clone(), u.args.clone(), u.timeout_s, tool_name, valid_args) {
         .Ok(out) => move out
         .Err(ProbeError { message }) => return mcp.Tool.Result.error("upstream $upstream_name failed: $message")
+    }
+    if mcp_response_error_text(raw) is .Some(err_json) {
+        let clean_err = sanitize_output(err_json, cfg.max_output_bytes)
+        return mcp.Tool.Result.error("upstream $upstream_name returned JSON-RPC error: ${clean_err.text}")
     }
     let clean = sanitize_output(raw, cfg.max_output_bytes)
     mcp.Tool.Result.text(std.json.encode(clean))

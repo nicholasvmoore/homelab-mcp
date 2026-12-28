@@ -160,6 +160,30 @@ layer UpstreamRunner.FakeHealthy: UpstreamRunner {
     }
 }
 
+layer UpstreamRunner.FakeJsonRpcError: UpstreamRunner {
+    fn call_tool(
+        _command: str,
+        _args: Vec<str>,
+        _timeout_s: u64,
+        _tool_name: str,
+        _args_json: str,
+    ) -> str fails { ProbeError } {
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"boom Bearer err_secret\"}}"
+    }
+}
+
+layer UpstreamRunner.FakeFailing: UpstreamRunner {
+    fn call_tool(
+        _command: str,
+        _args: Vec<str>,
+        _timeout_s: u64,
+        _tool_name: str,
+        _args_json: str,
+    ) -> str fails { ProbeError } {
+        fail ProbeError { message: "timeout" }
+    }
+}
+
 priv fn result_text(r: mcp.Tool.Result) -> str {
     if r.content.is_empty() { return "" }
     match r.content[0] {
@@ -341,10 +365,43 @@ test "proof: extract_mcp_call_response parses top-level jsonrpc id 2 and rejects
 }
 
 test "proof: sanitize_output redacts quoted, escaped, double-spaced, and JSON token values" {
-    let s1 = sanitize_output("token=\"quoted_secret_1\"", 256)
-    assert s1.redacted && !s1.text.contains("quoted_secret_1")
+    let s1 = sanitize_output("token=\"secret with space\"", 256)
+    assert s1.redacted && !s1.text.contains("secret") && !s1.text.contains("with space")
     let s2 = sanitize_output("Bearer  \"spaced_secret_2\"", 256)
     assert s2.redacted && !s2.text.contains("spaced_secret_2")
     let s3 = sanitize_output("{\"token\":\"json_secret_3\"}", 256)
     assert s3.redacted && !s3.text.contains("json_secret_3")
+    let s4 = sanitize_output("{\"token\" : \"spaced_key_secret\"}", 256)
+    assert s4.redacted && !s4.text.contains("spaced_key_secret")
+    let s5 = sanitize_output("{\\\"token\\\":\\\"wire escaped secret\\\"}", 256)
+    assert s5.redacted && !s5.text.contains("wire escaped secret")
+    let s6 = sanitize_output("{\"access_token\":\"acc_secret\",\"refresh_token\":\"ref_secret\"}", 256)
+    assert s6.redacted && !s6.text.contains("acc_secret") && !s6.text.contains("ref_secret")
+}
+
+test "proof: aggregator fails closed on upstream JSON-RPC error and ProbeError" {
+    let cfg = ObsConfig {
+        upstreams: [
+            UpstreamConfig {
+                name: "forgejo",
+                description: "Read-only Forgejo MCP",
+                command: "/usr/local/bin/forgejo-mcp-rs",
+                args: ["--read-only"],
+                allowed_tools: ["list_prs"],
+                timeout_s: 20,
+            },
+        ],
+    }
+    provide { ProbeRunner.FakeHealthy, UpstreamRunner.FakeJsonRpcError } {
+        let r = dispatch_raw(cfg, "forgejo__list_prs", r#"{}"#)
+        assert r.status == .Error
+        let t = result_text(r)
+        assert !t.contains("err_secret")
+        assert t.contains("[REDACTED]")
+    }
+    provide { ProbeRunner.FakeHealthy, UpstreamRunner.FakeFailing } {
+        let r = dispatch_raw(cfg, "forgejo__list_prs", r#"{}"#)
+        assert r.status == .Error
+        assert result_text(r).contains("timeout")
+    }
 }
