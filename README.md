@@ -10,11 +10,12 @@ A modular, strictly **read-only** Model Context Protocol (MCP) server for homela
   - `proxmox_inventory` — Read-only Proxmox VE `resources`, `storage`, and `zpools` inspection.
   - `run_probe` — Executes server-side allowlisted read-only SSH probes with optional `expect_contains` assertions.
   - `tailnet_status` — Local `tailscale status --json` summary.
+  - **Stdio MCP aggregator (`upstreams` config):** Proxies allowlisted read-only tools from external stdio MCP servers (Go, Rust, TypeScript, Python, or Blood) as dynamic `<upstream>__<tool>` entries with per-upstream timeouts (`1..=20s`), strict single-line JSON object argument validation, fail-closed JSON-RPC error handling, bounded output, and secret redaction.
 - **Security by construction:**
   - `core` package declares `caps: []` (compiler-enforced sans-I/O).
   - Zero listening sockets (stdio MCP only) and zero unaudited TLS (delegates SSH/TLS to system `ssh`/`curl`/`dig`).
   - Hardened SSH (`-n -T`, `StrictHostKeyChecking=yes`, `ClearAllForwardings=yes`, `ForwardAgent=no`, `ForwardX11=no`, `PermitLocalCommand=no`).
-  - Strict JSON schemas (`@std.Json(deny_unknown_fields)`), RFC 1123 hostname validation, strict URL validation + RFC 3986 percent-encoding for remote queries, 20s subprocess timeouts, bounded output sizes, and case-insensitive secret redaction (`bearer `, `pveapitoken=`, `basic `, `token=`).
+  - Strict JSON schemas (`@std.Json(deny_unknown_fields)`), RFC 1123 hostname validation, strict URL validation + RFC 3986 percent-encoding for remote queries, 20s subprocess timeouts, bounded output sizes, and case-insensitive secret redaction (`bearer `, `pveapitoken=`, `basic `, `token=`, and JSON keys `token`, `access_token`, `refresh_token` including wire-escaped JSON).
   - Keep `config.json` `0600` outside agent-writable workspaces and prefer dedicated low-privilege monitoring SSH accounts.
   - **Pre-alpha note:** Blood `0.0.24` and its `mcp` packages are pre-alpha; review before deploying in sensitive environments.
 

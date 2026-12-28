@@ -34,6 +34,17 @@ pub struct NamedProbeConfig {
 
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
+pub struct UpstreamConfig {
+    pub name: str
+    pub description: str = ""
+    pub command: str
+    pub args: Vec<str> = []
+    pub allowed_tools: Vec<str> = []
+    pub timeout_s: u64 = 20
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct ObsConfig {
     pub server_name: str = "homelab-obs-mcp"
     pub max_output_bytes: u64 = 65_536
@@ -41,6 +52,7 @@ pub struct ObsConfig {
     pub prometheus: Vec<PrometheusConfig> = []
     pub proxmox: Vec<ProxmoxConfig> = []
     pub probes: Vec<NamedProbeConfig> = []
+    pub upstreams: Vec<UpstreamConfig> = []
     pub tailscale_enabled: bool = false
 }
 
@@ -174,6 +186,43 @@ pub fn validate_config(cfg: ObsConfig) -> () fails { ConfigError } {
         }
         for j in 0..i {
             if cfg.probes[j].name == cfg.probes[i].name { fail .DuplicateName }
+        }
+    }
+    for i in 0..cfg.upstreams.len() {
+        validate_ident(cfg.upstreams[i].name)?
+        if cfg.upstreams[i].name.contains("__") {
+            fail .InvalidName
+        }
+        if cfg.upstreams[i].command.is_empty()
+            || cfg.upstreams[i].command.len() > 512
+            || has_control_char(cfg.upstreams[i].command)
+        {
+            fail .EmptyCommand
+        }
+        if cfg.upstreams[i].description.len() > 256 || has_control_char(cfg.upstreams[i].description) {
+            fail .InvalidName
+        }
+        if cfg.upstreams[i].timeout_s < 1 || cfg.upstreams[i].timeout_s > 20 {
+            fail .InvalidBounds
+        }
+        for k in 0..cfg.upstreams[i].args.len() {
+            if cfg.upstreams[i].args[k].len() > 512 || has_control_char(cfg.upstreams[i].args[k]) {
+                fail .InvalidName
+            }
+        }
+        for k in 0..cfg.upstreams[i].allowed_tools.len() {
+            validate_ident(cfg.upstreams[i].allowed_tools[k])?
+            if cfg.upstreams[i].allowed_tools[k].contains("__") {
+                fail .InvalidName
+            }
+            for m in 0..k {
+                if cfg.upstreams[i].allowed_tools[m] == cfg.upstreams[i].allowed_tools[k] {
+                    fail .DuplicateName
+                }
+            }
+        }
+        for j in 0..i {
+            if cfg.upstreams[j].name == cfg.upstreams[i].name { fail .DuplicateName }
         }
     }
 }
