@@ -31,7 +31,8 @@ jobs:
           set -euo pipefail
           export PATH="$HOME/.blood/bin:/usr/local/bin:$PATH"
           if command -v blood >/dev/null 2>&1; then
-            blood pkg fetch --frozen
+            blood pkg fetch
+            git diff --exit-code package.lock
             blood test
             blood check
           else
