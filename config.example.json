@@ -1,0 +1,31 @@
+{
+  "server_name": "homelab-obs-mcp",
+  "max_output_bytes": 65536,
+  "resolvers": [
+    { "name": "lan_dns", "ip": "192.0.2.1" },
+    { "name": "quad9", "ip": "9.9.9.9" }
+  ],
+  "prometheus": [
+    {
+      "name": "primary",
+      "ssh_target": "ops@192.0.2.10",
+      "url": "http://127.0.0.1:9090"
+    }
+  ],
+  "proxmox": [
+    {
+      "name": "pve1",
+      "ssh_target": "monitor@192.0.2.20"
+    }
+  ],
+  "probes": [
+    {
+      "name": "site_a_route",
+      "description": "Verify site-to-site route on gateway A",
+      "ssh_target": "monitor@192.0.2.1",
+      "command": "ip route get 198.51.100.10",
+      "expect_contains": "via 192.0.2.4"
+    }
+  ],
+  "tailscale_enabled": true
+}

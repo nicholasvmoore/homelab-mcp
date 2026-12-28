@@ -1,0 +1,217 @@
+namespace homelab_obs_core
+
+@derive(Copy, Eq, Show)
+pub enum ValidationError {
+    Empty
+    TooLong
+    ControlChar
+    InvalidHostname
+    InvalidBounds
+}
+
+pub fn validate_hostname(name: str) -> str fails { ValidationError } {
+    let n = name.len()
+    if n == 0 { fail .Empty }
+    if n > 253 { fail .TooLong }
+    if name.byte(0) == '-' || name.byte(0) == '.' { fail .InvalidHostname }
+    if name.byte(n - 1) == '-' || name.byte(n - 1) == '.' { fail .InvalidHostname }
+
+    let prev_dot = false
+    let prev_hyphen = false
+    let label_len: u64 = 0
+    for i in 0..n {
+        let b = name.byte(i)
+        let is_alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if b == '.' {
+            if prev_dot || prev_hyphen || label_len == 0 { fail .InvalidHostname }
+            prev_dot = true
+            prev_hyphen = false
+            label_len = 0
+        } else if b == '-' {
+            if prev_dot || label_len == 0 { fail .InvalidHostname }
+            label_len += 1
+            if label_len > 63 { fail .InvalidHostname }
+            prev_dot = false
+            prev_hyphen = true
+        } else if is_alnum {
+            label_len += 1
+            if label_len > 63 { fail .InvalidHostname }
+            prev_dot = false
+            prev_hyphen = false
+        } else {
+            fail .InvalidHostname
+        }
+    }
+    name.clone()
+}
+
+pub fn validate_query(q: str, max_len: u64) -> str fails { ValidationError } {
+    let n = q.len()
+    if n == 0 { fail .Empty }
+    if n > max_len { fail .TooLong }
+    for i in 0..n {
+        let b = q.byte(i)
+        if b == 0 || b == '\r' || b == '\n' {
+            fail .ControlChar
+        }
+    }
+    q.clone()
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SanitizedOutput {
+    pub text: str
+    pub truncated: bool
+    pub redacted: bool
+}
+
+priv fn is_token_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+        || b == '='
+        || b == '+'
+        || b == '/'
+        || b == ':'
+        || b == '!'
+        || b == '@'
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn find_ci_from(haystack: str, needle_lower: str, start: u64) -> Option<u64> {
+    let n = haystack.len()
+    let m = needle_lower.len()
+    if m == 0 || start + m > n { return .None }
+    let limit = n - m
+    for i in start..=limit {
+        let matched = true
+        for j in 0..m {
+            if ascii_lower_byte(haystack.byte(i + j)) != needle_lower.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched { return .Some(i) }
+    }
+    .None
+}
+
+priv fn redact_prefix(s: str, prefix_lower: str) -> (str, bool) {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let n = s.len()
+    let plen = prefix_lower.len()
+    let changed = false
+    while pos < n {
+        match find_ci_from(s, prefix_lower, pos) {
+            .Some(idx) => {
+                out.push_str(s[pos..idx])
+                out.push_str(s[idx..(idx + plen)])
+                out.push_str("[REDACTED]")
+                changed = true
+                let cur = idx + plen
+                while cur < n && is_token_byte(s.byte(cur)) {
+                    cur += 1
+                }
+                pos = cur
+            }
+            .None => {
+                out.push_str(s[pos..n])
+                pos = n
+            }
+        }
+    }
+    let text = out.to_str() ?? ""
+    (move text, changed)
+}
+
+pub fn sanitize_output(raw: str, max_bytes: u64) -> SanitizedOutput {
+    let (s1, r1) = redact_prefix(raw, "bearer ")
+    let (s2, r2) = redact_prefix(s1, "pveapitoken=")
+    let (s3, r3) = redact_prefix(s2, "basic ")
+    let (s4, r4) = redact_prefix(s3, "token=")
+    let redacted = r1 || r2 || r3 || r4
+    if s4.len() <= max_bytes {
+        SanitizedOutput { text: move s4, truncated: false, redacted }
+    } else {
+        let cut = s4.floor_char_boundary(max_bytes)
+        let clipped = s4[0..cut].clone()
+        SanitizedOutput { text: move clipped, truncated: true, redacted }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DigSummary {
+    pub rcode: str
+    pub answer_count: u64
+    pub answers: Vec<str>
+}
+
+pub fn parse_dig_output(raw: str) -> DigSummary {
+    let rcode = "UNKNOWN"
+    let answer_count: u64 = 0
+    let answers: Vec<str> = []
+
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed.starts_with(";;") {
+            match try trimmed.find("status: ") {
+                .Ok(idx) => {
+                    let rest = trimmed[(idx + 8)..trimmed.len()]
+                    let end = rest.find(",") ?? rest.len()
+                    rcode = rest[0..end].trim()
+                }
+                .Err(_) => ()
+            }
+            match try trimmed.find("ANSWER: ") {
+                .Ok(idx) => {
+                    let rest = trimmed[(idx + 8)..trimmed.len()]
+                    let end = rest.find(",") ?? rest.len()
+                    answer_count = std.num.parse_u64(rest[0..end].trim()) ?? 0
+                }
+                .Err(_) => ()
+            }
+        } else if !trimmed.starts_with(";") {
+            answers.push(move trimmed)
+        }
+    }
+
+    DigSummary { rcode, answer_count, answers }
+}
+
+priv fn hex_digit(v: u8) -> u8 {
+    if v < 10 { '0' + v } else { 'A' + (v - 10) }
+}
+
+/// RFC 3986 percent-encoding: output contains ONLY [A-Za-z0-9_.~-%],
+/// making it provably safe against shell metacharacter injection.
+pub fn percent_encode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * 3)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let unreserved = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+            || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit(b / 16))
+            out.push_byte(hex_digit(b % 16))
+        }
+    }
+    out.to_str() ?? ""
+}

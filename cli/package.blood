@@ -1,0 +1,10 @@
+Package {
+    name: "homelab_obs_mcp"
+    entry: "homelab_obs_mcp.main"
+    caps: [.Stdio, .Process, .Env, .Fs]
+    deps: [
+        Dep { name: "homelab_obs_core", source: .Path { path: "../core" }, caps: [] }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+}

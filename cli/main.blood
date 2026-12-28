@@ -1,0 +1,129 @@
+namespace homelab_obs_mcp
+
+priv fn run_cmd(prog: str, args: [str]) -> str needs { std.sys.Process } fails { homelab_obs_core.ProbeError } {
+    let cmd = std.sys.command(prog)
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    cmd.timeout_ns = 20_000_000_000
+    try {
+        let o = std.sys.Process.run(cmd)?
+        move o.stdout
+    } catch {
+        std.sys.IoError { kind, .. } => fail homelab_obs_core.ProbeError { message: "$prog io error: $kind" }
+        std.sys.Nonzero { .. } => fail homelab_obs_core.ProbeError { message: "$prog exited non-zero" }
+    }
+}
+
+layer ProbeRunner.Live: homelab_obs_core.ProbeRunner needs { std.sys.Process } {
+    fn prom_query(ssh_target: str, base_url: str, expr: str, timeout_s: u64) -> str fails { homelab_obs_core.ProbeError } {
+        let encoded = homelab_obs_core.percent_encode(expr)
+        let remote = "curl -fsSg -m $timeout_s -- '$base_url/api/v1/query?query=$encoded&timeout=${timeout_s}s'"
+        run_cmd(
+            "/usr/bin/ssh",
+            [
+                "-n", "-T",
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=8",
+                "-o", "StrictHostKeyChecking=yes",
+                "-o", "ClearAllForwardings=yes",
+                "-o", "ForwardAgent=no",
+                "-o", "ForwardX11=no",
+                "-o", "PermitLocalCommand=no",
+                "--",
+                ssh_target.clone(),
+                remote,
+            ],
+        )?
+    }
+
+    fn dns_dig(name: str, resolver_ip: str, rtype: homelab_obs_core.DnsType) -> str fails { homelab_obs_core.ProbeError } {
+        let at_ip = "@$resolver_ip"
+        run_cmd(
+            "/usr/bin/dig",
+            [
+                "+noall",
+                "+comments",
+                "+answer",
+                "+time=5",
+                "+tries=1",
+                at_ip,
+                name.clone(),
+                rtype.as_str(),
+            ],
+        )?
+    }
+
+    fn ssh_exec(ssh_target: str, command: str) -> str fails { homelab_obs_core.ProbeError } {
+        run_cmd(
+            "/usr/bin/ssh",
+            [
+                "-n", "-T",
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=8",
+                "-o", "StrictHostKeyChecking=yes",
+                "-o", "ClearAllForwardings=yes",
+                "-o", "ForwardAgent=no",
+                "-o", "ForwardX11=no",
+                "-o", "PermitLocalCommand=no",
+                "--",
+                ssh_target.clone(),
+                command.clone(),
+            ],
+        )?
+    }
+
+    fn tailscale_status() -> str fails { homelab_obs_core.ProbeError } {
+        run_cmd("/usr/bin/tailscale", ["status"])?
+    }
+}
+
+priv fn load_config() -> homelab_obs_core.ObsConfig needs { std.sys.Env, std.sys.Fs } fails { homelab_obs_core.ProbeError } {
+    let path = match std.sys.Env.var("HOMELAB_OBS_CONFIG") {
+        .Some(p) => move p
+        .None => fail homelab_obs_core.ProbeError { message: "HOMELAB_OBS_CONFIG env var is required" }
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail homelab_obs_core.ProbeError { message: "failed to read config $path: $kind" }
+        std.Malformed { .. } => fail homelab_obs_core.ProbeError { message: "config $path is not valid UTF-8" }
+    }
+    let cfg = match try std.json.decode<homelab_obs_core.ObsConfig>(raw) {
+        .Ok(c) => move c
+        .Err(e) => fail homelab_obs_core.ProbeError { message: "invalid config JSON: ${e.format()}" }
+    }
+    match try homelab_obs_core.validate_config(cfg) {
+        .Ok(_) => move cfg
+        .Err(e) => fail homelab_obs_core.ProbeError { message: "config validation failed: $e" }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    try {
+        let obs_cfg = load_config()?
+        let catalog = homelab_obs_core.build_catalog(obs_cfg)?
+        let cfg = mcp.Session.Config.new(obs_cfg.server_name.clone(), "0.2.0")
+        cfg.max_message_bytes = 262_144
+        let session = mcp.Session.new(move cfg, move catalog)?
+        let runner = mcp.stdio.Runner.new()
+
+        provide { ProbeRunner.Live } {
+            while runner.next(mut session)? is .Some(event) {
+                match move event {
+                    .CallTool(call) => {
+                        let call_id = call.id
+                        let out = homelab_obs_core.dispatch_tool(obs_cfg, call)
+                        let _ = session.reply_tool(call_id, move out)
+                    }
+                    _ => ()
+                }
+            }
+        }
+        0
+    } catch {
+        homelab_obs_core.ProbeError { message } => { std.sys.Stdio.eprintln("homelab-obs-mcp: $message"); 1 }
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("homelab-obs-mcp: $message"); 1 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("homelab-obs-mcp: $message"); 1 }
+    }
+}

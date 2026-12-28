@@ -1,0 +1,300 @@
+namespace homelab_obs_core
+
+pub const MAX_QUERY_BYTES: u64 = 1024
+
+@derive(Eq, Show)
+pub struct ProbeError {
+    pub message: str
+}
+
+pub service ProbeRunner {
+    fn prom_query(ssh_target: str, base_url: str, expr: str, timeout_s: u64) -> str fails { ProbeError }
+    fn dns_dig(name: str, resolver_ip: str, rtype: DnsType) -> str fails { ProbeError }
+    fn ssh_exec(ssh_target: str, command: str) -> str fails { ProbeError }
+    fn tailscale_status() -> str fails { ProbeError }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DnsProbeArgs {
+    pub name: str
+    pub resolver: str
+    pub rtype: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PromQueryArgs {
+    pub expr: str
+    pub instance: Option<str> = .None
+    pub timeout_s: Option<u64> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ProxmoxInventoryArgs {
+    pub scope: str
+    pub node: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RunProbeArgs {
+    pub name: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TailnetStatusArgs {}
+
+@derive(Eq, Show, std.Json)
+pub struct ProbeCheckResult {
+    pub name: str
+    pub ok: bool
+    pub output: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RunProbesResponse {
+    pub all_ok: bool
+    pub results: Vec<ProbeCheckResult>
+}
+
+pub fn build_catalog(cfg: ObsConfig) -> mcp.Catalog fails { mcp.Error } {
+    let ro = mcp.Tool.Annotations {
+        read_only_hint: .Some(true),
+        destructive_hint: .Some(false),
+        idempotent_hint: .Some(true),
+        open_world_hint: .Some(false),
+    }
+
+    let tools: Vec<mcp.Tool> = []
+
+    if !cfg.resolvers.is_empty() {
+        let dns_schema = mcp.Schema.parse(
+            r#"{"type":"object","properties":{"name":{"type":"string","description":"RFC 1123 hostname"},"resolver":{"type":"string","description":"Configured resolver name"},"rtype":{"type":"string","enum":["A","AAAA","CNAME","TXT","PTR"]}},"required":["name","resolver"],"additionalProperties":false}"#,
+        )?
+        tools.push(
+            mcp.Tool.new("dns_probe", "Read-only DNS lookup with explicit RCODE (NOERROR/NXDOMAIN) against configured resolvers.", move dns_schema)
+                .with_annotations(ro.clone()),
+        )
+    }
+
+    if !cfg.prometheus.is_empty() {
+        let prom_schema = mcp.Schema.parse(
+            r#"{"type":"object","properties":{"expr":{"type":"string","description":"PromQL instant query (<=1024 bytes)"},"instance":{"type":"string","description":"Configured Prometheus instance name (optional)"},"timeout_s":{"type":"integer","minimum":1,"maximum":20}},"required":["expr"],"additionalProperties":false}"#,
+        )?
+        tools.push(
+            mcp.Tool.new("prom_query", "Read-only Prometheus instant query against a configured instance.", move prom_schema)
+                .with_annotations(ro.clone()),
+        )
+    }
+
+    if !cfg.probes.is_empty() {
+        let probe_schema = mcp.Schema.parse(
+            r#"{"type":"object","properties":{"name":{"type":"string","description":"Configured read-only probe name (omit to run all)"}},"additionalProperties":false}"#,
+        )?
+        tools.push(
+            mcp.Tool.new("run_probe", "Run one or all configured read-only infrastructure probes.", move probe_schema)
+                .with_annotations(ro.clone()),
+        )
+    }
+
+    if !cfg.proxmox.is_empty() {
+        let pve_schema = mcp.Schema.parse(
+            r#"{"type":"object","properties":{"scope":{"type":"string","enum":["resources","storage","zpools"]},"node":{"type":"string","description":"Configured Proxmox node name (optional)"}},"required":["scope"],"additionalProperties":false}"#,
+        )?
+        tools.push(
+            mcp.Tool.new("proxmox_inventory", "Read-only Proxmox VE inventory (resources, storage, or zpools).", move pve_schema)
+                .with_annotations(ro.clone()),
+        )
+    }
+
+    if cfg.tailscale_enabled {
+        let ts_schema = mcp.Schema.parse(
+            r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        )?
+        tools.push(
+            mcp.Tool.new("tailnet_status", "Read-only local Tailscale status summary.", move ts_schema)
+                .with_annotations(move ro),
+        )
+    }
+
+    mcp.Catalog.new(tools: move tools)?
+}
+
+pub fn dispatch_tool(cfg: ObsConfig, call: mcp.Tool.Call) -> mcp.Tool.Result needs { ProbeRunner } {
+    dispatch_raw(cfg, call.name, call.arguments_raw)
+}
+
+pub fn dispatch_raw(cfg: ObsConfig, name: str, args_json: str) -> mcp.Tool.Result needs { ProbeRunner } {
+    match name {
+        "dns_probe" => handle_dns_probe(cfg, args_json)
+        "prom_query" => handle_prom_query(cfg, args_json)
+        "run_probe" => handle_run_probe(cfg, args_json)
+        "proxmox_inventory" => handle_proxmox_inventory(cfg, args_json)
+        "tailnet_status" => handle_tailnet_status(cfg, args_json)
+        _ => mcp.Tool.Result.error("unknown tool: $name")
+    }
+}
+
+priv fn find_resolver_ip(cfg: ObsConfig, name: str) -> Option<str> {
+    for i in 0..cfg.resolvers.len() {
+        if cfg.resolvers[i].name == name {
+            return .Some(cfg.resolvers[i].ip.clone())
+        }
+    }
+    .None
+}
+
+priv fn handle_dns_probe(cfg: ObsConfig, args_json: str) -> mcp.Tool.Result needs { ProbeRunner } {
+    let args = match try std.json.decode<DnsProbeArgs>(args_json) {
+        .Ok(a) => move a
+        .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}")
+    }
+    let name = match try validate_hostname(args.name) {
+        .Ok(v) => move v
+        .Err(e) => return mcp.Tool.Result.error("invalid hostname: $e")
+    }
+    let .Some(ip) = find_resolver_ip(cfg, args.resolver) else {
+        return mcp.Tool.Result.error("unknown resolver: ${args.resolver}")
+    }
+    let rtype_str = args.rtype ?? "A"
+    let .Some(rtype) = DnsType.parse(rtype_str) else {
+        return mcp.Tool.Result.error("rtype must be one of: A, AAAA, CNAME, TXT, PTR")
+    }
+    let raw = match try ProbeRunner.dns_dig(name, ip, rtype) {
+        .Ok(out) => move out
+        .Err(ProbeError { message }) => return mcp.Tool.Result.error("dns_dig failed: $message")
+    }
+    let clean = sanitize_output(raw, cfg.max_output_bytes)
+    let summary = parse_dig_output(clean.text)
+    mcp.Tool.Result.text(std.json.encode(summary))
+}
+
+priv fn find_prom(cfg: ObsConfig, name: Option<str>) -> Option<(str, str)> {
+    if cfg.prometheus.is_empty() { return .None }
+    match name {
+        .None => .Some((cfg.prometheus[0].ssh_target.clone(), cfg.prometheus[0].url.clone()))
+        .Some(target_name) => {
+            for i in 0..cfg.prometheus.len() {
+                if cfg.prometheus[i].name == target_name {
+                    return .Some((cfg.prometheus[i].ssh_target.clone(), cfg.prometheus[i].url.clone()))
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn handle_prom_query(cfg: ObsConfig, args_json: str) -> mcp.Tool.Result needs { ProbeRunner } {
+    let args = match try std.json.decode<PromQueryArgs>(args_json) {
+        .Ok(a) => move a
+        .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}")
+    }
+    let expr = match try validate_query(args.expr, MAX_QUERY_BYTES) {
+        .Ok(v) => move v
+        .Err(e) => return mcp.Tool.Result.error("invalid query: $e")
+    }
+    let timeout_s = args.timeout_s ?? 15
+    if timeout_s < 1 || timeout_s > 20 {
+        return mcp.Tool.Result.error("timeout_s must be in 1..=20")
+    }
+    let .Some((ssh_target, base_url)) = find_prom(cfg, args.instance) else {
+        return mcp.Tool.Result.error("prometheus instance not configured")
+    }
+    let raw = match try ProbeRunner.prom_query(ssh_target, base_url, expr, timeout_s) {
+        .Ok(out) => move out
+        .Err(ProbeError { message }) => return mcp.Tool.Result.error("prom_query failed: $message")
+    }
+    let clean = sanitize_output(raw, cfg.max_output_bytes)
+    mcp.Tool.Result.text(std.json.encode(clean))
+}
+
+priv fn handle_run_probe(cfg: ObsConfig, args_json: str) -> mcp.Tool.Result needs { ProbeRunner } {
+    let args = match try std.json.decode<RunProbeArgs>(args_json) {
+        .Ok(a) => move a
+        .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}")
+    }
+    let results: Vec<ProbeCheckResult> = []
+    let all_ok = true
+    let matched_any = false
+
+    for i in 0..cfg.probes.len() {
+        let p = cfg.probes[i]
+        let want = match args.name {
+            .None => true
+            .Some(n) => p.name == n
+        }
+        if !want { continue }
+        matched_any = true
+        let (ok, output) = match try ProbeRunner.ssh_exec(p.ssh_target, p.command) {
+            .Ok(s) => {
+                let clean = sanitize_output(s.trim(), 2048).text
+                let passed = match p.expect_contains {
+                    .None => true
+                    .Some(needle) => clean.contains(needle)
+                }
+                (passed, move clean)
+            }
+            .Err(ProbeError { message }) => (false, "ERROR: $message")
+        }
+        if !ok { all_ok = false }
+        results.push(ProbeCheckResult { name: p.name.clone(), ok, output })
+    }
+
+    if !matched_any {
+        return mcp.Tool.Result.error("unknown probe")
+    }
+    mcp.Tool.Result.text(std.json.encode(RunProbesResponse { all_ok, results }))
+}
+
+priv fn find_proxmox(cfg: ObsConfig, name: Option<str>) -> Option<str> {
+    if cfg.proxmox.is_empty() { return .None }
+    match name {
+        .None => .Some(cfg.proxmox[0].ssh_target.clone())
+        .Some(target_name) => {
+            for i in 0..cfg.proxmox.len() {
+                if cfg.proxmox[i].name == target_name {
+                    return .Some(cfg.proxmox[i].ssh_target.clone())
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn handle_proxmox_inventory(cfg: ObsConfig, args_json: str) -> mcp.Tool.Result needs { ProbeRunner } {
+    let args = match try std.json.decode<ProxmoxInventoryArgs>(args_json) {
+        .Ok(a) => move a
+        .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}")
+    }
+    let .Some(scope) = ProxmoxScope.parse(args.scope) else {
+        return mcp.Tool.Result.error("scope must be one of: resources, storage, zpools")
+    }
+    let .Some(ssh_target) = find_proxmox(cfg, args.node) else {
+        return mcp.Tool.Result.error("proxmox node not configured")
+    }
+    let raw = match try ProbeRunner.ssh_exec(ssh_target, scope.remote_cmd()) {
+        .Ok(out) => move out
+        .Err(ProbeError { message }) => return mcp.Tool.Result.error("proxmox_inventory failed: $message")
+    }
+    let clean = sanitize_output(raw, cfg.max_output_bytes)
+    mcp.Tool.Result.text(std.json.encode(clean))
+}
+
+priv fn handle_tailnet_status(cfg: ObsConfig, args_json: str) -> mcp.Tool.Result needs { ProbeRunner } {
+    if !cfg.tailscale_enabled {
+        return mcp.Tool.Result.error("tailnet_status is disabled in config")
+    }
+    let _ = match try std.json.decode<TailnetStatusArgs>(args_json) {
+        .Ok(a) => move a
+        .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}")
+    }
+    let raw = match try ProbeRunner.tailscale_status() {
+        .Ok(out) => move out
+        .Err(ProbeError { message }) => return mcp.Tool.Result.error("tailnet_status failed: $message")
+    }
+    let clean = sanitize_output(raw, cfg.max_output_bytes)
+    mcp.Tool.Result.text(std.json.encode(clean))
+}

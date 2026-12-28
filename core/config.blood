@@ -1,0 +1,233 @@
+namespace homelab_obs_core
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ResolverConfig {
+    pub name: str
+    pub ip: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PrometheusConfig {
+    pub name: str
+    pub ssh_target: str
+    pub url: str = "http://127.0.0.1:9090"
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ProxmoxConfig {
+    pub name: str
+    pub ssh_target: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NamedProbeConfig {
+    pub name: str
+    pub description: str = ""
+    pub ssh_target: str
+    pub command: str
+    pub expect_contains: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ObsConfig {
+    pub server_name: str = "homelab-obs-mcp"
+    pub max_output_bytes: u64 = 65_536
+    pub resolvers: Vec<ResolverConfig> = []
+    pub prometheus: Vec<PrometheusConfig> = []
+    pub proxmox: Vec<ProxmoxConfig> = []
+    pub probes: Vec<NamedProbeConfig> = []
+    pub tailscale_enabled: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConfigError {
+    InvalidName
+    InvalidIp
+    InvalidSshTarget
+    InvalidUrl
+    EmptyCommand
+    DuplicateName
+    InvalidBounds
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+}
+
+pub fn validate_ident(s: str) -> () fails { ConfigError } {
+    if s.is_empty() || s.len() > 64 { fail .InvalidName }
+    if s.byte(0) == '-' { fail .InvalidName }
+    for i in 0..s.len() {
+        if !is_ident_char(s.byte(i)) { fail .InvalidName }
+    }
+}
+
+pub fn validate_ip_literal(s: str) -> () fails { ConfigError } {
+    if s.is_empty() || s.len() > 45 { fail .InvalidIp }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9')
+            || (b >= 'a' && b <= 'f')
+            || (b >= 'A' && b <= 'F')
+            || b == '.'
+            || b == ':'
+        if !ok { fail .InvalidIp }
+    }
+}
+
+pub fn validate_ssh_target(s: str) -> () fails { ConfigError } {
+    if s.is_empty() || s.len() > 128 { fail .InvalidSshTarget }
+    if s.byte(0) == '-' { fail .InvalidSshTarget }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '-'
+            || b == '_'
+            || b == '@'
+            || b == ':'
+        if !ok { fail .InvalidSshTarget }
+    }
+}
+
+pub fn validate_http_url(s: str) -> () fails { ConfigError } {
+    if s.len() > 256 { fail .InvalidUrl }
+    let prefix_len: u64 = if s.starts_with("http://") {
+        7
+    } else if s.starts_with("https://") {
+        8
+    } else {
+        fail .InvalidUrl
+    }
+    if s.len() <= prefix_len || s.ends_with("/") { fail .InvalidUrl }
+    for i in prefix_len..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '~'
+            || b == ':'
+            || b == '/'
+            || b == '-'
+            || b == '['
+            || b == ']'
+        if !ok { fail .InvalidUrl }
+    }
+}
+
+priv fn has_control_char(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7F { return true }
+    }
+    false
+}
+
+pub fn validate_config(cfg: ObsConfig) -> () fails { ConfigError } {
+    validate_ident(cfg.server_name)?
+    if cfg.max_output_bytes < 1024 || cfg.max_output_bytes > 262_144 {
+        fail .InvalidBounds
+    }
+    for i in 0..cfg.resolvers.len() {
+        validate_ident(cfg.resolvers[i].name)?
+        validate_ip_literal(cfg.resolvers[i].ip)?
+        for j in 0..i {
+            if cfg.resolvers[j].name == cfg.resolvers[i].name { fail .DuplicateName }
+        }
+    }
+    for i in 0..cfg.prometheus.len() {
+        validate_ident(cfg.prometheus[i].name)?
+        validate_ssh_target(cfg.prometheus[i].ssh_target)?
+        validate_http_url(cfg.prometheus[i].url)?
+        for j in 0..i {
+            if cfg.prometheus[j].name == cfg.prometheus[i].name { fail .DuplicateName }
+        }
+    }
+    for i in 0..cfg.proxmox.len() {
+        validate_ident(cfg.proxmox[i].name)?
+        validate_ssh_target(cfg.proxmox[i].ssh_target)?
+        for j in 0..i {
+            if cfg.proxmox[j].name == cfg.proxmox[i].name { fail .DuplicateName }
+        }
+    }
+    for i in 0..cfg.probes.len() {
+        validate_ident(cfg.probes[i].name)?
+        validate_ssh_target(cfg.probes[i].ssh_target)?
+        if cfg.probes[i].command.is_empty() || cfg.probes[i].command.len() > 512 || has_control_char(cfg.probes[i].command) {
+            fail .EmptyCommand
+        }
+        if cfg.probes[i].description.len() > 256 || has_control_char(cfg.probes[i].description) {
+            fail .InvalidName
+        }
+        for j in 0..i {
+            if cfg.probes[j].name == cfg.probes[i].name { fail .DuplicateName }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DnsType {
+    A
+    Aaaa
+    Cname
+    Txt
+    Ptr
+}
+
+pub fn DnsType.as_str(t: DnsType) -> str {
+    match t {
+        .A => "A"
+        .Aaaa => "AAAA"
+        .Cname => "CNAME"
+        .Txt => "TXT"
+        .Ptr => "PTR"
+    }
+}
+
+pub fn DnsType.parse(s: str) -> Option<DnsType> {
+    match s {
+        "A" | "a" => .Some(.A)
+        "AAAA" | "aaaa" => .Some(.Aaaa)
+        "CNAME" | "cname" => .Some(.Cname)
+        "TXT" | "txt" => .Some(.Txt)
+        "PTR" | "ptr" => .Some(.Ptr)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProxmoxScope {
+    Resources
+    Storage
+    Zpools
+}
+
+pub fn ProxmoxScope.parse(s: str) -> Option<ProxmoxScope> {
+    match s {
+        "resources" => .Some(.Resources)
+        "storage" => .Some(.Storage)
+        "zpools" => .Some(.Zpools)
+        _ => .None
+    }
+}
+
+pub fn ProxmoxScope.remote_cmd(s: ProxmoxScope) -> str {
+    match s {
+        .Resources => "pvesh get /cluster/resources --type vm --output-format json"
+        .Storage => "pvesm status"
+        .Zpools => "zpool list -H -o name,size,alloc,free,health"
+    }
+}

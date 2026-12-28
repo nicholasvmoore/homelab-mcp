@@ -1,2 +1,43 @@
-# homelab-mcp
+# homelab-obs-mcp
 
+A modular, strictly **read-only** Model Context Protocol (MCP) server for homelab observability and live-state verification, written in [Blood](https://blood-lang.org).
+
+## Features
+
+- **Modular & config-driven:** Only tools backed by your `config.json` are exposed in `tools/list`:
+  - `dns_probe` — Explicit-RCODE (`NOERROR`/`NXDOMAIN`) DNS lookups against allowlisted resolvers (`dig`).
+  - `prom_query` — Instant PromQL queries against configured Prometheus instances over SSH.
+  - `proxmox_inventory` — Read-only Proxmox VE `resources`, `storage`, and `zpools` inspection.
+  - `run_probe` — Executes server-side allowlisted read-only SSH probes with optional `expect_contains` assertions.
+  - `tailnet_status` — Local `tailscale status --json` summary.
+- **Security by construction:**
+  - `core` package declares `caps: []` (compiler-enforced sans-I/O).
+  - Zero listening sockets (stdio MCP only) and zero unaudited TLS (delegates SSH/TLS to system `ssh`/`curl`/`dig`).
+  - Hardened SSH (`-n -T`, `StrictHostKeyChecking=yes`, `ClearAllForwardings=yes`, `ForwardAgent=no`, `ForwardX11=no`, `PermitLocalCommand=no`).
+  - Strict JSON schemas (`@std.Json(deny_unknown_fields)`), RFC 1123 hostname validation, strict URL validation + RFC 3986 percent-encoding for remote queries, 20s subprocess timeouts, bounded output sizes, and case-insensitive secret redaction (`bearer `, `pveapitoken=`, `basic `, `token=`).
+  - Keep `config.json` `0600` outside agent-writable workspaces and prefer dedicated low-privilege monitoring SSH accounts.
+  - **Pre-alpha note:** Blood `0.0.24` and its `mcp` packages are pre-alpha; review before deploying in sensitive environments.
+
+## Quick Start
+
+1. Install [Blood](https://github.com/anomalyco/blood) (`0.0.24`+) and Clang 16+.
+2. Build and test:
+   ```sh
+   blood pkg lock
+   blood test
+   blood check
+   blood build homelab_obs_mcp.main -o ./homelab-obs-mcp
+   ```
+3. Copy `config.example.json` to `~/.config/homelab-obs-mcp/config.json` and customize your resolvers, Prometheus/Proxmox hosts, and read-only probes.
+4. Register in your MCP client (e.g., T3 Code or OpenCode) as a stdio server:
+   - **Command:** `/path/to/homelab-obs-mcp`
+   - **Env:** `HOMELAB_OBS_CONFIG=/path/to/config.json`
+
+## Extending
+
+- **Add custom read-only checks:** Add entries to `"probes"` in `config.json`—no recompile needed.
+- **Add a new service module:** Add a new config struct in `core/config.blood`, a handler + schema in `core/handlers.blood`, a `ProbeRunner` method, and deterministic tests in `core/proofs_tests.blood`.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

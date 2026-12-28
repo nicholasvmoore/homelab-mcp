@@ -1,0 +1,206 @@
+namespace homelab_obs_core
+
+priv fn sample_config() -> ObsConfig {
+    ObsConfig {
+        server_name: "homelab-obs-mcp",
+        max_output_bytes: 65_536,
+        resolvers: [
+            ResolverConfig { name: "lan_dns", ip: "192.0.2.1" },
+            ResolverConfig { name: "quad9", ip: "9.9.9.9" },
+        ],
+        prometheus: [
+            PrometheusConfig { name: "primary", ssh_target: "ops@192.0.2.10", url: "http://127.0.0.1:9090" },
+        ],
+        proxmox: [
+            ProxmoxConfig { name: "pve1", ssh_target: "root@192.0.2.20" },
+        ],
+        probes: [
+            NamedProbeConfig {
+                name: "site_a_route",
+                description: "Verify site-to-site route on gateway A",
+                ssh_target: "root@192.0.2.1",
+                command: "ip route get 198.51.100.10",
+                expect_contains: .Some("via 192.0.2.4"),
+            },
+            NamedProbeConfig {
+                name: "site_b_rule",
+                description: "Verify policy routing rule on gateway B",
+                ssh_target: "root@198.51.100.1",
+                command: "ip rule show",
+                expect_contains: .Some("5260:"),
+            },
+        ],
+        tailscale_enabled: true,
+    }
+}
+
+// --- Property-based security proofs ---
+
+test "proof: validate_hostname rejects all flag-injection and shell metacharacters" (seed: u64, mut random: std.Tape) {
+    let bad_chars: [u8] = [0, '\r', '\n', ' ', ';', '|', '&', '$', '`', '/', '\\', '\'', '"', '(', ')']
+    let pick = bad_chars[random.pick(bad_chars.len())]
+    let b = std.bytes.Bytes.new()
+    b.push_str("host")
+    b.push_byte(pick)
+    b.push_str(".example.internal")
+    match try b.to_str() {
+        .Ok(s) => assert (try validate_hostname(s)).is_err()
+        .Err(_) => ()
+    }
+    assert (try validate_hostname("-flag")).is_err()
+    assert (try validate_hostname("--help")).is_err()
+    assert (try validate_hostname("a..b")).is_err()
+    assert (try validate_hostname("")).is_err()
+}
+
+test "proof: validate_query rejects control chars and oversize inputs" (seed: u64, mut random: std.Tape) {
+    let ctrl: [u8] = [0, '\r', '\n']
+    let c = ctrl[random.pick(ctrl.len())]
+    let b = std.bytes.Bytes.new()
+    b.push_str("up{job=\"node\"}")
+    b.push_byte(c)
+    b.push_str("extra")
+    match try b.to_str() {
+        .Ok(s) => assert (try validate_query(s, 1024)).is_err()
+        .Err(_) => ()
+    }
+    assert (try validate_query("", 1024)).is_err()
+    assert (try validate_query("abcdef", 4)).is_err()
+}
+
+test "proof: sanitize_output always enforces byte bound and redacts secrets" (seed: u64, mut random: std.Tape) {
+    let cap = 16 + random.pick(128)
+    let raw = "ok Bearer secret_token_12345 middle PVEAPIToken=root@pam!ro=abcdef0123456789 tail"
+    let out = sanitize_output(raw, cap)
+    assert out.redacted
+    assert out.text.len() <= cap
+    assert !out.text.contains("secret_token_12345")
+    assert !out.text.contains("abcdef0123456789")
+}
+
+test "proof: percent_encode emits strictly RFC 3986 safe bytes (zero shell metachars)" (seed: u64, mut random: std.Tape) {
+    let b = std.bytes.Bytes.new()
+    let len = 1 + random.pick(48)
+    for _ in 0..len {
+        let ch: u8 = (32 + random.pick(95)).to_u8()
+        b.push_byte(ch)
+    }
+    let payload = b.to_str() ?? "up"
+    let enc = percent_encode(payload)
+    for i in 0..enc.len() {
+        let c = enc.byte(i)
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-'
+            || c == '_'
+            || c == '.'
+            || c == '~'
+            || c == '%'
+        assert ok
+    }
+}
+
+test "proof: validate_config rejects unsafe ssh targets, bad URLs, and bad resolver IPs" {
+    let ok_cfg = sample_config()
+    validate_config(ok_cfg)?
+
+    let bad_ip = ObsConfig {
+        resolvers: [ResolverConfig { name: "bad", ip: "192.0.2.1;rm -rf /" }],
+    }
+    assert (try validate_config(bad_ip)).is_err()
+
+    let bad_ssh = ObsConfig {
+        proxmox: [ProxmoxConfig { name: "pve1", ssh_target: "-oProxyCommand=evil" }],
+    }
+    assert (try validate_config(bad_ssh)).is_err()
+
+    let bad_url = ObsConfig {
+        prometheus: [PrometheusConfig { name: "p1", ssh_target: "ops@192.0.2.10", url: "http://127.0.0.1:9090';id;'" }],
+    }
+    assert (try validate_config(bad_url)).is_err()
+}
+
+// --- Deterministic layer proofs ---
+
+layer ProbeRunner.FakeHealthy: ProbeRunner {
+    fn prom_query(_ssh_target: str, _base_url: str, expr: str, timeout_s: u64) -> str fails { ProbeError } {
+        "{\"status\":\"success\",\"expr\":\"$expr\",\"timeout\":$timeout_s,\"Bearer\":\"Bearer leaked_tok\"}"
+    }
+    fn dns_dig(name: str, resolver_ip: str, rtype: DnsType) -> str fails { ProbeError } {
+        if resolver_ip == "9.9.9.9" {
+            ";; ->>HEADER<<- opcode: QUERY, status: NXDOMAIN, id: 123\n;; flags: qr rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 1\n"
+        } else {
+            ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 123\n;; flags: qr aa rd ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 1\n$name. 60 IN ${rtype.as_str()} 192.0.2.10\n"
+        }
+    }
+    fn ssh_exec(_ssh_target: str, command: str) -> str fails { ProbeError } {
+        if command.contains("ip route get") {
+            "198.51.100.10 via 192.0.2.4 dev eth0 src 192.0.2.1"
+        } else if command.contains("ip rule") {
+            "0: from all lookup local\n5260: from all to 192.0.2.0/24 lookup main"
+        } else {
+            "[{\"vmid\":100,\"name\":\"app\",\"status\":\"running\"}]"
+        }
+    }
+    fn tailscale_status() -> str fails { ProbeError } {
+        "{\"BackendState\":\"Running\"}"
+    }
+}
+
+priv fn result_text(r: mcp.Tool.Result) -> str {
+    if r.content.is_empty() { return "" }
+    match r.content[0] {
+        .Text(t) => t.clone()
+        _ => ""
+    }
+}
+
+test "proof: modular catalog only exposes configured services" {
+    let minimal = ObsConfig {
+        resolvers: [ResolverConfig { name: "quad9", ip: "9.9.9.9" }],
+    }
+    let c_min = build_catalog(minimal)?
+    assert c_min.tools().len() == 1
+
+    let full = sample_config()
+    let c_full = build_catalog(full)?
+    assert c_full.tools().len() == 5
+}
+
+test "proof: dns_probe parses NOERROR and NXDOMAIN and rejects unknown resolvers" {
+    let cfg = sample_config()
+    provide { ProbeRunner.FakeHealthy } {
+        let r1 = dispatch_raw(cfg, "dns_probe", r#"{"name":"app.example.internal","resolver":"lan_dns"}"#)
+        assert r1.status == .Ok
+        assert result_text(r1).contains("\"rcode\":\"NOERROR\"")
+
+        let r2 = dispatch_raw(cfg, "dns_probe", r#"{"name":"app.example.internal","resolver":"quad9"}"#)
+        assert r2.status == .Ok
+        assert result_text(r2).contains("\"rcode\":\"NXDOMAIN\"")
+
+        assert dispatch_raw(cfg, "dns_probe", r#"{"name":"app.example.internal","resolver":"unlisted"}"#).status == .Error
+        assert dispatch_raw(cfg, "dns_probe", r#"{"name":"--help","resolver":"lan_dns"}"#).status == .Error
+    }
+}
+
+test "proof: run_probe executes configured probes and checks expect_contains" {
+    let cfg = sample_config()
+    provide { ProbeRunner.FakeHealthy } {
+        let r = dispatch_raw(cfg, "run_probe", r#"{}"#)
+        assert r.status == .Ok
+        assert result_text(r).contains("\"all_ok\":true")
+        assert dispatch_raw(cfg, "run_probe", r#"{"name":"nonexistent"}"#).status == .Error
+    }
+}
+
+test "proof: prom_query redacts secrets from output" {
+    let cfg = sample_config()
+    provide { ProbeRunner.FakeHealthy } {
+        let r = dispatch_raw(cfg, "prom_query", r#"{"expr":"up"}"#)
+        assert r.status == .Ok
+        let t = result_text(r)
+        assert !t.contains("leaked_tok")
+        assert t.contains("[REDACTED]")
+    }
+}

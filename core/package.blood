@@ -1,0 +1,10 @@
+Package {
+    name: "homelab_obs_core"
+    caps: []
+    deps: [
+        Dep { name: "mcp", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}
