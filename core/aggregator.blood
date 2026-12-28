@@ -45,19 +45,58 @@ pub fn is_upstream_tool_allowed(u: UpstreamConfig, tool_name: str) -> bool {
 }
 
 /// Validate raw JSON arguments passed to an upstream MCP tool.
+/// Rejects control characters (including `\r`, `\n`, NUL), oversize inputs,
+/// and anything that is not a single balanced JSON object `{...}`.
 pub fn validate_upstream_args(args_json: str) -> str fails { ValidationError } {
     if args_json.is_empty() {
         return "{}"
     }
-    if args_json.len() > MAX_UPSTREAM_ARGS_BYTES {
+    let trimmed = args_json.trim()
+    if trimmed.is_empty() {
+        return "{}"
+    }
+    if trimmed.len() > MAX_UPSTREAM_ARGS_BYTES {
         fail .TooLong
     }
-    for i in 0..args_json.len() {
-        if args_json.byte(i) == 0 {
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 0x20 || b == 0x7F {
             fail .ControlChar
         }
     }
-    args_json.clone()
+    if !trimmed.starts_with("{") || !trimmed.ends_with("}") {
+        fail .ControlChar
+    }
+    let depth: i64 = 0
+    let in_str = false
+    let escaped = false
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+        } else {
+            if b == '"' {
+                in_str = true
+            } else if b == '{' {
+                depth += 1
+            } else if b == '}' {
+                depth -= 1
+                if depth < 0 || (depth == 0 && i + 1 < trimmed.len()) {
+                    fail .ControlChar
+                }
+            }
+        }
+    }
+    if in_str || escaped || depth != 0 {
+        fail .ControlChar
+    }
+    trimmed.clone()
 }
 
 /// Build the newline-delimited JSON-RPC 2.0 stdin payload for a single
@@ -69,12 +108,27 @@ pub fn build_mcp_call_envelope(tool_name: str, args_json: str) -> str {
     "$init\n$notif\n$call\n"
 }
 
+priv fn has_exact_id_2(line: str, pattern: str) -> bool {
+    let idx = match try line.find(pattern) {
+        .Ok(i) => i
+        .Err(_) => return false
+    }
+    let after = idx + pattern.len()
+    if after >= line.len() {
+        return false
+    }
+    let next = line.byte(after)
+    next == ',' || next == '}' || next == ' ' || next == '\t'
+}
+
 /// Extract the JSON-RPC response line for `"id":2` from an upstream stdio stdout buffer.
+/// Ensures the digit after `"id":` is strictly `2` (rejects `"id":20`, `"id":21`, etc.).
 pub fn extract_mcp_call_response(stdout: str) -> Option<str> {
     for line in stdout.lines() {
         let trimmed = line.trim()
         if trimmed.is_empty() { continue }
-        if trimmed.contains("\"id\":2") || trimmed.contains("\"id\": 2") {
+        if !trimmed.starts_with("{") { continue }
+        if has_exact_id_2(trimmed, "\"id\":2") || has_exact_id_2(trimmed, "\"id\": 2") {
             return .Some(trimmed.clone())
         }
     }

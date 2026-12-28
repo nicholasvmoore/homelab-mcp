@@ -10,6 +10,7 @@ A modular, strictly **read-only** Model Context Protocol (MCP) server for homela
   - `proxmox_inventory` — Read-only Proxmox VE `resources`, `storage`, and `zpools` inspection.
   - `run_probe` — Executes server-side allowlisted read-only SSH probes with optional `expect_contains` assertions.
   - `tailnet_status` — Local `tailscale status --json` summary.
+  - `upstreams` (stdio MCP aggregator) — Proxies allowlisted read-only tools from external stdio MCP servers (Go, Rust, TypeScript, Python, or Blood) as `<upstream>__<tool>` with per-upstream timeouts, strict single-line JSON object argument validation, bounded output, and secret redaction.
 - **Security by construction:**
   - `core` package declares `caps: []` (compiler-enforced sans-I/O).
   - Zero listening sockets (stdio MCP only) and zero unaudited TLS (delegates SSH/TLS to system `ssh`/`curl`/`dig`).

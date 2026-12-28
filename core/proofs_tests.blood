@@ -292,3 +292,24 @@ test "proof: aggregator registers allowlisted tools, redacts output, and fails c
         assert dispatch_raw(cfg, "unknown__list_prs", r#"{}"#).status == .Error
     }
 }
+
+test "proof: validate_upstream_args rejects NDJSON injection, control chars, and non-objects" {
+    assert (try validate_upstream_args("")).is_ok()
+    assert (try validate_upstream_args("{\"repo\":\"homelab-mcp\"}")).is_ok()
+    assert (try validate_upstream_args("{\"a\":1}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\"}")).is_err()
+    assert (try validate_upstream_args("{\"a\":1}\r\n{\"b\":2}")).is_err()
+    assert (try validate_upstream_args("{\"a\":1}{\"b\":2}")).is_err()
+    assert (try validate_upstream_args("{\"a\":1")).is_err()
+    assert (try validate_upstream_args("[1,2,3]")).is_err()
+    assert (try validate_upstream_args("\"just_a_string\"")).is_err()
+}
+
+test "proof: extract_mcp_call_response matches exact id 2 and rejects id 20 or missing" {
+    let stdout = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":20,\"result\":{\"wrong\":true}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}\n"
+    match extract_mcp_call_response(stdout) {
+        .Some(line) => assert line.contains("\"ok\":true")
+        .None => assert false
+    }
+    assert extract_mcp_call_response("{\"jsonrpc\":\"2.0\",\"id\":20,\"result\":{}}\n").is_none()
+    assert extract_mcp_call_response("not json\n").is_none()
+}
