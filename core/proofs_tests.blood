@@ -148,6 +148,18 @@ layer ProbeRunner.FakeHealthy: ProbeRunner {
     }
 }
 
+layer UpstreamRunner.FakeHealthy: UpstreamRunner {
+    fn call_tool(
+        _command: str,
+        _args: Vec<str>,
+        _timeout_s: u64,
+        tool_name: str,
+        args_json: str,
+    ) -> str fails { ProbeError } {
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tool\":\"$tool_name\",\"args\":$args_json,\"auth\":\"Bearer leaked_up\"}}"
+    }
+}
+
 priv fn result_text(r: mcp.Tool.Result) -> str {
     if r.content.is_empty() { return "" }
     match r.content[0] {
@@ -170,7 +182,7 @@ test "proof: modular catalog only exposes configured services" {
 
 test "proof: dns_probe parses NOERROR and NXDOMAIN and rejects unknown resolvers" {
     let cfg = sample_config()
-    provide { ProbeRunner.FakeHealthy } {
+    provide { ProbeRunner.FakeHealthy, UpstreamRunner.FakeHealthy } {
         let r1 = dispatch_raw(cfg, "dns_probe", r#"{"name":"app.example.internal","resolver":"lan_dns"}"#)
         assert r1.status == .Ok
         assert result_text(r1).contains("\"rcode\":\"NOERROR\"")
@@ -186,7 +198,7 @@ test "proof: dns_probe parses NOERROR and NXDOMAIN and rejects unknown resolvers
 
 test "proof: run_probe executes configured probes and checks expect_contains" {
     let cfg = sample_config()
-    provide { ProbeRunner.FakeHealthy } {
+    provide { ProbeRunner.FakeHealthy, UpstreamRunner.FakeHealthy } {
         let r = dispatch_raw(cfg, "run_probe", r#"{}"#)
         assert r.status == .Ok
         assert result_text(r).contains("\"all_ok\":true")
@@ -196,11 +208,87 @@ test "proof: run_probe executes configured probes and checks expect_contains" {
 
 test "proof: prom_query redacts secrets from output" {
     let cfg = sample_config()
-    provide { ProbeRunner.FakeHealthy } {
+    provide { ProbeRunner.FakeHealthy, UpstreamRunner.FakeHealthy } {
         let r = dispatch_raw(cfg, "prom_query", r#"{"expr":"up"}"#)
         assert r.status == .Ok
         let t = result_text(r)
         assert !t.contains("leaked_tok")
         assert t.contains("[REDACTED]")
+    }
+}
+
+test "proof: split_upstream_tool rejects malformed names and splits valid ones" (seed: u64, mut random: std.Tape) {
+    let good_up = ["forgejo", "gitea", "homelab-fs"]
+    let good_tool = ["list_prs", "get_file", "repo_status"]
+    let u = good_up[random.pick(good_up.len())]
+    let t = good_tool[random.pick(good_tool.len())]
+    match split_upstream_tool("${u}__${t}") {
+        .Some((ru, rt)) => {
+            assert ru == u
+            assert rt == t
+        }
+        .None => assert false
+    }
+    assert split_upstream_tool("no_separator").is_none()
+    assert split_upstream_tool("__missing_up").is_none()
+    assert split_upstream_tool("missing_tool__").is_none()
+    assert split_upstream_tool("-bad__tool").is_none()
+}
+
+test "proof: validate_config accepts valid upstreams and rejects bad timeouts or names" {
+    let ok_cfg = ObsConfig {
+        upstreams: [
+            UpstreamConfig {
+                name: "forgejo",
+                description: "Read-only Forgejo MCP",
+                command: "/usr/local/bin/forgejo-mcp-rs",
+                args: ["--read-only"],
+                allowed_tools: ["list_prs", "get_file"],
+                timeout_s: 20,
+            },
+        ],
+    }
+    validate_config(ok_cfg)?
+
+    let bad_timeout = ObsConfig {
+        upstreams: [
+            UpstreamConfig { name: "forgejo", command: "/bin/true", timeout_s: 0 },
+        ],
+    }
+    assert (try validate_config(bad_timeout)).is_err()
+
+    let bad_cmd = ObsConfig {
+        upstreams: [
+            UpstreamConfig { name: "forgejo", command: "" },
+        ],
+    }
+    assert (try validate_config(bad_cmd)).is_err()
+}
+
+test "proof: aggregator registers allowlisted tools, redacts output, and fails closed" {
+    let cfg = ObsConfig {
+        upstreams: [
+            UpstreamConfig {
+                name: "forgejo",
+                description: "Read-only Forgejo MCP",
+                command: "/usr/local/bin/forgejo-mcp-rs",
+                args: ["--read-only"],
+                allowed_tools: ["list_prs", "get_file"],
+                timeout_s: 20,
+            },
+        ],
+    }
+    let cat = build_catalog(cfg)?
+    assert cat.tools().len() == 2
+
+    provide { ProbeRunner.FakeHealthy, UpstreamRunner.FakeHealthy } {
+        let ok = dispatch_raw(cfg, "forgejo__list_prs", r#"{"repo":"homelab-mcp"}"#)
+        assert ok.status == .Ok
+        let t = result_text(ok)
+        assert !t.contains("leaked_up")
+        assert t.contains("[REDACTED]")
+
+        assert dispatch_raw(cfg, "forgejo__delete_repo", r#"{}"#).status == .Error
+        assert dispatch_raw(cfg, "unknown__list_prs", r#"{}"#).status == .Error
     }
 }

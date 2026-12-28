@@ -27,5 +27,15 @@
       "expect_contains": "via 192.0.2.4"
     }
   ],
+  "upstreams": [
+    {
+      "name": "forgejo",
+      "description": "Read-only Forgejo MCP upstream",
+      "command": "/usr/local/bin/forgejo-mcp-rs",
+      "args": ["--read-only"],
+      "allowed_tools": ["list_prs", "get_file"],
+      "timeout_s": 20
+    }
+  ],
   "tailscale_enabled": true
 }

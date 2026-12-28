@@ -116,25 +116,45 @@ pub fn build_catalog(cfg: ObsConfig) -> mcp.Catalog fails { mcp.Error } {
         )?
         tools.push(
             mcp.Tool.new("tailnet_status", "Read-only local Tailscale status summary.", move ts_schema)
-                .with_annotations(move ro),
+                .with_annotations(ro.clone()),
         )
+    }
+
+    for i in 0..cfg.upstreams.len() {
+        let u = cfg.upstreams[i]
+        for j in 0..u.allowed_tools.len() {
+            let tname = u.allowed_tools[j]
+            let full = "${u.name}__${tname}"
+            let desc = if u.description.is_empty() {
+                "Proxied read-only tool '$tname' from upstream MCP '${u.name}'."
+            } else {
+                "${u.description} ($tname)"
+            }
+            let up_schema = mcp.Schema.parse(
+                r#"{"type":"object","additionalProperties":true}"#,
+            )?
+            tools.push(
+                mcp.Tool.new(move full, move desc, move up_schema)
+                    .with_annotations(ro.clone()),
+            )
+        }
     }
 
     mcp.Catalog.new(tools: move tools)?
 }
 
-pub fn dispatch_tool(cfg: ObsConfig, call: mcp.Tool.Call) -> mcp.Tool.Result needs { ProbeRunner } {
+pub fn dispatch_tool(cfg: ObsConfig, call: mcp.Tool.Call) -> mcp.Tool.Result needs { ProbeRunner, UpstreamRunner } {
     dispatch_raw(cfg, call.name, call.arguments_raw)
 }
 
-pub fn dispatch_raw(cfg: ObsConfig, name: str, args_json: str) -> mcp.Tool.Result needs { ProbeRunner } {
+pub fn dispatch_raw(cfg: ObsConfig, name: str, args_json: str) -> mcp.Tool.Result needs { ProbeRunner, UpstreamRunner } {
     match name {
         "dns_probe" => handle_dns_probe(cfg, args_json)
         "prom_query" => handle_prom_query(cfg, args_json)
         "run_probe" => handle_run_probe(cfg, args_json)
         "proxmox_inventory" => handle_proxmox_inventory(cfg, args_json)
         "tailnet_status" => handle_tailnet_status(cfg, args_json)
-        _ => mcp.Tool.Result.error("unknown tool: $name")
+        _ => handle_upstream_call(cfg, name, args_json)
     }
 }
 

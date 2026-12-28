@@ -1,0 +1,104 @@
+namespace homelab_obs_core
+
+pub const MAX_UPSTREAM_ARGS_BYTES: u64 = 16_384
+
+pub service UpstreamRunner {
+    fn call_tool(
+        command: str,
+        args: Vec<str>,
+        timeout_s: u64,
+        tool_name: str,
+        args_json: str,
+    ) -> str fails { ProbeError }
+}
+
+/// Split a namespaced aggregator tool name of the form `<upstream>__<tool>`.
+/// Rejects empty parts, missing separator, or invalid identifier characters.
+pub fn split_upstream_tool(full_name: str) -> Option<(str, str)> {
+    let idx = match try full_name.find("__") {
+        .Ok(i) => i
+        .Err(_) => return .None
+    }
+    let upstream = full_name[0..idx].clone()
+    let tool = full_name[(idx + 2)..full_name.len()].clone()
+    if (try validate_ident(upstream)).is_err() { return .None }
+    if (try validate_ident(tool)).is_err() { return .None }
+    .Some((move upstream, move tool))
+}
+
+pub fn find_upstream(cfg: ObsConfig, name: str) -> Option<UpstreamConfig> {
+    for i in 0..cfg.upstreams.len() {
+        if cfg.upstreams[i].name == name {
+            return .Some(cfg.upstreams[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn is_upstream_tool_allowed(u: UpstreamConfig, tool_name: str) -> bool {
+    for i in 0..u.allowed_tools.len() {
+        if u.allowed_tools[i] == tool_name {
+            return true
+        }
+    }
+    false
+}
+
+/// Validate raw JSON arguments passed to an upstream MCP tool.
+pub fn validate_upstream_args(args_json: str) -> str fails { ValidationError } {
+    if args_json.is_empty() {
+        return "{}"
+    }
+    if args_json.len() > MAX_UPSTREAM_ARGS_BYTES {
+        fail .TooLong
+    }
+    for i in 0..args_json.len() {
+        if args_json.byte(i) == 0 {
+            fail .ControlChar
+        }
+    }
+    args_json.clone()
+}
+
+/// Build the newline-delimited JSON-RPC 2.0 stdin payload for a single
+/// stdio MCP `initialize` -> `notifications/initialized` -> `tools/call` exchange.
+pub fn build_mcp_call_envelope(tool_name: str, args_json: str) -> str {
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"homelab-obs-mcp","version":"0.2.0"}}}"#
+    let notif = r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#
+    let call = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool_name\",\"arguments\":$args_json}}"
+    "$init\n$notif\n$call\n"
+}
+
+/// Extract the JSON-RPC response line for `"id":2` from an upstream stdio stdout buffer.
+pub fn extract_mcp_call_response(stdout: str) -> Option<str> {
+    for line in stdout.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        if trimmed.contains("\"id\":2") || trimmed.contains("\"id\": 2") {
+            return .Some(trimmed.clone())
+        }
+    }
+    .None
+}
+
+pub fn handle_upstream_call(cfg: ObsConfig, full_name: str, args_json: str) -> mcp.Tool.Result needs { UpstreamRunner } {
+    let .Some((upstream_name, tool_name)) = split_upstream_tool(full_name) else {
+        return mcp.Tool.Result.error("unknown tool: $full_name")
+    }
+    let .Some(u) = find_upstream(cfg, upstream_name) else {
+        return mcp.Tool.Result.error("unknown upstream: $upstream_name")
+    }
+    if !is_upstream_tool_allowed(u, tool_name) {
+        return mcp.Tool.Result.error("tool not allowlisted on upstream $upstream_name: $tool_name")
+    }
+    let valid_args = match try validate_upstream_args(args_json) {
+        .Ok(a) => move a
+        .Err(e) => return mcp.Tool.Result.error("invalid upstream arguments: $e")
+    }
+    let raw = match try UpstreamRunner.call_tool(u.command.clone(), u.args.clone(), u.timeout_s, tool_name, valid_args) {
+        .Ok(out) => move out
+        .Err(ProbeError { message }) => return mcp.Tool.Result.error("upstream $upstream_name failed: $message")
+    }
+    let clean = sanitize_output(raw, cfg.max_output_bytes)
+    mcp.Tool.Result.text(std.json.encode(clean))
+}

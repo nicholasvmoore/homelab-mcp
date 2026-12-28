@@ -78,6 +78,58 @@ layer ProbeRunner.Live: homelab_obs_core.ProbeRunner needs { std.sys.Process } {
     }
 }
 
+priv fn run_cmd_with_stdin(
+    prog: str,
+    args: [str],
+    stdin_data: str,
+    timeout_ns: u64,
+) -> str needs { std.sys.Process } fails { homelab_obs_core.ProbeError } {
+    let cmd = std.sys.command(prog)
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    cmd.timeout_ns = timeout_ns
+    let o = try {
+        let c = std.sys.spawn_stdin(cmd)?
+        let payload = std.bytes.of_str(stdin_data)
+        match try c.write_all(payload.view_of()) {
+            .Ok(_) => std.sys.PipeChild.close(move c)?
+            .Err(e) => {
+                std.sys.PipeChild.abort(move c)
+                fail e
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail homelab_obs_core.ProbeError { message: "$prog io error: $kind" }
+    }
+    match o.status {
+        .Code { code: 0 } => move o.stdout
+        _ => fail homelab_obs_core.ProbeError { message: "$prog exited non-zero" }
+    }
+}
+
+layer UpstreamRunner.Live: homelab_obs_core.UpstreamRunner needs { std.sys.Process } {
+    fn call_tool(
+        command: str,
+        args: Vec<str>,
+        timeout_s: u64,
+        tool_name: str,
+        args_json: str,
+    ) -> str fails { homelab_obs_core.ProbeError } {
+        let envelope = homelab_obs_core.build_mcp_call_envelope(tool_name, args_json)
+        let stdout = run_cmd_with_stdin(
+            command,
+            args,
+            envelope,
+            timeout_s * 1_000_000_000,
+        )?
+        match homelab_obs_core.extract_mcp_call_response(stdout) {
+            .Some(line) => move line
+            .None => fail homelab_obs_core.ProbeError { message: "upstream returned no response for id=2" }
+        }
+    }
+}
+
 priv fn load_config() -> homelab_obs_core.ObsConfig needs { std.sys.Env, std.sys.Fs } fails { homelab_obs_core.ProbeError } {
     let path = match std.sys.Env.var("HOMELAB_OBS_CONFIG") {
         .Some(p) => move p
@@ -108,7 +160,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
         let session = mcp.Session.new(move cfg, move catalog)?
         let runner = mcp.stdio.Runner.new()
 
-        provide { ProbeRunner.Live } {
+        provide { ProbeRunner.Live, UpstreamRunner.Live } {
             while runner.next(mut session)? is .Some(event) {
                 match move event {
                     .CallTool(call) => {

@@ -25,8 +25,10 @@ blood build homelab_obs_mcp.main -o ./homelab-obs-mcp
 ## User Preferences
 
 * **Finish end-to-end:** "proceed", "pick up", or "complete" means implement,
-  verify, run proofs/checks, and ship cleanly — unless explicitly told
-  read-only or plan-only.
+  verify, run proofs/checks, commit in the worktree, push, and open a PR for
+  review — unless explicitly told read-only or plan-only.
+* **Worktree & PR workflow:** always make changes in a worktree/branch and open
+  a PR so changes go through review before merging.
 * **Exhaust local access first:** run builds, tests, and local smoke checks
   yourself instead of handing manual steps to the user.
 * **Respect read-only & scope:** mutate nothing when told "read only", "no
