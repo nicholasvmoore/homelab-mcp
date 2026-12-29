@@ -1,0 +1,242 @@
+namespace homelab_obs_store
+
+@derive(Copy, Eq, Show)
+pub enum StoreError {
+    Db(sql.Error)
+    Config(homelab_obs_core.ConfigError)
+    NotFound
+    Conflict
+    Constraint
+    InvalidInput
+    InvalidJson
+    Io
+    Busy
+}
+
+pub fn map_sql_error(e: sql.Error) -> StoreError {
+    match e {
+        .NotFound => .NotFound
+        .UniqueViolation => .Conflict
+        .ForeignKeyViolation | .Constraint => .Constraint
+        .Busy | .Timeout => .Busy
+        _ => .Db(e)
+    }
+}
+
+@derive(Eq, Show, std.Json, sql.Row)
+@std.Json(deny_unknown_fields)
+pub struct GatewaySettings {
+    pub id: i64 = 1
+    pub server_name: str = "homelab-obs-mcp"
+    pub max_output_bytes: u64 = 65_536
+    pub tailscale_enabled: bool = false
+    pub allow_command_mutations: bool = true
+    pub audit_max_rows: u64 = 10_000
+    pub audit_next_seq: u64 = 1
+}
+
+@derive(Eq, Show, std.Json, sql.Row)
+@std.Json(deny_unknown_fields)
+pub struct AuthProviderRecord {
+    pub id: str
+    pub kind: str
+    pub enabled: bool = false
+    pub config_json: str = "{}"
+    pub updated_at: str
+}
+
+@derive(Eq, Show, std.Json, sql.Row)
+@std.Json(deny_unknown_fields)
+pub struct TrustedCaRecord {
+    pub id: str
+    pub subject_dn: str
+    pub sha256_hex: str
+    pub cert_pem: str
+    pub is_signing: bool = false
+    pub active: bool = true
+    pub not_before: str
+    pub not_after: str
+    pub created_at: str
+}
+
+@derive(Eq, Show, std.Json, sql.Row)
+@std.Json(deny_unknown_fields)
+pub struct UpstreamRecord {
+    pub id: str
+    pub description: str = ""
+    pub transport: str = "stdio"
+    pub command_or_url: str
+    pub args_json: str = "[]"
+    pub timeout_s: u64 = 20
+    pub idle_timeout_s: u64 = 0
+    pub max_output_bytes: u64 = 65_536
+    pub enabled: bool = true
+    pub updated_at: str
+}
+
+@derive(Eq, Show, std.Json, sql.Row)
+@std.Json(deny_unknown_fields)
+pub struct ToolRecord {
+    pub upstream_id: str
+    pub tool_name: str
+    pub allowlisted: bool = false
+    pub access_class: str = "read_only"
+    pub description: str = ""
+    pub input_schema_json: str = "{}"
+    pub schema_hash: str = ""
+    pub last_refreshed_at: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json, sql.Row)
+@std.Json(deny_unknown_fields)
+pub struct PrincipalRecord {
+    pub id: str
+    pub kind: str
+    pub auth_method: str
+    pub issuer: str
+    pub subject: str
+    pub display_name: str
+    pub enabled: bool = true
+    pub created_at: str
+}
+
+@derive(Eq, Show, std.Json, sql.Row)
+@std.Json(deny_unknown_fields)
+pub struct GroupRecord {
+    pub id: str
+    pub display_name: str
+}
+
+@derive(Eq, Show, std.Json, sql.Row)
+@std.Json(deny_unknown_fields)
+pub struct CertRecord {
+    pub cert_id: str
+    pub principal_id: str
+    pub serial_hex: str
+    pub sha256_hex: str
+    pub subject_dn: str
+    pub san_uri: Option<str> = .None
+    pub not_before: str
+    pub not_after: str
+    pub status: str = "active"
+    pub revoked_at: Option<str> = .None
+    pub revoked_reason: Option<str> = .None
+    pub created_at: str
+}
+
+@derive(Eq, Show, std.Json, sql.Row)
+@std.Json(deny_unknown_fields)
+pub struct RoleRecord {
+    pub id: str
+    pub description: str = ""
+    pub max_output_bytes: Option<u64> = .None
+    pub max_timeout_s: Option<u64> = .None
+    pub require_read_only: bool = true
+}
+
+@derive(Eq, Show, std.Json, sql.Row)
+@std.Json(deny_unknown_fields)
+pub struct RolePolicyRecord {
+    pub id: str
+    pub role_id: str
+    pub effect: str
+    pub action: str
+    pub allowed_targets_json: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json, sql.Row)
+@std.Json(deny_unknown_fields)
+pub struct AdminCredentialRecord {
+    pub username: str
+    pub principal_id: str
+    pub password_hash: str
+    pub updated_at: str
+}
+
+@derive(Eq, Show, std.Json, sql.Row)
+@std.Json(deny_unknown_fields)
+pub struct AdminSessionRecord {
+    pub token_hash: str
+    pub username: str
+    pub principal_id: str
+    pub csrf_token: str
+    pub created_at_s: i64
+    pub expires_at_s: i64
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AuditEventInput {
+    pub ts: str
+    pub event_id: str
+    pub plane: str
+    pub event_type: str
+    pub principal_id: Option<str> = .None
+    pub auth_method: Option<str> = .None
+    pub cred_id: Option<str> = .None
+    pub action: str
+    pub target: Option<str> = .None
+    pub decision: str
+    pub deny_reason: Option<str> = .None
+    pub rule_id: Option<str> = .None
+    pub outcome: str
+    pub duration_ms: u64 = 0
+    pub output_bytes: u64 = 0
+    pub truncated: bool = false
+    pub redacted: bool = false
+}
+
+@derive(Eq, Show, std.Json, sql.Row)
+@std.Json(deny_unknown_fields)
+pub struct AuditRecord {
+    pub slot: u64
+    pub seq: u64
+    pub ts: str
+    pub event_id: str
+    pub plane: str
+    pub event_type: str
+    pub principal_id: Option<str> = .None
+    pub auth_method: Option<str> = .None
+    pub cred_id: Option<str> = .None
+    pub action: str
+    pub target: Option<str> = .None
+    pub decision: str
+    pub deny_reason: Option<str> = .None
+    pub rule_id: Option<str> = .None
+    pub outcome: str
+    pub duration_ms: u64 = 0
+    pub output_bytes: u64 = 0
+    pub truncated: bool = false
+    pub redacted: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AuditFilter {
+    pub before_seq: Option<u64> = .None
+    pub limit: u64 = 50
+    pub event_type: Option<str> = .None
+    pub outcome: Option<str> = .None
+    pub principal_id: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct OverviewCounts {
+    pub resolvers: u64 = 0
+    pub prometheus_instances: u64 = 0
+    pub proxmox_nodes: u64 = 0
+    pub named_probes: u64 = 0
+    pub upstreams: u64 = 0
+    pub enabled_upstreams: u64 = 0
+    pub tools: u64 = 0
+    pub allowlisted_tools: u64 = 0
+    pub principals: u64 = 0
+    pub enabled_principals: u64 = 0
+    pub groups: u64 = 0
+    pub active_certs: u64 = 0
+    pub revoked_certs: u64 = 0
+    pub trusted_cas: u64 = 0
+    pub roles: u64 = 0
+    pub audit_events: u64 = 0
+}

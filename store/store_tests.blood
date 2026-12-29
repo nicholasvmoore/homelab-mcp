@@ -1,0 +1,704 @@
+namespace homelab_obs_store
+
+priv const EXAMPLE_CONFIG_JSON: str = """
+{
+  "server_name": "homelab-obs-mcp",
+  "max_output_bytes": 65536,
+  "resolvers": [
+    { "name": "lan_dns", "ip": "192.0.2.1" },
+    { "name": "quad9", "ip": "9.9.9.9" }
+  ],
+  "prometheus": [
+    {
+      "name": "primary",
+      "ssh_target": "ops@192.0.2.10",
+      "url": "http://127.0.0.1:9090"
+    }
+  ],
+  "proxmox": [
+    {
+      "name": "pve1",
+      "ssh_target": "monitor@192.0.2.20"
+    }
+  ],
+  "probes": [
+    {
+      "name": "site_a_route",
+      "description": "Verify site-to-site route on gateway A",
+      "ssh_target": "monitor@192.0.2.1",
+      "command": "ip route get 198.51.100.10",
+      "expect_contains": "via 192.0.2.4"
+    }
+  ],
+  "upstreams": [
+    {
+      "name": "forgejo",
+      "description": "Read-only Forgejo MCP upstream",
+      "command": "/usr/local/bin/forgejo-mcp-rs",
+      "args": ["--read-only"],
+      "allowed_tools": ["list_prs", "get_file"],
+      "timeout_s": 20
+    }
+  ],
+  "tailscale_enabled": true
+}
+"""
+
+priv fn make_audit_input(i: u64, event_type: str, outcome: str, principal_id: Option<str>) -> AuditEventInput {
+    AuditEventInput {
+        ts: "2026-01-01T00:00:${i}Z",
+        event_id: "evt-$i",
+        plane: "mcp",
+        event_type: event_type.clone(),
+        principal_id: principal_id.clone(),
+        auth_method: .Some("mtls"),
+        cred_id: .Some("cert-1"),
+        action: "tool.call",
+        target: .Some("forgejo__list_prs"),
+        decision: "allow",
+        deny_reason: .None,
+        rule_id: .Some("pol-1"),
+        outcome: outcome.clone(),
+        duration_ms: 12 + i,
+        output_bytes: 256,
+        truncated: false,
+        redacted: false,
+    }
+}
+
+test "store: idempotent migrations on empty and pre-migrated DB" {
+    provide { std.sys.Clock.Fixed } {
+        // 1. Empty memory DB: first migrate applies 1, second applies 0.
+        provide { sql.sqlite.Memory } {
+            let applied1 = init_schema()?
+            assert applied1 == 1
+            let applied2 = init_schema()?
+            assert applied2 == 0
+            let settings = get_gateway_settings()?
+            assert settings.id == 1
+            assert settings.server_name == "homelab-obs-mcp"
+            assert settings.max_output_bytes == 65_536
+            assert settings.audit_max_rows == 10_000
+            assert settings.audit_next_seq == 1
+        }
+
+        // 2. MemoryWith pre-migrated DB: init_schema is a no-op (returns 0).
+        let migs = migrations()
+        provide { sql.sqlite.MemoryWith(migrations: move migs) } {
+            let applied = init_schema()?
+            assert applied == 0
+            let settings = get_gateway_settings()?
+            assert settings.server_name == "homelab-obs-mcp"
+        }
+    }
+}
+
+test "store: ObsConfig import and export round-trip matches config.example.json" {
+    let migs = migrations()
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: move migs) } {
+        let cfg = std.json.decode<homelab_obs_core.ObsConfig>(EXAMPLE_CONFIG_JSON)?
+        import_obs_config(cfg, "2026-01-01T00:00:00Z")?
+        let exported = export_obs_config()?
+        assert exported == cfg
+
+        // Re-importing with updated fields is idempotent and updates values in place.
+        let cfg2 = homelab_obs_core.ObsConfig {
+            server_name: "homelab-obs-updated",
+            max_output_bytes: 32_768,
+            resolvers: cfg.resolvers.clone(),
+            prometheus: cfg.prometheus.clone(),
+            proxmox: cfg.proxmox.clone(),
+            probes: cfg.probes.clone(),
+            upstreams: cfg.upstreams.clone(),
+            tailscale_enabled: false,
+        }
+        import_obs_config(cfg2, "2026-01-02T00:00:00Z")?
+        let exported2 = export_obs_config()?
+        assert exported2 == cfg2
+
+        // Invalid config fails validation and leaves stored config intact.
+        let bad = homelab_obs_core.ObsConfig {
+            server_name: "homelab-obs-bad",
+            max_output_bytes: 100,
+            tailscale_enabled: false,
+        }
+        match try import_obs_config(bad, "2026-01-03T00:00:00Z") {
+            .Err(.Config(.InvalidBounds)) => ()
+            _ => assert false
+        }
+        assert export_obs_config()? == cfg2
+    }
+}
+
+test "store: CHECK constraints, UNIQUE bindings, and FK ON DELETE CASCADE" {
+    let migs = migrations()
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: move migs) } {
+        // Reject gateway_settings max_output_bytes = 100 (must be 1024..262144).
+        let bad_settings = GatewaySettings {
+            id: 1,
+            server_name: "homelab-obs-mcp",
+            max_output_bytes: 100,
+            tailscale_enabled: false,
+            allow_command_mutations: true,
+            audit_max_rows: 10_000,
+            audit_next_seq: 1,
+        }
+        match try upsert_gateway_settings(bad_settings) {
+            .Err(.Constraint) => ()
+            _ => assert false
+        }
+
+        // Reject gateway_settings audit_max_rows = 50 (must be 100..100000).
+        let bad_ring = GatewaySettings {
+            id: 1,
+            server_name: "homelab-obs-mcp",
+            max_output_bytes: 65_536,
+            tailscale_enabled: false,
+            allow_command_mutations: true,
+            audit_max_rows: 50,
+            audit_next_seq: 1,
+        }
+        match try upsert_gateway_settings(bad_ring) {
+            .Err(.Constraint) => ()
+            _ => assert false
+        }
+
+        // Reject upstream timeout_s = 0 (must be 1..20).
+        let bad_timeout = UpstreamRecord {
+            id: "up-bad-timeout",
+            command_or_url: "/usr/local/bin/mcp",
+            timeout_s: 0,
+            updated_at: "2026-01-01T00:00:00Z",
+        }
+        match try upsert_upstream(bad_timeout) {
+            .Err(.Constraint) => ()
+            _ => assert false
+        }
+
+        // Reject upstream max_output_bytes = 100 (must be 1024..262144).
+        let bad_up_bytes = UpstreamRecord {
+            id: "up-bad-bytes",
+            command_or_url: "/usr/local/bin/mcp",
+            max_output_bytes: 100,
+            updated_at: "2026-01-01T00:00:00Z",
+        }
+        match try upsert_upstream(bad_up_bytes) {
+            .Err(.Constraint) => ()
+            _ => assert false
+        }
+
+        // Reject duplicate (auth_method, issuer, subject) binding on principals.
+        let p1 = PrincipalRecord {
+            id: "pr-1",
+            kind: "agent",
+            auth_method: "mtls",
+            issuer: "CN=homelab-ca.example.internal",
+            subject: "spiffe://example.internal/agent/alpha",
+            display_name: "Alpha Agent",
+            enabled: true,
+            created_at: "2026-01-01T00:00:00Z",
+        }
+        create_principal(p1)?
+
+        let p2_dup = PrincipalRecord {
+            id: "pr-2",
+            kind: "agent",
+            auth_method: "mtls",
+            issuer: "CN=homelab-ca.example.internal",
+            subject: "spiffe://example.internal/agent/alpha",
+            display_name: "Duplicate Binding",
+            enabled: true,
+            created_at: "2026-01-01T00:00:00Z",
+        }
+        match try create_principal(p2_dup) {
+            .Err(.Conflict) => ()
+            _ => assert false
+        }
+
+        // Reject orphan tool referencing missing upstream (FK enforcement).
+        let orphan_tool = ToolRecord {
+            upstream_id: "nonexistent",
+            tool_name: "list_items",
+        }
+        match try upsert_tool(orphan_tool) {
+            .Err(.Constraint) => ()
+            _ => assert false
+        }
+
+        // Verify ON DELETE CASCADE: deleting upstream deletes its tools.
+        upsert_upstream(UpstreamRecord {
+            id: "forgejo",
+            description: "Forgejo upstream",
+            transport: "stdio",
+            command_or_url: "/usr/local/bin/forgejo-mcp",
+            args_json: "[\"--read-only\"]",
+            timeout_s: 15,
+            idle_timeout_s: 60,
+            max_output_bytes: 65_536,
+            enabled: true,
+            updated_at: "2026-01-01T00:00:00Z",
+        })?
+        upsert_tool(ToolRecord {
+            upstream_id: "forgejo",
+            tool_name: "list_prs",
+            allowlisted: true,
+            access_class: "read_only",
+            description: "List pull requests",
+            input_schema_json: "{}",
+            schema_hash: "sha256:abc",
+            last_refreshed_at: .Some("2026-01-01T00:00:00Z"),
+        })?
+        assert list_upstream_tools("forgejo")?.len() == 1
+        assert delete_upstream("forgejo")?
+        assert list_upstream_tools("forgejo")?.len() == 0
+        assert list_tools()?.len() == 0
+
+        // Verify ON DELETE CASCADE: deleting principal deletes certs, roles, groups, admin auth, sessions.
+        upsert_group(GroupRecord { id: "grp-ops", display_name: "Ops" })?
+        add_principal_to_group("pr-1", "grp-ops")?
+        upsert_role(RoleRecord { id: "role-ro", description: "Read only" })?
+        assign_principal_role("pr-1", "role-ro")?
+        insert_cert(CertRecord {
+            cert_id: "cert-1",
+            principal_id: "pr-1",
+            serial_hex: "01ab",
+            sha256_hex: "deadbeef01",
+            subject_dn: "CN=alpha.example.internal",
+            san_uri: .Some("spiffe://example.internal/agent/alpha"),
+            not_before: "2026-01-01T00:00:00Z",
+            not_after: "2027-01-01T00:00:00Z",
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        upsert_admin_credential(AdminCredentialRecord {
+            username: "admin",
+            principal_id: "pr-1",
+            password_hash: "$$argon2id$$dummy",
+            updated_at: "2026-01-01T00:00:00Z",
+        })?
+        create_admin_session(AdminSessionRecord {
+            token_hash: "tok-hash-1",
+            username: "admin",
+            principal_id: "pr-1",
+            csrf_token: "csrf-1",
+            created_at_s: 1_700_000_000,
+            expires_at_s: 1_700_003_600,
+        })?
+
+        assert delete_principal("pr-1")?
+        assert list_certs()?.len() == 0
+        assert list_principal_role_ids("pr-1")?.len() == 0
+        assert list_principal_group_ids("pr-1")?.len() == 0
+        assert get_admin_credential("admin")?.is_none()
+        assert get_admin_session("tok-hash-1")?.is_none()
+    }
+}
+
+test "store: principal, cert revocation, roles, policies, admin sessions, and CRUD lifecycle" {
+    let migs = migrations()
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: move migs) } {
+        // CAs & auth providers
+        upsert_ca(TrustedCaRecord {
+            id: "ca-root",
+            subject_dn: "CN=Homelab Root CA",
+            sha256_hex: "ca001122",
+            cert_pem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
+            is_signing: true,
+            active: true,
+            not_before: "2026-01-01T00:00:00Z",
+            not_after: "2036-01-01T00:00:00Z",
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        upsert_ca(TrustedCaRecord {
+            id: "ca-old",
+            subject_dn: "CN=Old CA",
+            sha256_hex: "ca998877",
+            cert_pem: "-----BEGIN CERTIFICATE-----\nMIIC\n-----END CERTIFICATE-----",
+            is_signing: false,
+            active: false,
+            not_before: "2020-01-01T00:00:00Z",
+            not_after: "2025-01-01T00:00:00Z",
+            created_at: "2020-01-01T00:00:00Z",
+        })?
+        assert list_cas()?.len() == 2
+        assert get_active_cas()?.len() == 1
+        assert get_active_cas()?[0].id == "ca-root"
+
+        upsert_auth_provider(AuthProviderRecord {
+            id: "mtls-default",
+            kind: "mtls",
+            enabled: true,
+            config_json: "{\"require_client_cert\":true}",
+            updated_at: "2026-01-01T00:00:00Z",
+        })?
+        assert list_auth_providers()?.len() == 1
+        assert get_auth_provider("mtls-default")?.is_some()
+
+        // Targets & tools CRUD
+        upsert_resolver(homelab_obs_core.ResolverConfig { name: "dns1", ip: "192.0.2.53" })?
+        upsert_prometheus(homelab_obs_core.PrometheusConfig {
+            name: "prom1",
+            ssh_target: "ops@192.0.2.10",
+            url: "http://127.0.0.1:9090",
+        })?
+        upsert_proxmox(homelab_obs_core.ProxmoxConfig {
+            name: "pve1",
+            ssh_target: "monitor@192.0.2.20",
+        })?
+        upsert_probe(homelab_obs_core.NamedProbeConfig {
+            name: "gw_check",
+            description: "Check gateway",
+            ssh_target: "monitor@192.0.2.1",
+            command: "ip route show",
+            expect_contains: .Some("default"),
+        })?
+        assert list_resolvers()?.len() == 1
+        assert list_prometheus()?.len() == 1
+        assert list_proxmox()?.len() == 1
+        assert list_probes()?.len() == 1
+
+        upsert_upstream(UpstreamRecord {
+            id: "gitea",
+            description: "Git MCP",
+            transport: "stdio",
+            command_or_url: "/usr/local/bin/git-mcp",
+            args_json: "[]",
+            timeout_s: 10,
+            idle_timeout_s: 120,
+            max_output_bytes: 32_768,
+            enabled: true,
+            updated_at: "2026-01-01T00:00:00Z",
+        })?
+        assert get_upstream("gitea")?.is_some()
+        assert list_upstreams()?.len() == 1
+        upsert_tool(ToolRecord {
+            upstream_id: "gitea",
+            tool_name: "list_issues",
+            allowlisted: false,
+            access_class: "read_only",
+        })?
+        assert set_tool_allowlisted("gitea", "list_issues", true)?
+        assert list_upstream_tools("gitea")?[0].allowlisted
+
+        // Principals, groups, direct + inherited roles, policies & admin IAM check
+        create_principal(PrincipalRecord {
+            id: "pr-admin",
+            kind: "human",
+            auth_method: "mtls",
+            issuer: "CN=Homelab Root CA",
+            subject: "CN=alice.example.internal",
+            display_name: "Alice Admin",
+            enabled: true,
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        let by_bind = get_principal_by_binding("mtls", "CN=Homelab Root CA", "CN=alice.example.internal")?
+        assert by_bind is .Some(p) && p.id == "pr-admin"
+        assert get_principal("pr-admin")?.is_some()
+        assert list_principals()?.len() == 1
+
+        upsert_group(GroupRecord { id: "grp-admins", display_name: "Admins" })?
+        add_principal_to_group("pr-admin", "grp-admins")?
+        assert list_groups()?.len() == 1
+
+        upsert_role(RoleRecord {
+            id: "role-observer",
+            description: "Read-only observer",
+            max_output_bytes: .Some(32_768),
+            max_timeout_s: .Some(10),
+            require_read_only: true,
+        })?
+        upsert_role(RoleRecord {
+            id: "role-iam-admin",
+            description: "IAM administrator",
+            max_output_bytes: .None,
+            max_timeout_s: .None,
+            require_read_only: false,
+        })?
+        assert list_roles()?.len() == 2
+
+        assign_principal_role("pr-admin", "role-observer")?
+        assign_group_role("grp-admins", "role-iam-admin")?
+        // Also assign observer via group to prove deduplication in list_effective_role_ids.
+        assign_group_role("grp-admins", "role-observer")?
+
+        let direct_roles = list_principal_role_ids("pr-admin")?
+        assert direct_roles == ["role-observer"]
+        let eff_roles = list_effective_role_ids("pr-admin")?
+        assert eff_roles == ["role-iam-admin", "role-observer"]
+
+        // Before adding admin.iam allow policy, has_admin_iam_principal is false.
+        assert !has_admin_iam_principal()?
+
+        add_role_policy(RolePolicyRecord {
+            id: "pol-allow-iam",
+            role_id: "role-iam-admin",
+            effect: "allow",
+            action: "admin.iam",
+            allowed_targets_json: .None,
+        })?
+        assert list_role_policies("role-iam-admin")?.len() == 1
+        assert has_admin_iam_principal()?
+
+        // Explicit deny overrides allow.
+        add_role_policy(RolePolicyRecord {
+            id: "pol-deny-iam",
+            role_id: "role-observer",
+            effect: "deny",
+            action: "admin.iam",
+            allowed_targets_json: .None,
+        })?
+        assert !has_admin_iam_principal()?
+        assert delete_role_policy("pol-deny-iam")?
+        assert has_admin_iam_principal()?
+
+        // Disabling principal drops admin IAM availability until re-enabled.
+        assert set_principal_enabled("pr-admin", false)?
+        assert !has_admin_iam_principal()?
+        assert set_principal_enabled("pr-admin", true)?
+        assert has_admin_iam_principal()?
+
+        // Certs & revocation
+        insert_cert(CertRecord {
+            cert_id: "cert-active",
+            principal_id: "pr-admin",
+            serial_hex: "1001",
+            sha256_hex: "aa11",
+            subject_dn: "CN=alice.example.internal",
+            san_uri: .Some("spiffe://example.internal/human/alice"),
+            not_before: "2026-01-01T00:00:00Z",
+            not_after: "2027-01-01T00:00:00Z",
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        insert_cert(CertRecord {
+            cert_id: "cert-revoke-me",
+            principal_id: "pr-admin",
+            serial_hex: "1002",
+            sha256_hex: "bb22",
+            subject_dn: "CN=alice-laptop.example.internal",
+            san_uri: .None,
+            not_before: "2026-01-01T00:00:00Z",
+            not_after: "2027-01-01T00:00:00Z",
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        assert get_cert_by_sha256("aa11")?.is_some()
+        assert get_cert_by_id("cert-revoke-me")?.is_some()
+        assert list_certs_for_principal("pr-admin")?.len() == 2
+
+        assert revoke_cert("cert-revoke-me", "2026-02-01T00:00:00Z", .Some("key_compromise"))?
+        // Revoking an already-revoked cert returns false.
+        assert !revoke_cert("cert-revoke-me", "2026-02-02T00:00:00Z", .None)?
+        let revoked_cert = get_cert_by_id("cert-revoke-me")?
+        assert revoked_cert is .Some(rc) && rc.status == "revoked" && rc.revoked_reason == .Some("key_compromise")
+        assert list_revoked_serials()? == ["1002"]
+
+        // Admin credentials & session pruning
+        upsert_admin_credential(AdminCredentialRecord {
+            username: "alice",
+            principal_id: "pr-admin",
+            password_hash: "$$argon2id$$hash1",
+            updated_at: "2026-01-01T00:00:00Z",
+        })?
+        let cred = get_admin_credential("alice")?
+        assert cred is .Some(ac) && ac.principal_id == "pr-admin"
+
+        create_admin_session(AdminSessionRecord {
+            token_hash: "sess-expired",
+            username: "alice",
+            principal_id: "pr-admin",
+            csrf_token: "csrf-old",
+            created_at_s: 1000,
+            expires_at_s: 2000,
+        })?
+        create_admin_session(AdminSessionRecord {
+            token_hash: "sess-live",
+            username: "alice",
+            principal_id: "pr-admin",
+            csrf_token: "csrf-live",
+            created_at_s: 2500,
+            expires_at_s: 5000,
+        })?
+        let pruned = prune_expired_sessions(3000)?
+        assert pruned == 1
+        assert get_admin_session("sess-expired")?.is_none()
+        assert get_admin_session("sess-live")?.is_some()
+        assert delete_admin_session("sess-live")?
+        assert get_admin_session("sess-live")?.is_none()
+
+        // Overview counts check
+        let counts = get_overview_counts()?
+        assert counts.resolvers == 1
+        assert counts.prometheus_instances == 1
+        assert counts.proxmox_nodes == 1
+        assert counts.named_probes == 1
+        assert counts.upstreams == 1
+        assert counts.enabled_upstreams == 1
+        assert counts.tools == 1
+        assert counts.allowlisted_tools == 1
+        assert counts.principals == 1
+        assert counts.enabled_principals == 1
+        assert counts.groups == 1
+        assert counts.active_certs == 1
+        assert counts.revoked_certs == 1
+        assert counts.trusted_cas == 1
+        assert counts.roles == 2
+        assert counts.audit_events == 0
+
+        // Unassign and delete cleanup checks
+        assert unassign_principal_role("pr-admin", "role-observer")?
+        assert delete_resolver("dns1")?
+        assert delete_prometheus("prom1")?
+        assert delete_proxmox("pve1")?
+        assert delete_probe("gw_check")?
+        assert delete_role("role-observer")?
+    }
+}
+
+test "store: fixed-slot audit ring wraps at audit_max_rows and paginates without gaps" {
+    let migs = migrations()
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: move migs) } {
+        let s = get_gateway_settings()?
+        let resized = GatewaySettings {
+            id: 1,
+            server_name: s.server_name,
+            max_output_bytes: s.max_output_bytes,
+            tailscale_enabled: s.tailscale_enabled,
+            allow_command_mutations: s.allow_command_mutations,
+            audit_max_rows: 100,
+            audit_next_seq: s.audit_next_seq,
+        }
+        upsert_gateway_settings(resized)?
+
+        // Insert 150 audit events into a 100-slot ring.
+        for i in 1u64..151u64 {
+            let et = if i % 2 == 0 { "tool_call" } else { "auth_check" }
+            let oc = if i % 5 == 0 { "denied" } else { "ok" }
+            let pid: Option<str> = if i % 3 == 0 { .Some("pr-bot") } else { .Some("pr-human") }
+            let rec = append_audit_event(make_audit_input(i, et, oc, pid))?
+            assert rec.seq == i
+            assert rec.slot == (i - 1) % 100
+        }
+
+        // Exactly 100 rows must remain in the fixed-slot ring.
+        let counts = get_overview_counts()?
+        assert counts.audit_events == 100
+
+        // Cursor-paginate newest-to-oldest in pages of 23 and verify exact sequence 150..51.
+        let collected: Vec<u64> = []
+        let cursor: Option<u64> = .None
+        while true {
+            let page = list_audit_events(AuditFilter {
+                before_seq: cursor,
+                limit: 23,
+            })?
+            if page.is_empty() { break }
+            for ev in page {
+                collected.push(ev.seq)
+            }
+            let last_seq = page[page.len() - 1].seq
+            cursor = .Some(last_seq)
+        }
+        assert collected.len() == 100
+        for idx in 0u64..100u64 {
+            assert collected[idx] == 150u64 - idx
+        }
+
+        // Filtered query: event_type == "tool_call", outcome == "denied", principal_id == "pr-bot"
+        // In 51..=150, divisible by lcm(2, 5, 3) = 30 -> 60, 90, 120, 150 (4 events, DESC).
+        let filtered = list_audit_events(AuditFilter {
+            limit: 50,
+            event_type: .Some("tool_call"),
+            outcome: .Some("denied"),
+            principal_id: .Some("pr-bot"),
+        })?
+        assert filtered.len() == 4
+        assert filtered[0].seq == 150
+        assert filtered[1].seq == 120
+        assert filtered[2].seq == 90
+        assert filtered[3].seq == 60
+    }
+}
+
+test "store: models enforce deny_unknown_fields in JSON decoding" {
+    let bad_json = "{\"id\":\"grp-1\",\"display_name\":\"Ops\",\"extra_field\":true}"
+    assert (try std.json.decode<GroupRecord>(bad_json)).is_err()
+
+    let good_json = "{\"id\":\"grp-1\",\"display_name\":\"Ops\"}"
+    let g = std.json.decode<GroupRecord>(good_json)?
+    assert g.id == "grp-1"
+    assert g.display_name == "Ops"
+}
+
+priv fn stat_mtime_and_len(path: str) -> Option<(u64, i64)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        return .None
+    }
+    let st = std.sys.Fs.stat(path)?
+    .Some((st.len, st.modified.ns))
+}
+
+test "store: real file WAL DB has zero idle disk writes and checkpoint_and_backup produces readable DB" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "homelab-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let db_path = tmp.join("state.db")?
+        let wal_path = tmp.join("state.db-wal")?
+        let shm_path = tmp.join("state.db-shm")?
+        let backup_path = tmp.join("state-backup.db")?
+
+        let cfg = std.json.decode<homelab_obs_core.ObsConfig>(EXAMPLE_CONFIG_JSON)?
+
+        provide { sql.sqlite.Open(db_path, readers: 1, busy_ms: 2_000) } {
+            let applied = init_schema()?
+            assert applied == 1
+
+            let mode = sql.sqlite.Sqlite.pragma_str("journal_mode")?
+            assert mode == "wal"
+
+            import_obs_config(cfg, "2026-01-01T00:00:00Z")?
+            let ev1 = append_audit_event(make_audit_input(1, "tool_call", "ok", .Some("pr-1")))?
+            assert ev1.seq == 1
+
+            // Snapshot DB/WAL/SHM file lengths and mtimes before idle window.
+            let db_before = stat_mtime_and_len(db_path)?
+            let wal_before = stat_mtime_and_len(wal_path)?
+            let shm_before = stat_mtime_and_len(shm_path)?
+            assert db_before.is_some()
+
+            // Idle wait: no queries, no writes, no background loops.
+            std.sys.Clock.sleep(std.time.Duration { ns: 150_000_000 })
+
+            let db_after = stat_mtime_and_len(db_path)?
+            let wal_after = stat_mtime_and_len(wal_path)?
+            let shm_after = stat_mtime_and_len(shm_path)?
+            assert db_after == db_before
+            assert wal_after == wal_before
+            assert shm_after == shm_before
+
+            // Reject invalid backup targets.
+            match try checkpoint_and_backup("") {
+                .Err(.InvalidInput) => ()
+                _ => assert false
+            }
+            match try checkpoint_and_backup(db_path) {
+                .Err(.InvalidInput) => ()
+                _ => assert false
+            }
+
+            // Checkpoint and create standalone backup.
+            let ckpt = checkpoint_and_backup(backup_path)?
+            assert ckpt.busy == 0
+        }
+
+        // Open the backup file independently (without any -wal/-shm sidecars) and verify contents.
+        assert std.sys.Fs.exists(backup_path)?
+        provide { sql.sqlite.Open(backup_path, readers: 0, busy_ms: 2_000) } {
+            assert init_schema()? == 0
+            let restored = export_obs_config()?
+            assert restored == cfg
+            let events = list_audit_events(AuditFilter { limit: 10 })?
+            assert events.len() == 1
+            assert events[0].seq == 1
+            assert events[0].event_id == "evt-1"
+        }
+    }
+}

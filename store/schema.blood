@@ -1,0 +1,215 @@
+namespace homelab_obs_store
+
+pub const SCHEMA_VERSION: i64 = 1
+
+/// Initial v1 SQLite schema applied via `sql.migrate` (which manages
+/// `schema_migrations` atomically with SHA-256 checksum verification).
+pub const MIGRATION_V1_SQL: str = """
+CREATE TABLE IF NOT EXISTS gateway_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    server_name TEXT NOT NULL,
+    max_output_bytes INTEGER NOT NULL CHECK (max_output_bytes BETWEEN 1024 AND 262144),
+    tailscale_enabled INTEGER NOT NULL DEFAULT 0 CHECK (tailscale_enabled IN (0, 1)),
+    allow_command_mutations INTEGER NOT NULL DEFAULT 1 CHECK (allow_command_mutations IN (0, 1)),
+    audit_max_rows INTEGER NOT NULL DEFAULT 10000 CHECK (audit_max_rows BETWEEN 100 AND 100000),
+    audit_next_seq INTEGER NOT NULL DEFAULT 1
+);
+
+INSERT OR IGNORE INTO gateway_settings (
+    id,
+    server_name,
+    max_output_bytes,
+    tailscale_enabled,
+    allow_command_mutations,
+    audit_max_rows,
+    audit_next_seq
+) VALUES (1, 'homelab-obs-mcp', 65536, 0, 1, 10000, 1);
+
+CREATE TABLE IF NOT EXISTS auth_providers (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('mtls', 'oidc')),
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    config_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS trusted_cas (
+    id TEXT PRIMARY KEY,
+    subject_dn TEXT NOT NULL,
+    sha256_hex TEXT NOT NULL UNIQUE,
+    cert_pem TEXT NOT NULL,
+    is_signing INTEGER NOT NULL DEFAULT 0 CHECK (is_signing IN (0, 1)),
+    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    not_before TEXT NOT NULL,
+    not_after TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS resolvers (
+    name TEXT PRIMARY KEY,
+    ip TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS prometheus_instances (
+    name TEXT PRIMARY KEY,
+    ssh_target TEXT NOT NULL,
+    url TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS proxmox_nodes (
+    name TEXT PRIMARY KEY,
+    ssh_target TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS named_probes (
+    name TEXT PRIMARY KEY,
+    description TEXT NOT NULL,
+    ssh_target TEXT NOT NULL,
+    command TEXT NOT NULL,
+    expect_contains TEXT
+);
+
+CREATE TABLE IF NOT EXISTS upstreams (
+    id TEXT PRIMARY KEY,
+    description TEXT NOT NULL DEFAULT '',
+    transport TEXT NOT NULL DEFAULT 'stdio' CHECK (transport IN ('stdio', 'streamable_http')),
+    command_or_url TEXT NOT NULL,
+    args_json TEXT NOT NULL DEFAULT '[]',
+    timeout_s INTEGER NOT NULL DEFAULT 20 CHECK (timeout_s BETWEEN 1 AND 20),
+    idle_timeout_s INTEGER NOT NULL DEFAULT 0 CHECK (idle_timeout_s BETWEEN 0 AND 3600),
+    max_output_bytes INTEGER NOT NULL DEFAULT 65536 CHECK (max_output_bytes BETWEEN 1024 AND 262144),
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tools (
+    upstream_id TEXT NOT NULL REFERENCES upstreams(id) ON DELETE CASCADE,
+    tool_name TEXT NOT NULL,
+    allowlisted INTEGER NOT NULL DEFAULT 0 CHECK (allowlisted IN (0, 1)),
+    access_class TEXT NOT NULL DEFAULT 'read_only' CHECK (access_class IN ('read_only', 'mutating')),
+    description TEXT NOT NULL DEFAULT '',
+    input_schema_json TEXT NOT NULL DEFAULT '{}',
+    schema_hash TEXT NOT NULL DEFAULT '',
+    last_refreshed_at TEXT,
+    PRIMARY KEY (upstream_id, tool_name)
+);
+
+CREATE TABLE IF NOT EXISTS principals (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('human', 'agent', 'service')),
+    auth_method TEXT NOT NULL CHECK (auth_method IN ('mtls', 'oidc')),
+    issuer TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    created_at TEXT NOT NULL,
+    UNIQUE (auth_method, issuer, subject)
+);
+
+CREATE TABLE IF NOT EXISTS groups (
+    id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS principal_groups (
+    principal_id TEXT NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    PRIMARY KEY (principal_id, group_id)
+);
+
+CREATE TABLE IF NOT EXISTS principal_credentials (
+    cert_id TEXT PRIMARY KEY,
+    principal_id TEXT NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+    serial_hex TEXT NOT NULL UNIQUE,
+    sha256_hex TEXT NOT NULL UNIQUE,
+    subject_dn TEXT NOT NULL,
+    san_uri TEXT,
+    not_before TEXT NOT NULL,
+    not_after TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+    revoked_at TEXT,
+    revoked_reason TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS roles (
+    id TEXT PRIMARY KEY,
+    description TEXT NOT NULL DEFAULT '',
+    max_output_bytes INTEGER,
+    max_timeout_s INTEGER,
+    require_read_only INTEGER NOT NULL DEFAULT 1 CHECK (require_read_only IN (0, 1))
+);
+
+CREATE TABLE IF NOT EXISTS principal_roles (
+    principal_id TEXT NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+    role_id TEXT NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+    PRIMARY KEY (principal_id, role_id)
+);
+
+CREATE TABLE IF NOT EXISTS group_roles (
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    role_id TEXT NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+    PRIMARY KEY (group_id, role_id)
+);
+
+CREATE TABLE IF NOT EXISTS role_policies (
+    id TEXT PRIMARY KEY,
+    role_id TEXT NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+    effect TEXT NOT NULL CHECK (effect IN ('allow', 'deny')),
+    action TEXT NOT NULL,
+    allowed_targets_json TEXT
+);
+
+CREATE TABLE IF NOT EXISTS admin_credentials (
+    username TEXT PRIMARY KEY,
+    principal_id TEXT NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+    password_hash TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS admin_sessions (
+    token_hash TEXT PRIMARY KEY,
+    username TEXT NOT NULL REFERENCES admin_credentials(username) ON DELETE CASCADE,
+    principal_id TEXT NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+    csrf_token TEXT NOT NULL,
+    created_at_s INTEGER NOT NULL,
+    expires_at_s INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+    slot INTEGER PRIMARY KEY,
+    seq INTEGER NOT NULL UNIQUE,
+    ts TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    plane TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    principal_id TEXT,
+    auth_method TEXT,
+    cred_id TEXT,
+    action TEXT NOT NULL,
+    target TEXT,
+    decision TEXT NOT NULL,
+    deny_reason TEXT,
+    rule_id TEXT,
+    outcome TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    output_bytes INTEGER NOT NULL DEFAULT 0,
+    truncated INTEGER NOT NULL DEFAULT 0,
+    redacted INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_principal_credentials_principal ON principal_credentials(principal_id);
+CREATE INDEX IF NOT EXISTS idx_role_policies_role ON role_policies(role_id);
+CREATE INDEX IF NOT EXISTS idx_admin_sessions_expires ON admin_sessions(expires_at_s);
+CREATE INDEX IF NOT EXISTS idx_audit_events_seq ON audit_events(seq DESC);
+"""
+
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: SCHEMA_VERSION,
+            name: "v1_initial_schema",
+            up: MIGRATION_V1_SQL,
+        },
+    ]
+}

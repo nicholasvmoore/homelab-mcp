@@ -1,0 +1,1153 @@
+namespace homelab_obs_store
+
+@derive(sql.Row)
+priv struct ResolverRow {
+    name: str
+    ip: str
+}
+
+@derive(sql.Row)
+priv struct PrometheusRow {
+    name: str
+    ssh_target: str
+    url: str
+}
+
+@derive(sql.Row)
+priv struct ProxmoxRow {
+    name: str
+    ssh_target: str
+}
+
+@derive(sql.Row)
+priv struct NamedProbeRow {
+    name: str
+    description: str
+    ssh_target: str
+    command: str
+    expect_contains: Option<str>
+}
+
+@derive(sql.Row)
+priv struct SingleStrRow {
+    val: str
+}
+
+@derive(sql.Row)
+priv struct DbListRow {
+    seq: i64
+    name: str
+    file: str
+}
+
+@derive(sql.Row)
+priv struct AuditCursorState {
+    audit_max_rows: u64
+    audit_next_seq: u64
+}
+
+priv fn exec_q(q: sql.Query) -> i64 needs { sql.Db } fails { StoreError } {
+    try {
+        q.exec()?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+}
+
+priv fn query_all_q<T: sql.Row>(q: sql.Query) -> Vec<T> needs { sql.Db } fails { StoreError } {
+    try {
+        q.query_as<T>()?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+}
+
+priv fn query_one_q<T: sql.Row>(q: sql.Query) -> T needs { sql.Db } fails { StoreError } {
+    try {
+        q.query_one<T>()?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+}
+
+priv fn query_opt_q<T: sql.Row>(q: sql.Query) -> Option<T> needs { sql.Db } fails { StoreError } {
+    try {
+        q.query_opt<T>()?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+}
+
+priv fn scalar_u64(q: sql.Query) -> u64 needs { sql.Db } fails { StoreError } {
+    try {
+        let n: i64 = q.scalar<i64>()?
+        if n < 0 { 0u64 } else { n.to_u64() }
+    } catch {
+        e => fail map_sql_error(e)
+    }
+}
+
+priv fn contains_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+/// Apply all pending forward-only schema migrations idempotently.
+/// Returns the count of newly applied migrations.
+pub fn init_schema() -> u64 needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    try {
+        sql.sqlite.Sqlite.pragma_exec("foreign_keys = ON")?
+        let migs = migrations()
+        sql.migrate(migs.view_of())?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+}
+
+// --- Gateway Settings ---
+
+pub fn get_gateway_settings() -> GatewaySettings needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    query_one_q<GatewaySettings>(sql"""
+        SELECT id, server_name, max_output_bytes, tailscale_enabled,
+               allow_command_mutations, audit_max_rows, audit_next_seq
+        FROM gateway_settings
+        WHERE id = 1
+    """)?
+}
+
+pub fn upsert_gateway_settings(s: GatewaySettings) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            let _ = tx.exec(sql"""
+                INSERT INTO gateway_settings (
+                    id, server_name, max_output_bytes, tailscale_enabled,
+                    allow_command_mutations, audit_max_rows, audit_next_seq
+                ) VALUES (
+                    ${s.id}, ${s.server_name}, ${s.max_output_bytes}, ${s.tailscale_enabled},
+                    ${s.allow_command_mutations}, ${s.audit_max_rows}, ${s.audit_next_seq}
+                )
+                ON CONFLICT(id) DO UPDATE SET
+                    server_name = excluded.server_name,
+                    max_output_bytes = excluded.max_output_bytes,
+                    tailscale_enabled = excluded.tailscale_enabled,
+                    allow_command_mutations = excluded.allow_command_mutations,
+                    audit_max_rows = excluded.audit_max_rows
+            """)?
+            let _ = tx.exec(sql"""
+                DELETE FROM audit_events WHERE slot >= ${s.audit_max_rows}
+            """)?
+        })?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+}
+
+// --- ObsConfig Import / Export ---
+
+pub fn import_obs_config(cfg: homelab_obs_core.ObsConfig, now_ts: str) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    match try homelab_obs_core.validate_config(cfg) {
+        .Ok(_) => ()
+        .Err(e) => fail .Config(e)
+    }
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            let _ = tx.exec(sql"""
+                INSERT INTO gateway_settings (
+                    id, server_name, max_output_bytes, tailscale_enabled,
+                    allow_command_mutations, audit_max_rows, audit_next_seq
+                ) VALUES (
+                    1, ${cfg.server_name}, ${cfg.max_output_bytes}, ${cfg.tailscale_enabled},
+                    1, 10000, 1
+                )
+                ON CONFLICT(id) DO UPDATE SET
+                    server_name = excluded.server_name,
+                    max_output_bytes = excluded.max_output_bytes,
+                    tailscale_enabled = excluded.tailscale_enabled
+            """)?
+
+            for i in 0..cfg.resolvers.len() {
+                let r = cfg.resolvers[i]
+                let _ = tx.exec(sql"""
+                    INSERT INTO resolvers (name, ip)
+                    VALUES (${r.name}, ${r.ip})
+                    ON CONFLICT(name) DO UPDATE SET ip = excluded.ip
+                """)?
+            }
+
+            for i in 0..cfg.prometheus.len() {
+                let p = cfg.prometheus[i]
+                let _ = tx.exec(sql"""
+                    INSERT INTO prometheus_instances (name, ssh_target, url)
+                    VALUES (${p.name}, ${p.ssh_target}, ${p.url})
+                    ON CONFLICT(name) DO UPDATE SET
+                        ssh_target = excluded.ssh_target,
+                        url = excluded.url
+                """)?
+            }
+
+            for i in 0..cfg.proxmox.len() {
+                let p = cfg.proxmox[i]
+                let _ = tx.exec(sql"""
+                    INSERT INTO proxmox_nodes (name, ssh_target)
+                    VALUES (${p.name}, ${p.ssh_target})
+                    ON CONFLICT(name) DO UPDATE SET ssh_target = excluded.ssh_target
+                """)?
+            }
+
+            for i in 0..cfg.probes.len() {
+                let pr = cfg.probes[i]
+                let _ = tx.exec(sql"""
+                    INSERT INTO named_probes (name, description, ssh_target, command, expect_contains)
+                    VALUES (${pr.name}, ${pr.description}, ${pr.ssh_target}, ${pr.command}, ${pr.expect_contains})
+                    ON CONFLICT(name) DO UPDATE SET
+                        description = excluded.description,
+                        ssh_target = excluded.ssh_target,
+                        command = excluded.command,
+                        expect_contains = excluded.expect_contains
+                """)?
+            }
+
+            for i in 0..cfg.upstreams.len() {
+                let u = cfg.upstreams[i]
+                let args_json = std.json.encode(u.args)
+                let _ = tx.exec(sql"""
+                    INSERT INTO upstreams (
+                        id, description, transport, command_or_url, args_json,
+                        timeout_s, idle_timeout_s, max_output_bytes, enabled, updated_at
+                    ) VALUES (
+                        ${u.name}, ${u.description}, 'stdio', ${u.command}, ${args_json},
+                        ${u.timeout_s}, 0, ${cfg.max_output_bytes}, 1, ${now_ts}
+                    )
+                    ON CONFLICT(id) DO UPDATE SET
+                        description = excluded.description,
+                        transport = excluded.transport,
+                        command_or_url = excluded.command_or_url,
+                        args_json = excluded.args_json,
+                        timeout_s = excluded.timeout_s,
+                        max_output_bytes = excluded.max_output_bytes,
+                        enabled = excluded.enabled,
+                        updated_at = excluded.updated_at
+                """)?
+
+                for k in 0..u.allowed_tools.len() {
+                    let tool_name = u.allowed_tools[k]
+                    let _ = tx.exec(sql"""
+                        INSERT INTO tools (
+                            upstream_id, tool_name, allowlisted, access_class,
+                            description, input_schema_json, schema_hash, last_refreshed_at
+                        ) VALUES (
+                            ${u.name}, ${tool_name}, 1, 'read_only',
+                            '', '{}', '', NULL
+                        )
+                        ON CONFLICT(upstream_id, tool_name) DO UPDATE SET
+                            allowlisted = 1
+                    """)?
+                }
+            }
+        })?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+}
+
+pub fn export_obs_config() -> homelab_obs_core.ObsConfig needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let settings = get_gateway_settings()?
+
+    let res_rows = query_all_q<ResolverRow>(sql"SELECT name, ip FROM resolvers ORDER BY rowid ASC")?
+    let resolvers: Vec<homelab_obs_core.ResolverConfig> = []
+    for r in res_rows {
+        resolvers.push(homelab_obs_core.ResolverConfig { name: r.name.clone(), ip: r.ip.clone() })
+    }
+
+    let prom_rows = query_all_q<PrometheusRow>(sql"SELECT name, ssh_target, url FROM prometheus_instances ORDER BY rowid ASC")?
+    let prometheus: Vec<homelab_obs_core.PrometheusConfig> = []
+    for p in prom_rows {
+        prometheus.push(homelab_obs_core.PrometheusConfig {
+            name: p.name.clone(),
+            ssh_target: p.ssh_target.clone(),
+            url: p.url.clone(),
+        })
+    }
+
+    let pve_rows = query_all_q<ProxmoxRow>(sql"SELECT name, ssh_target FROM proxmox_nodes ORDER BY rowid ASC")?
+    let proxmox: Vec<homelab_obs_core.ProxmoxConfig> = []
+    for p in pve_rows {
+        proxmox.push(homelab_obs_core.ProxmoxConfig {
+            name: p.name.clone(),
+            ssh_target: p.ssh_target.clone(),
+        })
+    }
+
+    let probe_rows = query_all_q<NamedProbeRow>(sql"SELECT name, description, ssh_target, command, expect_contains FROM named_probes ORDER BY rowid ASC")?
+    let probes: Vec<homelab_obs_core.NamedProbeConfig> = []
+    for pr in probe_rows {
+        probes.push(homelab_obs_core.NamedProbeConfig {
+            name: pr.name.clone(),
+            description: pr.description.clone(),
+            ssh_target: pr.ssh_target.clone(),
+            command: pr.command.clone(),
+            expect_contains: pr.expect_contains.clone(),
+        })
+    }
+
+    let up_rows = query_all_q<UpstreamRecord>(sql"""
+        SELECT id, description, transport, command_or_url, args_json,
+               timeout_s, idle_timeout_s, max_output_bytes, enabled, updated_at
+        FROM upstreams
+        WHERE enabled = 1 AND transport = 'stdio'
+        ORDER BY rowid ASC
+    """)?
+    let upstreams: Vec<homelab_obs_core.UpstreamConfig> = []
+    for u in up_rows {
+        let args = match try std.json.decode<Vec<str>>(u.args_json) {
+            .Ok(v) => move v
+            .Err(_) => fail .InvalidJson
+        }
+        let tool_rows = query_all_q<SingleStrRow>(sql"""
+            SELECT tool_name AS val
+            FROM tools
+            WHERE upstream_id = ${u.id} AND allowlisted = 1
+            ORDER BY rowid ASC
+        """)?
+        let allowed_tools: Vec<str> = []
+        for t in tool_rows {
+            allowed_tools.push(t.val.clone())
+        }
+        upstreams.push(homelab_obs_core.UpstreamConfig {
+            name: u.id.clone(),
+            description: u.description.clone(),
+            command: u.command_or_url.clone(),
+            args: move args,
+            allowed_tools: move allowed_tools,
+            timeout_s: u.timeout_s,
+        })
+    }
+
+    homelab_obs_core.ObsConfig {
+        server_name: settings.server_name,
+        max_output_bytes: settings.max_output_bytes,
+        resolvers: move resolvers,
+        prometheus: move prometheus,
+        proxmox: move proxmox,
+        probes: move probes,
+        upstreams: move upstreams,
+        tailscale_enabled: settings.tailscale_enabled,
+    }
+}
+
+// --- Trusted CAs ---
+
+pub fn upsert_ca(ca: TrustedCaRecord) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let _ = exec_q(sql"""
+        INSERT INTO trusted_cas (
+            id, subject_dn, sha256_hex, cert_pem, is_signing, active,
+            not_before, not_after, created_at
+        ) VALUES (
+            ${ca.id}, ${ca.subject_dn}, ${ca.sha256_hex}, ${ca.cert_pem},
+            ${ca.is_signing}, ${ca.active}, ${ca.not_before}, ${ca.not_after}, ${ca.created_at}
+        )
+        ON CONFLICT(id) DO UPDATE SET
+            subject_dn = excluded.subject_dn,
+            sha256_hex = excluded.sha256_hex,
+            cert_pem = excluded.cert_pem,
+            is_signing = excluded.is_signing,
+            active = excluded.active,
+            not_before = excluded.not_before,
+            not_after = excluded.not_after
+    """)?
+}
+
+pub fn list_cas() -> Vec<TrustedCaRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    query_all_q<TrustedCaRecord>(sql"""
+        SELECT id, subject_dn, sha256_hex, cert_pem, is_signing, active,
+               not_before, not_after, created_at
+        FROM trusted_cas
+        ORDER BY id ASC
+    """)?
+}
+
+pub fn get_active_cas() -> Vec<TrustedCaRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    query_all_q<TrustedCaRecord>(sql"""
+        SELECT id, subject_dn, sha256_hex, cert_pem, is_signing, active,
+               not_before, not_after, created_at
+        FROM trusted_cas
+        WHERE active = 1
+        ORDER BY id ASC
+    """)?
+}
+
+pub fn delete_ca(id: str) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    exec_q(sql"DELETE FROM trusted_cas WHERE id = $id")? > 0
+}
+
+// --- Auth Providers ---
+
+pub fn upsert_auth_provider(p: AuthProviderRecord) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let _ = exec_q(sql"""
+        INSERT INTO auth_providers (id, kind, enabled, config_json, updated_at)
+        VALUES (${p.id}, ${p.kind}, ${p.enabled}, ${p.config_json}, ${p.updated_at})
+        ON CONFLICT(id) DO UPDATE SET
+            kind = excluded.kind,
+            enabled = excluded.enabled,
+            config_json = excluded.config_json,
+            updated_at = excluded.updated_at
+    """)?
+}
+
+pub fn get_auth_provider(id: str) -> Option<AuthProviderRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    query_opt_q<AuthProviderRecord>(sql"""
+        SELECT id, kind, enabled, config_json, updated_at
+        FROM auth_providers
+        WHERE id = $id
+    """)?
+}
+
+pub fn list_auth_providers() -> Vec<AuthProviderRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    query_all_q<AuthProviderRecord>(sql"""
+        SELECT id, kind, enabled, config_json, updated_at
+        FROM auth_providers
+        ORDER BY id ASC
+    """)?
+}
+
+pub fn delete_auth_provider(id: str) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    exec_q(sql"DELETE FROM auth_providers WHERE id = $id")? > 0
+}
+
+// --- Resolvers, Prometheus, Proxmox, Probes ---
+
+pub fn upsert_resolver(r: homelab_obs_core.ResolverConfig) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    match try homelab_obs_core.validate_ident(r.name) {
+        .Ok(_) => ()
+        .Err(e) => fail .Config(e)
+    }
+    match try homelab_obs_core.validate_ip_literal(r.ip) {
+        .Ok(_) => ()
+        .Err(e) => fail .Config(e)
+    }
+    let _ = exec_q(sql"""
+        INSERT INTO resolvers (name, ip)
+        VALUES (${r.name}, ${r.ip})
+        ON CONFLICT(name) DO UPDATE SET ip = excluded.ip
+    """)?
+}
+
+pub fn delete_resolver(name: str) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    exec_q(sql"DELETE FROM resolvers WHERE name = $name")? > 0
+}
+
+pub fn list_resolvers() -> Vec<homelab_obs_core.ResolverConfig> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let rows = query_all_q<ResolverRow>(sql"SELECT name, ip FROM resolvers ORDER BY name ASC")?
+    let out: Vec<homelab_obs_core.ResolverConfig> = []
+    for r in rows {
+        out.push(homelab_obs_core.ResolverConfig { name: r.name.clone(), ip: r.ip.clone() })
+    }
+    out
+}
+
+pub fn upsert_prometheus(p: homelab_obs_core.PrometheusConfig) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    match try homelab_obs_core.validate_ident(p.name) {
+        .Ok(_) => ()
+        .Err(e) => fail .Config(e)
+    }
+    match try homelab_obs_core.validate_ssh_target(p.ssh_target) {
+        .Ok(_) => ()
+        .Err(e) => fail .Config(e)
+    }
+    match try homelab_obs_core.validate_http_url(p.url) {
+        .Ok(_) => ()
+        .Err(e) => fail .Config(e)
+    }
+    let _ = exec_q(sql"""
+        INSERT INTO prometheus_instances (name, ssh_target, url)
+        VALUES (${p.name}, ${p.ssh_target}, ${p.url})
+        ON CONFLICT(name) DO UPDATE SET
+            ssh_target = excluded.ssh_target,
+            url = excluded.url
+    """)?
+}
+
+pub fn delete_prometheus(name: str) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    exec_q(sql"DELETE FROM prometheus_instances WHERE name = $name")? > 0
+}
+
+pub fn list_prometheus() -> Vec<homelab_obs_core.PrometheusConfig> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let rows = query_all_q<PrometheusRow>(sql"SELECT name, ssh_target, url FROM prometheus_instances ORDER BY name ASC")?
+    let out: Vec<homelab_obs_core.PrometheusConfig> = []
+    for p in rows {
+        out.push(homelab_obs_core.PrometheusConfig {
+            name: p.name.clone(),
+            ssh_target: p.ssh_target.clone(),
+            url: p.url.clone(),
+        })
+    }
+    out
+}
+
+pub fn upsert_proxmox(p: homelab_obs_core.ProxmoxConfig) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    match try homelab_obs_core.validate_ident(p.name) {
+        .Ok(_) => ()
+        .Err(e) => fail .Config(e)
+    }
+    match try homelab_obs_core.validate_ssh_target(p.ssh_target) {
+        .Ok(_) => ()
+        .Err(e) => fail .Config(e)
+    }
+    let _ = exec_q(sql"""
+        INSERT INTO proxmox_nodes (name, ssh_target)
+        VALUES (${p.name}, ${p.ssh_target})
+        ON CONFLICT(name) DO UPDATE SET ssh_target = excluded.ssh_target
+    """)?
+}
+
+pub fn delete_proxmox(name: str) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    exec_q(sql"DELETE FROM proxmox_nodes WHERE name = $name")? > 0
+}
+
+pub fn list_proxmox() -> Vec<homelab_obs_core.ProxmoxConfig> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let rows = query_all_q<ProxmoxRow>(sql"SELECT name, ssh_target FROM proxmox_nodes ORDER BY name ASC")?
+    let out: Vec<homelab_obs_core.ProxmoxConfig> = []
+    for p in rows {
+        out.push(homelab_obs_core.ProxmoxConfig { name: p.name.clone(), ssh_target: p.ssh_target.clone() })
+    }
+    out
+}
+
+pub fn upsert_probe(p: homelab_obs_core.NamedProbeConfig) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    match try homelab_obs_core.validate_ident(p.name) {
+        .Ok(_) => ()
+        .Err(e) => fail .Config(e)
+    }
+    match try homelab_obs_core.validate_ssh_target(p.ssh_target) {
+        .Ok(_) => ()
+        .Err(e) => fail .Config(e)
+    }
+    if p.command.is_empty() || p.command.len() > 512 {
+        fail .Config(.EmptyCommand)
+    }
+    let _ = exec_q(sql"""
+        INSERT INTO named_probes (name, description, ssh_target, command, expect_contains)
+        VALUES (${p.name}, ${p.description}, ${p.ssh_target}, ${p.command}, ${p.expect_contains})
+        ON CONFLICT(name) DO UPDATE SET
+            description = excluded.description,
+            ssh_target = excluded.ssh_target,
+            command = excluded.command,
+            expect_contains = excluded.expect_contains
+    """)?
+}
+
+pub fn delete_probe(name: str) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    exec_q(sql"DELETE FROM named_probes WHERE name = $name")? > 0
+}
+
+pub fn list_probes() -> Vec<homelab_obs_core.NamedProbeConfig> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let rows = query_all_q<NamedProbeRow>(sql"""
+        SELECT name, description, ssh_target, command, expect_contains
+        FROM named_probes
+        ORDER BY name ASC
+    """)?
+    let out: Vec<homelab_obs_core.NamedProbeConfig> = []
+    for pr in rows {
+        out.push(homelab_obs_core.NamedProbeConfig {
+            name: pr.name.clone(),
+            description: pr.description.clone(),
+            ssh_target: pr.ssh_target.clone(),
+            command: pr.command.clone(),
+            expect_contains: pr.expect_contains.clone(),
+        })
+    }
+    out
+}
+
+// --- Upstreams ---
+
+pub fn upsert_upstream(u: UpstreamRecord) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let _ = exec_q(sql"""
+        INSERT INTO upstreams (
+            id, description, transport, command_or_url, args_json,
+            timeout_s, idle_timeout_s, max_output_bytes, enabled, updated_at
+        ) VALUES (
+            ${u.id}, ${u.description}, ${u.transport}, ${u.command_or_url}, ${u.args_json},
+            ${u.timeout_s}, ${u.idle_timeout_s}, ${u.max_output_bytes}, ${u.enabled}, ${u.updated_at}
+        )
+        ON CONFLICT(id) DO UPDATE SET
+            description = excluded.description,
+            transport = excluded.transport,
+            command_or_url = excluded.command_or_url,
+            args_json = excluded.args_json,
+            timeout_s = excluded.timeout_s,
+            idle_timeout_s = excluded.idle_timeout_s,
+            max_output_bytes = excluded.max_output_bytes,
+            enabled = excluded.enabled,
+            updated_at = excluded.updated_at
+    """)?
+}
+
+pub fn delete_upstream(id: str) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    exec_q(sql"DELETE FROM upstreams WHERE id = $id")? > 0
+}
+
+pub fn list_upstreams() -> Vec<UpstreamRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    query_all_q<UpstreamRecord>(sql"""
+        SELECT id, description, transport, command_or_url, args_json,
+               timeout_s, idle_timeout_s, max_output_bytes, enabled, updated_at
+        FROM upstreams
+        ORDER BY id ASC
+    """)?
+}
+
+pub fn get_upstream(id: str) -> Option<UpstreamRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    query_opt_q<UpstreamRecord>(sql"""
+        SELECT id, description, transport, command_or_url, args_json,
+               timeout_s, idle_timeout_s, max_output_bytes, enabled, updated_at
+        FROM upstreams
+        WHERE id = $id
+    """)?
+}
+
+// --- Tools ---
+
+pub fn upsert_tool(t: ToolRecord) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let _ = exec_q(sql"""
+        INSERT INTO tools (
+            upstream_id, tool_name, allowlisted, access_class,
+            description, input_schema_json, schema_hash, last_refreshed_at
+        ) VALUES (
+            ${t.upstream_id}, ${t.tool_name}, ${t.allowlisted}, ${t.access_class},
+            ${t.description}, ${t.input_schema_json}, ${t.schema_hash}, ${t.last_refreshed_at}
+        )
+        ON CONFLICT(upstream_id, tool_name) DO UPDATE SET
+            allowlisted = excluded.allowlisted,
+            access_class = excluded.access_class,
+            description = excluded.description,
+            input_schema_json = excluded.input_schema_json,
+            schema_hash = excluded.schema_hash,
+            last_refreshed_at = excluded.last_refreshed_at
+    """)?
+}
+
+pub fn set_tool_allowlisted(upstream_id: str, tool_name: str, allowlisted: bool) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    exec_q(sql"""
+        UPDATE tools
+        SET allowlisted = $allowlisted
+        WHERE upstream_id = $upstream_id AND tool_name = $tool_name
+    """)? > 0
+}
+
+pub fn list_tools() -> Vec<ToolRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    query_all_q<ToolRecord>(sql"""
+        SELECT upstream_id, tool_name, allowlisted, access_class,
+               description, input_schema_json, schema_hash, last_refreshed_at
+        FROM tools
+        ORDER BY upstream_id ASC, tool_name ASC
+    """)?
+}
+
+pub fn list_upstream_tools(upstream_id: str) -> Vec<ToolRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    query_all_q<ToolRecord>(sql"""
+        SELECT upstream_id, tool_name, allowlisted, access_class,
+               description, input_schema_json, schema_hash, last_refreshed_at
+        FROM tools
+        WHERE upstream_id = $upstream_id
+        ORDER BY tool_name ASC
+    """)?
+}
+
+// --- Principals & Groups ---
+
+pub fn create_principal(p: PrincipalRecord) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let _ = exec_q(sql"""
+        INSERT INTO principals (
+            id, kind, auth_method, issuer, subject, display_name, enabled, created_at
+        ) VALUES (
+            ${p.id}, ${p.kind}, ${p.auth_method}, ${p.issuer},
+            ${p.subject}, ${p.display_name}, ${p.enabled}, ${p.created_at}
+        )
+    """)?
+}
+
+pub fn get_principal(id: str) -> Option<PrincipalRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    query_opt_q<PrincipalRecord>(sql"""
+        SELECT id, kind, auth_method, issuer, subject, display_name, enabled, created_at
+        FROM principals
+        WHERE id = $id
+    """)?
+}
+
+pub fn get_principal_by_binding(auth_method: str, issuer: str, subject: str) -> Option<PrincipalRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    query_opt_q<PrincipalRecord>(sql"""
+        SELECT id, kind, auth_method, issuer, subject, display_name, enabled, created_at
+        FROM principals
+        WHERE auth_method = $auth_method AND issuer = $issuer AND subject = $subject
+    """)?
+}
+
+pub fn list_principals() -> Vec<PrincipalRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    query_all_q<PrincipalRecord>(sql"""
+        SELECT id, kind, auth_method, issuer, subject, display_name, enabled, created_at
+        FROM principals
+        ORDER BY id ASC
+    """)?
+}
+
+pub fn set_principal_enabled(id: str, enabled: bool) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    exec_q(sql"UPDATE principals SET enabled = $enabled WHERE id = $id")? > 0
+}
+
+pub fn delete_principal(id: str) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    exec_q(sql"DELETE FROM principals WHERE id = $id")? > 0
+}
+
+pub fn upsert_group(g: GroupRecord) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let _ = exec_q(sql"""
+        INSERT INTO groups (id, display_name)
+        VALUES (${g.id}, ${g.display_name})
+        ON CONFLICT(id) DO UPDATE SET display_name = excluded.display_name
+    """)?
+}
+
+pub fn delete_group(id: str) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    exec_q(sql"DELETE FROM groups WHERE id = $id")? > 0
+}
+
+pub fn list_groups() -> Vec<GroupRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    query_all_q<GroupRecord>(sql"SELECT id, display_name FROM groups ORDER BY id ASC")?
+}
+
+pub fn add_principal_to_group(principal_id: str, group_id: str) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let _ = exec_q(sql"""
+        INSERT OR IGNORE INTO principal_groups (principal_id, group_id)
+        VALUES ($principal_id, $group_id)
+    """)?
+}
+
+pub fn remove_principal_from_group(principal_id: str, group_id: str) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    exec_q(sql"""
+        DELETE FROM principal_groups
+        WHERE principal_id = $principal_id AND group_id = $group_id
+    """)? > 0
+}
+
+pub fn list_principal_group_ids(principal_id: str) -> Vec<str> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let rows = query_all_q<SingleStrRow>(sql"""
+        SELECT group_id AS val
+        FROM principal_groups
+        WHERE principal_id = $principal_id
+        ORDER BY group_id ASC
+    """)?
+    let out: Vec<str> = []
+    for r in rows { out.push(r.val.clone()) }
+    out
+}
+
+// --- Credentials (Certs) ---
+
+pub fn insert_cert(c: CertRecord) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let _ = exec_q(sql"""
+        INSERT INTO principal_credentials (
+            cert_id, principal_id, serial_hex, sha256_hex, subject_dn, san_uri,
+            not_before, not_after, status, revoked_at, revoked_reason, created_at
+        ) VALUES (
+            ${c.cert_id}, ${c.principal_id}, ${c.serial_hex}, ${c.sha256_hex},
+            ${c.subject_dn}, ${c.san_uri}, ${c.not_before}, ${c.not_after},
+            ${c.status}, ${c.revoked_at}, ${c.revoked_reason}, ${c.created_at}
+        )
+    """)?
+}
+
+pub fn get_cert_by_sha256(sha256_hex: str) -> Option<CertRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    query_opt_q<CertRecord>(sql"""
+        SELECT cert_id, principal_id, serial_hex, sha256_hex, subject_dn, san_uri,
+               not_before, not_after, status, revoked_at, revoked_reason, created_at
+        FROM principal_credentials
+        WHERE sha256_hex = $sha256_hex
+    """)?
+}
+
+pub fn get_cert_by_id(cert_id: str) -> Option<CertRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    query_opt_q<CertRecord>(sql"""
+        SELECT cert_id, principal_id, serial_hex, sha256_hex, subject_dn, san_uri,
+               not_before, not_after, status, revoked_at, revoked_reason, created_at
+        FROM principal_credentials
+        WHERE cert_id = $cert_id
+    """)?
+}
+
+pub fn list_certs() -> Vec<CertRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    query_all_q<CertRecord>(sql"""
+        SELECT cert_id, principal_id, serial_hex, sha256_hex, subject_dn, san_uri,
+               not_before, not_after, status, revoked_at, revoked_reason, created_at
+        FROM principal_credentials
+        ORDER BY cert_id ASC
+    """)?
+}
+
+pub fn list_certs_for_principal(principal_id: str) -> Vec<CertRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    query_all_q<CertRecord>(sql"""
+        SELECT cert_id, principal_id, serial_hex, sha256_hex, subject_dn, san_uri,
+               not_before, not_after, status, revoked_at, revoked_reason, created_at
+        FROM principal_credentials
+        WHERE principal_id = $principal_id
+        ORDER BY cert_id ASC
+    """)?
+}
+
+pub fn revoke_cert(cert_id: str, revoked_at: str, reason: Option<str>) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    exec_q(sql"""
+        UPDATE principal_credentials
+        SET status = 'revoked', revoked_at = $revoked_at, revoked_reason = $reason
+        WHERE cert_id = $cert_id AND status = 'active'
+    """)? > 0
+}
+
+pub fn list_revoked_serials() -> Vec<str> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let rows = query_all_q<SingleStrRow>(sql"""
+        SELECT serial_hex AS val
+        FROM principal_credentials
+        WHERE status = 'revoked'
+        ORDER BY serial_hex ASC
+    """)?
+    let out: Vec<str> = []
+    for r in rows { out.push(r.val.clone()) }
+    out
+}
+
+// --- Roles & Policies ---
+
+pub fn upsert_role(r: RoleRecord) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let _ = exec_q(sql"""
+        INSERT INTO roles (id, description, max_output_bytes, max_timeout_s, require_read_only)
+        VALUES (${r.id}, ${r.description}, ${r.max_output_bytes}, ${r.max_timeout_s}, ${r.require_read_only})
+        ON CONFLICT(id) DO UPDATE SET
+            description = excluded.description,
+            max_output_bytes = excluded.max_output_bytes,
+            max_timeout_s = excluded.max_timeout_s,
+            require_read_only = excluded.require_read_only
+    """)?
+}
+
+pub fn delete_role(id: str) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    exec_q(sql"DELETE FROM roles WHERE id = $id")? > 0
+}
+
+pub fn list_roles() -> Vec<RoleRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    query_all_q<RoleRecord>(sql"""
+        SELECT id, description, max_output_bytes, max_timeout_s, require_read_only
+        FROM roles
+        ORDER BY id ASC
+    """)?
+}
+
+pub fn add_role_policy(p: RolePolicyRecord) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let _ = exec_q(sql"""
+        INSERT INTO role_policies (id, role_id, effect, action, allowed_targets_json)
+        VALUES (${p.id}, ${p.role_id}, ${p.effect}, ${p.action}, ${p.allowed_targets_json})
+    """)?
+}
+
+pub fn delete_role_policy(id: str) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    exec_q(sql"DELETE FROM role_policies WHERE id = $id")? > 0
+}
+
+pub fn list_role_policies(role_id: str) -> Vec<RolePolicyRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    query_all_q<RolePolicyRecord>(sql"""
+        SELECT id, role_id, effect, action, allowed_targets_json
+        FROM role_policies
+        WHERE role_id = $role_id
+        ORDER BY id ASC
+    """)?
+}
+
+pub fn assign_principal_role(principal_id: str, role_id: str) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let _ = exec_q(sql"""
+        INSERT OR IGNORE INTO principal_roles (principal_id, role_id)
+        VALUES ($principal_id, $role_id)
+    """)?
+}
+
+pub fn unassign_principal_role(principal_id: str, role_id: str) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    exec_q(sql"""
+        DELETE FROM principal_roles
+        WHERE principal_id = $principal_id AND role_id = $role_id
+    """)? > 0
+}
+
+pub fn assign_group_role(group_id: str, role_id: str) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let _ = exec_q(sql"""
+        INSERT OR IGNORE INTO group_roles (group_id, role_id)
+        VALUES ($group_id, $role_id)
+    """)?
+}
+
+pub fn unassign_group_role(group_id: str, role_id: str) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    exec_q(sql"""
+        DELETE FROM group_roles
+        WHERE group_id = $group_id AND role_id = $role_id
+    """)? > 0
+}
+
+pub fn list_principal_role_ids(principal_id: str) -> Vec<str> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let rows = query_all_q<SingleStrRow>(sql"""
+        SELECT role_id AS val
+        FROM principal_roles
+        WHERE principal_id = $principal_id
+        ORDER BY role_id ASC
+    """)?
+    let out: Vec<str> = []
+    for r in rows { out.push(r.val.clone()) }
+    out
+}
+
+pub fn list_effective_role_ids(principal_id: str) -> Vec<str> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let rows = query_all_q<SingleStrRow>(sql"""
+        SELECT role_id AS val FROM principal_roles WHERE principal_id = $principal_id
+        UNION
+        SELECT gr.role_id AS val
+        FROM group_roles gr
+        INNER JOIN principal_groups pg ON pg.group_id = gr.group_id
+        WHERE pg.principal_id = $principal_id
+        ORDER BY val ASC
+    """)?
+    let out: Vec<str> = []
+    for r in rows { out.push(r.val.clone()) }
+    out
+}
+
+// --- Admin Auth ---
+
+pub fn has_admin_iam_principal() -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let enabled = query_all_q<SingleStrRow>(sql"""
+        SELECT id AS val FROM principals WHERE enabled = 1 ORDER BY id ASC
+    """)?
+    for row in enabled {
+        let role_ids = list_effective_role_ids(row.val)?
+        let has_allow = false
+        let has_deny = false
+        for rid in role_ids {
+            let policies = list_role_policies(rid)?
+            for pol in policies {
+                let matches = pol.action == "admin.iam"
+                    || pol.action == "admin.*"
+                    || pol.action == "*"
+                if matches {
+                    if pol.effect == "deny" { has_deny = true }
+                    if pol.effect == "allow" { has_allow = true }
+                }
+            }
+        }
+        if has_allow && !has_deny {
+            return true
+        }
+    }
+    false
+}
+
+pub fn upsert_admin_credential(c: AdminCredentialRecord) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let _ = exec_q(sql"""
+        INSERT INTO admin_credentials (username, principal_id, password_hash, updated_at)
+        VALUES (${c.username}, ${c.principal_id}, ${c.password_hash}, ${c.updated_at})
+        ON CONFLICT(username) DO UPDATE SET
+            principal_id = excluded.principal_id,
+            password_hash = excluded.password_hash,
+            updated_at = excluded.updated_at
+    """)?
+}
+
+pub fn get_admin_credential(username: str) -> Option<AdminCredentialRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    query_opt_q<AdminCredentialRecord>(sql"""
+        SELECT username, principal_id, password_hash, updated_at
+        FROM admin_credentials
+        WHERE username = $username
+    """)?
+}
+
+pub fn create_admin_session(s: AdminSessionRecord) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let _ = exec_q(sql"""
+        INSERT INTO admin_sessions (
+            token_hash, username, principal_id, csrf_token, created_at_s, expires_at_s
+        ) VALUES (
+            ${s.token_hash}, ${s.username}, ${s.principal_id},
+            ${s.csrf_token}, ${s.created_at_s}, ${s.expires_at_s}
+        )
+    """)?
+}
+
+pub fn get_admin_session(token_hash: str) -> Option<AdminSessionRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    query_opt_q<AdminSessionRecord>(sql"""
+        SELECT token_hash, username, principal_id, csrf_token, created_at_s, expires_at_s
+        FROM admin_sessions
+        WHERE token_hash = $token_hash
+    """)?
+}
+
+pub fn delete_admin_session(token_hash: str) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    exec_q(sql"DELETE FROM admin_sessions WHERE token_hash = $token_hash")? > 0
+}
+
+pub fn prune_expired_sessions(now_s: i64) -> i64 needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    exec_q(sql"DELETE FROM admin_sessions WHERE expires_at_s <= $now_s")?
+}
+
+// --- Fixed-Slot Audit Ring ---
+
+pub fn append_audit_event(ev: AuditEventInput) -> AuditRecord needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> AuditRecord {
+            let st = tx.query_one<AuditCursorState>(sql"""
+                SELECT audit_max_rows, audit_next_seq
+                FROM gateway_settings
+                WHERE id = 1
+            """)?
+            let seq = st.audit_next_seq
+            let slot = (seq - 1) % st.audit_max_rows
+            let next_seq = seq + 1
+            let _ = tx.exec(sql"""
+                UPDATE gateway_settings
+                SET audit_next_seq = $next_seq
+                WHERE id = 1
+            """)?
+            let _ = tx.exec(sql"""
+                INSERT OR REPLACE INTO audit_events (
+                    slot, seq, ts, event_id, plane, event_type,
+                    principal_id, auth_method, cred_id, action, target,
+                    decision, deny_reason, rule_id, outcome,
+                    duration_ms, output_bytes, truncated, redacted
+                ) VALUES (
+                    $slot, $seq, ${ev.ts}, ${ev.event_id}, ${ev.plane}, ${ev.event_type},
+                    ${ev.principal_id}, ${ev.auth_method}, ${ev.cred_id}, ${ev.action}, ${ev.target},
+                    ${ev.decision}, ${ev.deny_reason}, ${ev.rule_id}, ${ev.outcome},
+                    ${ev.duration_ms}, ${ev.output_bytes}, ${ev.truncated}, ${ev.redacted}
+                )
+            """)?
+            AuditRecord {
+                slot: slot,
+                seq: seq,
+                ts: ev.ts.clone(),
+                event_id: ev.event_id.clone(),
+                plane: ev.plane.clone(),
+                event_type: ev.event_type.clone(),
+                principal_id: ev.principal_id.clone(),
+                auth_method: ev.auth_method.clone(),
+                cred_id: ev.cred_id.clone(),
+                action: ev.action.clone(),
+                target: ev.target.clone(),
+                decision: ev.decision.clone(),
+                deny_reason: ev.deny_reason.clone(),
+                rule_id: ev.rule_id.clone(),
+                outcome: ev.outcome.clone(),
+                duration_ms: ev.duration_ms,
+                output_bytes: ev.output_bytes,
+                truncated: ev.truncated,
+                redacted: ev.redacted,
+            }
+        })?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+}
+
+pub fn list_audit_events(filter: AuditFilter) -> Vec<AuditRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    if filter.limit == 0 {
+        return []
+    }
+    let lim = if filter.limit > 1000 { 1000u64 } else { filter.limit }
+    let parts: Vec<sql.Query> = []
+    if filter.before_seq is .Some(b) {
+        parts.push(sql"seq < $b")
+    }
+    if filter.event_type is .Some(et) {
+        parts.push(sql"event_type = $et")
+    }
+    if filter.outcome is .Some(oc) {
+        parts.push(sql"outcome = $oc")
+    }
+    if filter.principal_id is .Some(pid) {
+        parts.push(sql"principal_id = $pid")
+    }
+    let where_clause = sql.where_all(parts.view_of())
+    query_all_q<AuditRecord>(sql"""
+        SELECT slot, seq, ts, event_id, plane, event_type,
+               principal_id, auth_method, cred_id, action, target,
+               decision, deny_reason, rule_id, outcome,
+               duration_ms, output_bytes, truncated, redacted
+        FROM audit_events
+        $where_clause
+        ORDER BY seq DESC
+        LIMIT $lim
+    """)?
+}
+
+// --- Overview Counts & Backup ---
+
+pub fn get_overview_counts() -> OverviewCounts needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    OverviewCounts {
+        resolvers: scalar_u64(sql"SELECT COUNT(*) FROM resolvers")?,
+        prometheus_instances: scalar_u64(sql"SELECT COUNT(*) FROM prometheus_instances")?,
+        proxmox_nodes: scalar_u64(sql"SELECT COUNT(*) FROM proxmox_nodes")?,
+        named_probes: scalar_u64(sql"SELECT COUNT(*) FROM named_probes")?,
+        upstreams: scalar_u64(sql"SELECT COUNT(*) FROM upstreams")?,
+        enabled_upstreams: scalar_u64(sql"SELECT COUNT(*) FROM upstreams WHERE enabled = 1")?,
+        tools: scalar_u64(sql"SELECT COUNT(*) FROM tools")?,
+        allowlisted_tools: scalar_u64(sql"SELECT COUNT(*) FROM tools WHERE allowlisted = 1")?,
+        principals: scalar_u64(sql"SELECT COUNT(*) FROM principals")?,
+        enabled_principals: scalar_u64(sql"SELECT COUNT(*) FROM principals WHERE enabled = 1")?,
+        groups: scalar_u64(sql"SELECT COUNT(*) FROM groups")?,
+        active_certs: scalar_u64(sql"SELECT COUNT(*) FROM principal_credentials WHERE status = 'active'")?,
+        revoked_certs: scalar_u64(sql"SELECT COUNT(*) FROM principal_credentials WHERE status = 'revoked'")?,
+        trusted_cas: scalar_u64(sql"SELECT COUNT(*) FROM trusted_cas WHERE active = 1")?,
+        roles: scalar_u64(sql"SELECT COUNT(*) FROM roles")?,
+        audit_events: scalar_u64(sql"SELECT COUNT(*) FROM audit_events")?,
+    }
+}
+
+/// Checkpoint the WAL (`TRUNCATE`) and atomically copy the consistent main
+/// database file to `out_path` under an immediate write-lock guard.
+pub fn checkpoint_and_backup(out_path: str) -> sql.sqlite.CheckpointStatus needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { StoreError } {
+    if out_path.is_empty() || contains_nul(out_path) {
+        fail .InvalidInput
+    }
+    let status = try {
+        sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    if status.busy != 0 {
+        fail .Busy
+    }
+    if status.log >= 0 && status.checkpointed != status.log {
+        fail .Busy
+    }
+
+    let dbs = query_all_q<DbListRow>(sql"PRAGMA database_list")?
+    let main_path: Option<str> = .None
+    for row in dbs {
+        if row.name == "main" {
+            main_path = .Some(row.file.clone())
+        }
+    }
+    let src_path = match main_path {
+        .Some(p) => {
+            if p.is_empty() { fail .InvalidInput }
+            move p
+        }
+        .None => fail .InvalidInput
+    }
+    if src_path == out_path {
+        fail .InvalidInput
+    }
+
+    // Hold an IMMEDIATE write transaction during the file copy so no concurrent
+    // SQL writer appends WAL frames between checkpoint and read.
+    try {
+        sql.tx_write(|mut _tx: sql.Tx| -> () {
+            let bytes = std.sys.Fs.read(src_path)?
+            std.sys.Fs.write(out_path, bytes)?
+        })?
+    } catch {
+        std.sys.IoError { .. } => fail StoreError.Io
+        e => fail map_sql_error(e)
+    }
+    status
+}
