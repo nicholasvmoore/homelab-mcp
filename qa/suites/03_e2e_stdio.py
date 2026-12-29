@@ -152,6 +152,7 @@ def ensure_binary(tmpdir: pathlib.Path) -> pathlib.Path:
         check=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        timeout=120,
     )
     return out_bin
 
