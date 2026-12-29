@@ -821,6 +821,46 @@ pub fn inspect_cert_der_b64(der_b64: str) -> CertMetadata needs { std.sys.Proces
     inspect_cert_file(der_path, true)?
 }
 
+/// Defense-in-depth: verify a DER certificate is not expired at the current time.
+/// Caddy enforces validity at TLS termination; this guards misconfigured/direct paths.
+pub fn cert_not_expired_now(der_b64: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { PkiError } {
+    if der_b64.is_empty() || der_b64.len() > MAX_PEM_BYTES {
+        fail PkiError { message: "DER base64 must be 1..=${MAX_PEM_BYTES} bytes" }
+    }
+    let compact = std.bytes.Bytes.with_capacity(der_b64.len())
+    for i in 0..der_b64.len() {
+        let b = der_b64.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            continue
+        }
+        compact.push_byte(b)
+    }
+    if compact.len() == 0 {
+        fail PkiError { message: "DER base64 input is empty after stripping whitespace" }
+    }
+    let der_bytes = try {
+        std.enc.base64_decode_vec_with(compact.view_of(), .Standard, .Lenient)?
+    } catch {
+        std.Malformed { .. } => fail PkiError { message: "invalid base64 in DER certificate input" }
+    }
+    if der_bytes.is_empty() {
+        fail PkiError { message: "decoded DER certificate is empty" }
+    }
+    let tmp_dir = make_temp_dir("homelab-obs-pki-exp")?
+    defer cleanup_dir(tmp_dir)
+    let der_path = "$tmp_dir/cert.der"
+    write_file_bytes(der_path, der_bytes)?
+    let out = run_cmd_status(
+        OPENSSL_BIN,
+        ["x509", "-inform", "DER", "-noout", "-checkend", "0", "-in", der_path],
+    )?
+    if out.timed_out {
+        fail PkiError { message: "openssl x509 -checkend timed out" }
+    }
+    out.status == 0
+}
+
+
 pub fn inspect_ca_cert_file(ca_cert_path: str) -> CaInfo needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { PkiError } {
     validate_path(ca_cert_path, "CA certificate")?
     let cert_pem = read_file_text(ca_cert_path)?

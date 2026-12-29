@@ -1,6 +1,6 @@
 Package {
     name: "homelab_obs_gateway"
-    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "homelab_obs_core", source: .Path { path: "../core" }, caps: [] }
         Dep { name: "homelab_obs_store", source: .Path { path: "../store" }, caps: [.Clock, .Fs, .Stdio] }
@@ -12,7 +12,5 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "ratelimit", source: .Blood, caps: [] }
     ]
-    test_deps: [
-        Dep { name: "verify", source: .Blood }
-    ]
+    test_deps: []
 }

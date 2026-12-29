@@ -448,10 +448,19 @@ pub fn check_login_rate_limit(state: GatewayState, client_key: str) -> bool need
 }
 
 pub fn client_rate_limit_key(req: http.Request, username: str) -> str {
+    // Behind Caddy the real client IP is appended as the last XFF hop.
+    // Use the last entry (not the attacker-controlled first) for throttling.
     let ip = match req.header("X-Forwarded-For") {
         .Some(xff) => {
-            let end = xff.find(",") ?? xff.len()
-            xff[0..end].trim()
+            let mut start = 0u64
+            let mut i = 0u64
+            while i < xff.len() {
+                if xff[i..].starts_with(",") {
+                    start = i + 1
+                }
+                i = i + 1
+            }
+            xff[start..].trim()
         }
         .None => "127.0.0.1"
     }
@@ -696,6 +705,15 @@ pub fn authenticate_mcp_request(
     }
     if !meta.has_client_auth_eku {
         fail AuthFailure { status: 401, reason: "missing_client_auth_eku" }
+    }
+    // Defense-in-depth: reject expired certs even if proxy is misconfigured.
+    // (notBefore is enforced by Caddy TLS termination.)
+    let not_expired = match try homelab_obs_pki.cert_not_expired_now(der_b64) {
+        .Ok(v) => v
+        .Err(_) => fail AuthFailure { status: 401, reason: "cert_expiry_check_failed" }
+    }
+    if !not_expired {
+        fail AuthFailure { status: 401, reason: "expired_client_cert" }
     }
 
     // 4. Verify active credential and matching serial in SQLite.

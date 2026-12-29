@@ -300,8 +300,12 @@ pub fn format_session_set_cookie(token: str, secure: bool, max_age_s: u64) -> st
         path: "/",
         max_age: .Some(max_age_s),
     }
-    http.Cookie.format(SESSION_COOKIE_NAME, token, opts)
-        ?? "${SESSION_COOKIE_NAME}=${token}; Path=/; Max-Age=${max_age_s}; SameSite=Strict; HttpOnly"
+    let fallback = if secure {
+        "${SESSION_COOKIE_NAME}=${token}; Path=/; Max-Age=${max_age_s}; SameSite=Strict; HttpOnly; Secure"
+    } else {
+        "${SESSION_COOKIE_NAME}=${token}; Path=/; Max-Age=${max_age_s}; SameSite=Strict; HttpOnly"
+    }
+    http.Cookie.format(SESSION_COOKIE_NAME, token, opts) ?? fallback
 }
 
 pub fn format_clear_session_cookie(secure: bool) -> str {
@@ -2047,8 +2051,11 @@ pub fn api_audit_stream(
     if !validate_sec_fetch_same_origin_if_present(req) {
         return api_error(403u16, "cross_origin_denied", "Sec-Fetch-Site must be same-origin")
     }
+    // Phase 1: fixed 25-row snapshot (not a live stream). Kept as text/event-stream
+    // so the UI can poll/refresh without protocol changes when live streaming lands.
     let rows = (try homelab_obs_store.list_audit_events(homelab_obs_store.AuditFilter { limit: 25 })).ok() ?? []
     let buf = std.bytes.Bytes.new()
+    buf.push_str("event: snapshot\nretry: 5000\n\n")
     for i in 0..rows.len() {
         let r = rows[i]
         let client_name = match r.principal_id {
