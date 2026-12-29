@@ -1,0 +1,395 @@
+namespace homelab_obs_core
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DenyReason {
+    PrincipalDisabled
+    PlaneMismatch
+    ExplicitDeny
+    NoMatchingGrant
+    MutatingToolDenied
+    TargetOutOfScope
+    InvalidRequest
+}
+
+@derive(Eq, Show, std.Json)
+pub enum Decision {
+    Allow { max_output_bytes: u64, max_timeout_s: u64 }
+    Deny { reason: DenyReason, rule_id: Option<str> }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AuthzRequest {
+    pub plane: AuthzPlane
+    pub action: str
+    pub access_class: ToolAccessClass
+    pub target: Option<str> = .None
+}
+
+priv fn vec_contains_str(xs: Vec<str>, needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn action_pattern_matches(pattern: str, req_plane: AuthzPlane, req_action: str) -> bool {
+    if (try validate_action_pattern(pattern)).is_err() {
+        return false
+    }
+    match req_plane {
+        .Admin => {
+            if !pattern.starts_with("admin:") || !req_action.starts_with("admin:") {
+                return false
+            }
+            if pattern == "admin:*" || pattern == req_action {
+                return true
+            }
+            if pattern.ends_with(":*") {
+                let prefix = pattern[0..(pattern.len() - 1)]
+                return req_action.starts_with(prefix)
+            }
+            false
+        }
+        .Mcp => {
+            if !pattern.starts_with("tool:") || !req_action.starts_with("tool:") {
+                return false
+            }
+            if pattern == "tool:*" || pattern == req_action {
+                return true
+            }
+            if pattern.ends_with(":*") {
+                let up_pattern = pattern[5..(pattern.len() - 2)]
+                let req_tool = req_action[5..req_action.len()]
+                match split_upstream_tool(req_tool) {
+                    .Some((req_up, _)) => return req_up == up_pattern
+                    .None => return false
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn deny_rule_matches_target(allowed_targets: Option<Vec<str>>, req_target: Option<str>) -> bool {
+    match allowed_targets {
+        .None => true
+        .Some(targets) => match req_target {
+            .Some(t) => vec_contains_str(targets, t)
+            // Fail closed: an untargeted request cannot bypass a target-scoped deny rule.
+            .None => !targets.is_empty()
+        }
+    }
+}
+
+priv fn allow_rule_permits_target(allowed_targets: Option<Vec<str>>, req_target: Option<str>) -> bool {
+    match allowed_targets {
+        .None => true
+        .Some(targets) => match req_target {
+            .Some(t) => vec_contains_str(targets, t)
+            // Fail closed: a target-scoped allow rule never permits an untargeted call.
+            .None => false
+        }
+    }
+}
+
+/// Pure, deterministic, default-deny IAM policy evaluator.
+pub fn evaluate_policy(
+    principal: Principal,
+    effective_roles: Vec<Role>,
+    req: AuthzRequest,
+    global_max_bytes: u64,
+    global_max_timeout_s: u64,
+) -> Decision {
+    // 1. Disabled principal dominates all grants and requests.
+    if !principal.enabled {
+        return .Deny { reason: .PrincipalDisabled, rule_id: .None }
+    }
+
+    // 2. Plane isolation check (before pattern validation so cross-plane wildcards report PlaneMismatch).
+    if req.action.starts_with("admin:") {
+        if req.plane != .Admin {
+            return .Deny { reason: .PlaneMismatch, rule_id: .None }
+        }
+    } else if req.action.starts_with("tool:") {
+        if req.plane != .Mcp {
+            return .Deny { reason: .PlaneMismatch, rule_id: .None }
+        }
+    } else {
+        return .Deny { reason: .InvalidRequest, rule_id: .None }
+    }
+
+    // Request actions must be concrete (non-wildcard) valid actions.
+    if req.action.contains("*") || (try validate_action_pattern(req.action)).is_err() {
+        return .Deny { reason: .InvalidRequest, rule_id: .None }
+    }
+    if req.target is .Some(t) {
+        if (try validate_ident(t)).is_err() {
+            return .Deny { reason: .InvalidRequest, rule_id: .None }
+        }
+    }
+    if global_max_bytes == 0 || global_max_timeout_s == 0 {
+        return .Deny { reason: .InvalidRequest, rule_id: .None }
+    }
+
+    // 3. Explicit deny rules across all effective roles dominate all allows.
+    for i in 0..effective_roles.len() {
+        let role = effective_roles[i]
+        for j in 0..role.denies.len() {
+            let rule = role.denies[j]
+            if action_pattern_matches(rule.action, req.plane, req.action)
+                && deny_rule_matches_target(rule.allowed_targets, req.target)
+            {
+                return .Deny { reason: .ExplicitDeny, rule_id: .Some(rule.id.clone()) }
+            }
+        }
+    }
+
+    // 4. Evaluate allow rules across all effective roles and compute tightest limits.
+    let matched_action = false
+    let matched_allow = false
+    let any_require_read_only = false
+    let eff_bytes = global_max_bytes
+    let eff_timeout = global_max_timeout_s
+
+    for i in 0..effective_roles.len() {
+        let role = effective_roles[i]
+        let role_permitted = false
+        for j in 0..role.allows.len() {
+            let rule = role.allows[j]
+            if action_pattern_matches(rule.action, req.plane, req.action) {
+                matched_action = true
+                if allow_rule_permits_target(rule.allowed_targets, req.target) {
+                    role_permitted = true
+                }
+            }
+        }
+        if role_permitted {
+            matched_allow = true
+            if role.limits.require_read_only {
+                any_require_read_only = true
+            }
+            match role.limits.max_output_bytes {
+                .Some(b) => {
+                    if b < eff_bytes {
+                        eff_bytes = b
+                    }
+                }
+                .None => ()
+            }
+            match role.limits.max_timeout_s {
+                .Some(t) => {
+                    if t < eff_timeout {
+                        eff_timeout = t
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+
+    if !matched_allow {
+        if matched_action {
+            return .Deny { reason: .TargetOutOfScope, rule_id: .None }
+        }
+        return .Deny { reason: .NoMatchingGrant, rule_id: .None }
+    }
+
+    if req.access_class == .Mutating && any_require_read_only {
+        return .Deny { reason: .MutatingToolDenied, rule_id: .None }
+    }
+
+    if eff_bytes == 0 || eff_timeout == 0 {
+        return .Deny { reason: .InvalidRequest, rule_id: .None }
+    }
+
+    .Allow { max_output_bytes: eff_bytes, max_timeout_s: eff_timeout }
+}
+
+/// Resolve an optional tool target (e.g. `prom_query.instance`, `proxmox_inventory.node`)
+/// against configured target names and an optional role allowlist.
+/// Fails closed (`.None`) when the requested target is unknown/disallowed or when an
+/// omitted target is disallowed or ambiguous (>1 permitted configured targets).
+pub fn resolve_default_target(
+    requested: Option<str>,
+    configured_names: Vec<str>,
+    allowed_targets: Option<Vec<str>>,
+) -> Option<str> {
+    if configured_names.is_empty() {
+        return .None
+    }
+    match requested {
+        .Some(name) => {
+            if !vec_contains_str(configured_names, name) {
+                return .None
+            }
+            match allowed_targets {
+                .None => .Some(name.clone())
+                .Some(allowed) => {
+                    if vec_contains_str(allowed, name) {
+                        .Some(name.clone())
+                    } else {
+                        .None
+                    }
+                }
+            }
+        }
+        .None => {
+            let candidates: Vec<str> = []
+            for i in 0..configured_names.len() {
+                let name = configured_names[i]
+                let permitted = match allowed_targets {
+                    .None => true
+                    .Some(allowed) => vec_contains_str(allowed, name)
+                }
+                if permitted && !vec_contains_str(candidates, name) {
+                    candidates.push(name.clone())
+                }
+            }
+            if candidates.len() == 1 {
+                .Some(candidates[0].clone())
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn has_non_denied_target(targets: Vec<str>, denied_targets: Vec<str>) -> bool {
+    for i in 0..targets.len() {
+        if !vec_contains_str(denied_targets, targets[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluate whether a tool should appear in `tools/list` discovery.
+/// Unlike `evaluate_policy` (which strictly fails closed on `target: .None` against
+/// target-scoped allow and deny rules), discovery reveals a tool when the principal has
+/// at least one matching allow rule (unscoped, or target-scoped with >= 1 non-denied target),
+/// no unscoped explicit deny, and satisfies read-only and cap constraints.
+priv fn evaluate_tool_visibility(
+    principal: Principal,
+    effective_roles: Vec<Role>,
+    action: str,
+    access_class: ToolAccessClass,
+    global_max_bytes: u64,
+    global_max_timeout_s: u64,
+) -> bool {
+    if !principal.enabled {
+        return false
+    }
+    if !action.starts_with("tool:") || action.contains("*") || (try validate_action_pattern(action)).is_err() {
+        return false
+    }
+    if global_max_bytes == 0 || global_max_timeout_s == 0 {
+        return false
+    }
+
+    let denied_targets: Vec<str> = []
+    for i in 0..effective_roles.len() {
+        let role = effective_roles[i]
+        for j in 0..role.denies.len() {
+            let rule = role.denies[j]
+            if action_pattern_matches(rule.action, .Mcp, action) {
+                match rule.allowed_targets {
+                    .None => return false
+                    .Some(ts) => {
+                        for k in 0..ts.len() {
+                            if !vec_contains_str(denied_targets, ts[k]) {
+                                denied_targets.push(ts[k].clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let matched_allow = false
+    let any_require_read_only = false
+    let eff_bytes = global_max_bytes
+    let eff_timeout = global_max_timeout_s
+
+    for i in 0..effective_roles.len() {
+        let role = effective_roles[i]
+        let role_permitted = false
+        for j in 0..role.allows.len() {
+            let rule = role.allows[j]
+            if action_pattern_matches(rule.action, .Mcp, action) {
+                let permits_some = match rule.allowed_targets {
+                    .None => true
+                    .Some(ts) => has_non_denied_target(ts, denied_targets)
+                }
+                if permits_some {
+                    role_permitted = true
+                }
+            }
+        }
+        if role_permitted {
+            matched_allow = true
+            if role.limits.require_read_only {
+                any_require_read_only = true
+            }
+            match role.limits.max_output_bytes {
+                .Some(b) => {
+                    if b < eff_bytes {
+                        eff_bytes = b
+                    }
+                }
+                .None => ()
+            }
+            match role.limits.max_timeout_s {
+                .Some(t) => {
+                    if t < eff_timeout {
+                        eff_timeout = t
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+
+    if !matched_allow {
+        return false
+    }
+    if access_class == .Mutating && any_require_read_only {
+        return false
+    }
+    eff_bytes > 0 && eff_timeout > 0
+}
+
+/// Filter tool names for `tools/list` discovery.
+/// Reveals tools the principal can invoke on at least one non-denied target while
+/// `evaluate_policy` strictly enforces target scoping on every actual invocation.
+/// Fails closed (returns empty list) if `tool_names` and `access_classes` lengths differ.
+pub fn filter_allowed_tool_names(
+    principal: Principal,
+    effective_roles: Vec<Role>,
+    tool_names: Vec<str>,
+    access_classes: Vec<ToolAccessClass>,
+    global_max_bytes: u64,
+    global_max_timeout_s: u64,
+) -> Vec<str> {
+    if tool_names.len() != access_classes.len() {
+        return []
+    }
+    let out: Vec<str> = []
+    for i in 0..tool_names.len() {
+        let name = tool_names[i]
+        if evaluate_tool_visibility(
+            principal,
+            effective_roles,
+            "tool:$name",
+            access_classes[i],
+            global_max_bytes,
+            global_max_timeout_s,
+        ) {
+            out.push(name.clone())
+        }
+    }
+    move out
+}
