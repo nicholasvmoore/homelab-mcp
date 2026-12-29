@@ -1,0 +1,2156 @@
+namespace homelab_obs_gateway
+
+// --- Strict JSON Request / Response DTOs (all @std.Json(deny_unknown_fields)) ---
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct HealthResponse {
+    pub status: str
+    pub version: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ApiErrorBody {
+    pub error: str
+    pub message: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct OkResponse {
+    pub ok: bool
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LoginRequest {
+    pub username: str
+    pub password: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LoginResponse {
+    pub ok: bool
+    pub username: str
+    pub principal_id: str
+    pub csrf_token: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AdminMeResponse {
+    pub username: str
+    pub principal_id: str
+    pub display_name: str
+    pub csrf_token: str
+    pub roles: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct OverviewResponse {
+    pub version: str
+    pub uptime_s: u64
+    pub settings: homelab_obs_store.GatewaySettings
+    pub counts: homelab_obs_store.OverviewCounts
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ClientSummaryDto {
+    pub principal: homelab_obs_store.PrincipalRecord
+    pub role_ids: Vec<str>
+    pub group_ids: Vec<str>
+    pub certs: Vec<homelab_obs_store.CertRecord>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CreateClientRequest {
+    pub id: Option<str> = .None
+    pub name: Option<str> = .None
+    pub display_name: Option<str> = .None
+    pub kind: Option<str> = .None
+    pub auth_method: Option<str> = .None
+    pub issuer: Option<str> = .None
+    pub subject: Option<str> = .None
+    pub role: Option<str> = .None
+    pub role_ids: Vec<str> = []
+    pub group_ids: Vec<str> = []
+    pub csr_pem: Option<str> = .None
+    pub ttl_days: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CreateClientResponse {
+    pub principal: homelab_obs_store.PrincipalRecord
+    pub cert: Option<homelab_obs_store.CertRecord> = .None
+    pub cert_pem: Option<str> = .None
+    pub chain_pem: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PatchClientRequest {
+    pub enabled: Option<bool> = .None
+    pub add_roles: Vec<str> = []
+    pub remove_roles: Vec<str> = []
+    pub add_groups: Vec<str> = []
+    pub remove_groups: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct IssueCertRequest {
+    pub csr_pem: Option<str> = .None
+    pub cert_pem: Option<str> = .None
+    pub ttl_days: Option<u64> = .None
+    pub san_uri: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct IssueCertResponse {
+    pub cert: homelab_obs_store.CertRecord
+    pub cert_pem: Option<str> = .None
+    pub chain_pem: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RevokeCertRequest {
+    pub reason: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct UpstreamWithToolsDto {
+    pub upstream: homelab_obs_store.UpstreamRecord
+    pub tools: Vec<homelab_obs_store.ToolRecord>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct UpsertUpstreamRequest {
+    pub id: Option<str> = .None
+    pub description: str = ""
+    pub transport: str = "stdio"
+    pub command_or_url: str
+    pub args: Vec<str> = []
+    pub timeout_s: u64 = 20
+    pub idle_timeout_s: u64 = 0
+    pub max_output_bytes: u64 = 65_536
+    pub enabled: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ToggleToolRequest {
+    pub upstream: str
+    pub tool: str
+    pub allowed: bool
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TailscaleToggleRequest {
+    pub tailscale_enabled: bool
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TailscaleStatusDto {
+    pub tailscale_enabled: bool
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RoleWithPoliciesDto {
+    pub role: homelab_obs_store.RoleRecord
+    pub policies: Vec<homelab_obs_store.RolePolicyRecord>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct UpsertRoleRequest {
+    pub id: str
+    pub description: str = ""
+    pub max_output_bytes: Option<u64> = .None
+    pub max_timeout_s: Option<u64> = .None
+    pub require_read_only: bool = true
+    pub allows: Vec<homelab_obs_core.GrantRule> = []
+    pub denies: Vec<homelab_obs_core.GrantRule> = []
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct UpsertGroupRequest {
+    pub id: str
+    pub display_name: str
+    pub role_ids: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct IamMatrixEntryDto {
+    pub principal_id: str
+    pub principal_kind: str
+    pub tool_name: str
+    pub upstream: str
+    pub decision: str
+    pub reason: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct IamEvaluateRequest {
+    pub principal_id: Option<str> = .None
+    pub client_id: Option<str> = .None
+    pub action: Option<str> = .None
+    pub tool_name: Option<str> = .None
+    pub upstream: Option<str> = .None
+    pub target: Option<str> = .None
+    pub plane: Option<str> = .None
+    pub access_class: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct IamEvaluateResponse {
+    pub decision: str
+    pub reason: Option<str> = .None
+    pub rule_id: Option<str> = .None
+    pub max_output_bytes: Option<u64> = .None
+    pub max_timeout_s: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct UpsertAuthProviderRequest {
+    pub id: str
+    pub kind: str
+    pub enabled: bool = false
+    pub config_json: str = "{}"
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ImportCaRequest {
+    pub id: str
+    pub cert_pem: str
+    pub is_signing: bool = false
+    pub active: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CaSummaryResponse {
+    pub local_signing_enabled: bool
+    pub crl_updated_at: str
+    pub cas: Vec<homelab_obs_store.TrustedCaRecord>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ValidateConfigResponse {
+    pub valid: bool
+}
+
+// --- Response & Decoding Helpers ---
+
+pub const API_SECURITY_HEADERS: str = "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\n"
+
+pub fn api_json_response<T: std.Json>(status: u16, value: T) -> http.Response {
+    http.Response {
+        status,
+        content_type: "application/json; charset=utf-8",
+        headers: API_SECURITY_HEADERS,
+        body: http.Body.Text(std.json.encode(value)),
+    }
+}
+
+pub fn api_json_raw(status: u16, raw_json: str) -> http.Response {
+    http.Response {
+        status,
+        content_type: "application/json; charset=utf-8",
+        headers: API_SECURITY_HEADERS,
+        body: http.Body.Text(raw_json.clone()),
+    }
+}
+
+pub fn api_error(status: u16, code: str, message: str) -> http.Response {
+    api_json_response(status, ApiErrorBody { error: code.clone(), message: message.clone() })
+}
+
+pub fn is_https_request(req: http.Request) -> bool {
+    match req.header("X-Forwarded-Proto") {
+        .Some(p) => p == "https" || p == "HTTPS"
+        .None => false
+    }
+}
+
+pub fn format_session_set_cookie(token: str, secure: bool, max_age_s: u64) -> str {
+    let opts = http.CookieOptions {
+        http_only: true,
+        secure,
+        same_site: http.SameSite.Strict,
+        path: "/",
+        max_age: .Some(max_age_s),
+    }
+    http.Cookie.format(SESSION_COOKIE_NAME, token, opts)
+        ?? "${SESSION_COOKIE_NAME}=${token}; Path=/; Max-Age=${max_age_s}; SameSite=Strict; HttpOnly"
+}
+
+pub fn format_clear_session_cookie(secure: bool) -> str {
+    format_session_set_cookie("", secure, 0u64)
+}
+
+priv fn decode_json_body<T: std.Json>(req: http.Request, max_bytes: u64) -> Result<T, http.Response> {
+    let b = req.body_bytes()
+    if b.len() > max_bytes {
+        return .Err(api_error(413u16, "payload_too_large", "request body exceeds limit"))
+    }
+    let s = match try http.text(b, 0, b.len()) {
+        .Ok(txt) => move txt
+        .Err(_) => return .Err(api_error(400u16, "invalid_utf8", "request body must be valid UTF-8"))
+    }
+    match try std.json.decode<T>(s) {
+        .Ok(val) => .Ok(move val)
+        .Err(e) => .Err(api_error(422u16, "invalid_json", e.format()))
+    }
+}
+
+priv fn decode_optional_json_body<T: std.Json>(req: http.Request, max_bytes: u64) -> Result<Option<T>, http.Response> {
+    let b = req.body_bytes()
+    if b.len() > max_bytes {
+        return .Err(api_error(413u16, "payload_too_large", "request body exceeds limit"))
+    }
+    if b.len() == 0 {
+        return .Ok(.None)
+    }
+    let s = match try http.text(b, 0, b.len()) {
+        .Ok(txt) => move txt
+        .Err(_) => return .Err(api_error(400u16, "invalid_utf8", "request body must be valid UTF-8"))
+    }
+    if s.trim().is_empty() {
+        return .Ok(.None)
+    }
+    match try std.json.decode<T>(s) {
+        .Ok(val) => .Ok(.Some(move val))
+        .Err(e) => .Err(api_error(422u16, "invalid_json", e.format()))
+    }
+}
+
+priv fn require_admin_api(
+    state: GatewayState,
+    req: http.Request,
+    action: str,
+    is_mutation: bool,
+) -> Result<AdminSessionContext, http.Response> needs {
+    sql.Db,
+    sql.sqlite.Sqlite,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    if !validate_host_header(req, state.cfg.allowed_hosts) {
+        return .Err(api_error(403u16, "disallowed_host", "host header rejected"))
+    }
+    let ctx = match try authenticate_admin_request(req) {
+        .Ok(c) => move c
+        .Err(AuthFailure { status, reason }) => {
+            let _ = emit_audit_event(
+                state,
+                homelab_obs_store.AuditEventInput {
+                    ts: now_rfc3339(),
+                    event_id: make_event_id(),
+                    plane: "auth",
+                    event_type: "auth_fail",
+                    auth_method: .Some("session"),
+                    action: action.clone(),
+                    decision: "deny",
+                    deny_reason: .Some(reason.clone()),
+                    outcome: "denied",
+                },
+                true,
+            )
+            return .Err(api_error(status, "unauthorized", reason))
+        }
+    }
+    if is_mutation {
+        if !verify_admin_csrf(req, state.cfg, ctx.session, .None) {
+            return .Err(api_error(403u16, "csrf_failed", "missing or invalid CSRF token or origin"))
+        }
+    }
+    match authorize_admin_action(ctx, action) {
+        .Allow { .. } => .Ok(move ctx)
+        .Deny { reason, rule_id } => {
+            let reason_str = match reason {
+                .PrincipalDisabled => "principal_disabled"
+                .PlaneMismatch => "plane_mismatch"
+                .ExplicitDeny => "explicit_deny"
+                .NoMatchingGrant => "no_matching_grant"
+                .MutatingToolDenied => "mutating_tool_denied"
+                .TargetOutOfScope => "target_out_of_scope"
+                .InvalidRequest => "invalid_request"
+            }
+            let _ = emit_audit_event(
+                state,
+                homelab_obs_store.AuditEventInput {
+                    ts: now_rfc3339(),
+                    event_id: make_event_id(),
+                    plane: "admin",
+                    event_type: "authz_deny",
+                    principal_id: .Some(ctx.principal.id.clone()),
+                    auth_method: .Some("session"),
+                    action: action.clone(),
+                    decision: "deny",
+                    deny_reason: .Some(reason_str.clone()),
+                    rule_id,
+                    outcome: "denied",
+                },
+                false,
+            )
+            .Err(api_error(403u16, "forbidden", reason_str))
+        }
+    }
+}
+
+priv fn audit_admin_mutation(
+    state: GatewayState,
+    ctx: AdminSessionContext,
+    action: str,
+    target: Option<str>,
+    outcome: str,
+) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let _ = emit_audit_event(
+        state,
+        homelab_obs_store.AuditEventInput {
+            ts: now_rfc3339(),
+            event_id: make_event_id(),
+            plane: "admin",
+            event_type: "admin_mutation",
+            principal_id: .Some(ctx.principal.id.clone()),
+            auth_method: .Some("session"),
+            action: action.clone(),
+            target: target.clone(),
+            decision: "allow",
+            outcome: outcome.clone(),
+        },
+        false,
+    )
+}
+
+pub fn create_admin_login_session(
+    state: GatewayState,
+    req: http.Request,
+    username: str,
+    password: str,
+) -> Result<(str, homelab_obs_store.AdminSessionRecord), (u16, str)> needs {
+    sql.Db,
+    sql.sqlite.Sqlite,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    if !validate_same_origin(req, state.cfg) {
+        return .Err((403u16, "cross-origin login rejected"))
+    }
+    let rl_key = client_rate_limit_key(req, username)
+    if !check_login_rate_limit(state, rl_key) {
+        return .Err((429u16, "too many login attempts; retry later"))
+    }
+    if username.is_empty() || username.len() > 128 || password.is_empty() || password.len() > 256 {
+        return .Err((401u16, "invalid credentials"))
+    }
+    let cred = match try homelab_obs_store.get_admin_credential(username) {
+        .Ok(.Some(c)) => move c
+        .Ok(.None) => {
+            let _ = emit_audit_event(
+                state,
+                homelab_obs_store.AuditEventInput {
+                    ts: now_rfc3339(),
+                    event_id: make_event_id(),
+                    plane: "auth",
+                    event_type: "auth_fail",
+                    auth_method: .Some("password"),
+                    action: "admin:login",
+                    target: .Some(username.clone()),
+                    decision: "deny",
+                    deny_reason: .Some("unknown_user"),
+                    outcome: "denied",
+                },
+                true,
+            )
+            return .Err((401u16, "invalid credentials"))
+        }
+        .Err(_) => return .Err((500u16, "database error"))
+    }
+    if !verify_password(password, cred.password_hash) {
+        let _ = emit_audit_event(
+            state,
+            homelab_obs_store.AuditEventInput {
+                ts: now_rfc3339(),
+                event_id: make_event_id(),
+                plane: "auth",
+                event_type: "auth_fail",
+                principal_id: .Some(cred.principal_id.clone()),
+                auth_method: .Some("password"),
+                action: "admin:login",
+                target: .Some(username.clone()),
+                decision: "deny",
+                deny_reason: .Some("bad_password"),
+                outcome: "denied",
+            },
+            true,
+        )
+        return .Err((401u16, "invalid credentials"))
+    }
+
+    let .Some((principal, roles)) = load_principal_and_roles(cred.principal_id) else {
+        return .Err((403u16, "principal not found"))
+    }
+    if !principal.enabled {
+        return .Err((403u16, "principal disabled"))
+    }
+    let has_admin = false
+    for i in 0..roles.len() {
+        for j in 0..roles[i].allows.len() {
+            if roles[i].allows[j].action.starts_with("admin:") {
+                has_admin = true
+                break
+            }
+        }
+    }
+    if !has_admin {
+        return .Err((403u16, "principal lacks admin role"))
+    }
+
+    let token = match try generate_session_token() {
+        .Ok(t) => move t
+        .Err(_) => return .Err((500u16, "random failure"))
+    }
+    let token_hash = match try sha256_hex(token) {
+        .Ok(h) => move h
+        .Err(_) => return .Err((500u16, "hash failure"))
+    }
+    let csrf_token = match try generate_csrf_token() {
+        .Ok(c) => move c
+        .Err(_) => return .Err((500u16, "random failure"))
+    }
+    let now_s = now_epoch_s()
+    let _ = try homelab_obs_store.prune_expired_sessions(now_s)
+    let sess = homelab_obs_store.AdminSessionRecord {
+        token_hash,
+        username: cred.username.clone(),
+        principal_id: cred.principal_id.clone(),
+        csrf_token,
+        created_at_s: now_s,
+        expires_at_s: now_s + ADMIN_SESSION_TTL_S,
+    }
+    match try homelab_obs_store.create_admin_session(sess.clone()) {
+        .Ok(_) => ()
+        .Err(_) => return .Err((500u16, "failed to create session"))
+    }
+    let _ = emit_audit_event(
+        state,
+        homelab_obs_store.AuditEventInput {
+            ts: now_rfc3339(),
+            event_id: make_event_id(),
+            plane: "auth",
+            event_type: "auth_ok",
+            principal_id: .Some(cred.principal_id.clone()),
+            auth_method: .Some("password"),
+            action: "admin:login",
+            target: .Some(cred.username.clone()),
+            decision: "allow",
+            outcome: "ok",
+        },
+        false,
+    )
+    .Ok((move token, move sess))
+}
+
+// --- API Route Handlers ---
+
+pub fn api_health(state: GatewayState) -> http.Response {
+    api_json_response(200u16, HealthResponse {
+        status: "ok",
+        version: state.cfg.version.clone(),
+    })
+}
+
+pub fn api_auth_login(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    if !validate_host_header(req, state.cfg.allowed_hosts) {
+        return api_error(403u16, "disallowed_host", "host header rejected")
+    }
+    let body = match decode_json_body<LoginRequest>(req, state.cfg.max_body_bytes) {
+        .Ok(b) => move b
+        .Err(resp) => return move resp
+    }
+    match create_admin_login_session(state, req, body.username, body.password) {
+        .Ok((token, sess)) => {
+            let cookie = format_session_set_cookie(token, is_https_request(req), ADMIN_SESSION_TTL_S.to_u64())
+            let resp_json = std.json.encode(LoginResponse {
+                ok: true,
+                username: sess.username,
+                principal_id: sess.principal_id,
+                csrf_token: sess.csrf_token,
+            })
+            http.Response {
+                status: 200u16,
+                content_type: "application/json; charset=utf-8",
+                headers: "${API_SECURITY_HEADERS}Set-Cookie: ${cookie}\r\n",
+                body: http.Body.Text(move resp_json),
+            }
+        }
+        .Err((status, msg)) => api_error(status, "login_failed", msg)
+    }
+}
+
+pub fn api_auth_logout(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let ctx = match require_admin_api(state, req, "admin:session:logout", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let _ = try homelab_obs_store.delete_admin_session(ctx.session.token_hash)
+    audit_admin_mutation(state, ctx, "admin:session:logout", .Some(ctx.session.username.clone()), "ok")
+    let clear_cookie = format_clear_session_cookie(is_https_request(req))
+    http.Response {
+        status: 200u16,
+        content_type: "application/json; charset=utf-8",
+        headers: "${API_SECURITY_HEADERS}Set-Cookie: ${clear_cookie}\r\n",
+        body: http.Body.Text(std.json.encode(OkResponse { ok: true })),
+    }
+}
+
+pub fn api_auth_me(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let ctx = match require_admin_api(state, req, "admin:overview:read", false) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let role_ids: Vec<str> = []
+    for i in 0..ctx.effective_roles.len() {
+        role_ids.push(ctx.effective_roles[i].id.clone())
+    }
+    api_json_response(200u16, AdminMeResponse {
+        username: ctx.session.username,
+        principal_id: ctx.principal.id,
+        display_name: ctx.principal.display_name,
+        csrf_token: ctx.session.csrf_token,
+        roles: move role_ids,
+    })
+}
+
+pub fn api_overview(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let _ = match require_admin_api(state, req, "admin:overview:read", false) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let settings = match try homelab_obs_store.get_gateway_settings() {
+        .Ok(s) => move s
+        .Err(_) => return api_error(500u16, "store_error", "failed to read gateway settings")
+    }
+    let counts = match try homelab_obs_store.get_overview_counts() {
+        .Ok(c) => move c
+        .Err(_) => return api_error(500u16, "store_error", "failed to read overview counts")
+    }
+    let now_s = now_epoch_s()
+    let uptime_s: u64 = if now_s > state.started_at_s { (now_s - state.started_at_s).to_u64() } else { 0u64 }
+    api_json_response(200u16, OverviewResponse {
+        version: state.cfg.version.clone(),
+        uptime_s,
+        settings,
+        counts,
+    })
+}
+
+// --- Clients & Certs ---
+
+priv fn build_client_summary(p: homelab_obs_store.PrincipalRecord) -> ClientSummaryDto needs { sql.Db, sql.sqlite.Sqlite } {
+    let role_ids = (try homelab_obs_store.list_principal_role_ids(p.id)).ok() ?? []
+    let group_ids = (try homelab_obs_store.list_principal_group_ids(p.id)).ok() ?? []
+    let certs = (try homelab_obs_store.list_certs_for_principal(p.id)).ok() ?? []
+    ClientSummaryDto {
+        principal: p.clone(),
+        role_ids,
+        group_ids,
+        certs,
+    }
+}
+
+pub fn api_clients_list(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let _ = match require_admin_api(state, req, "admin:clients:read", false) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let principals = match try homelab_obs_store.list_principals() {
+        .Ok(ps) => move ps
+        .Err(_) => return api_error(500u16, "store_error", "failed to list principals")
+    }
+    let out: Vec<ClientSummaryDto> = []
+    for i in 0..principals.len() {
+        out.push(build_client_summary(principals[i].clone()))
+    }
+    api_json_response(200u16, out)
+}
+
+pub fn api_clients_get(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let _ = match require_admin_api(state, req, "admin:clients:read", false) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let .Some(id) = req.param(0) else {
+        return api_error(400u16, "bad_request", "missing client id")
+    }
+    let p = match try homelab_obs_store.get_principal(id) {
+        .Ok(.Some(rec)) => move rec
+        .Ok(.None) => return api_error(404u16, "not_found", "client not found")
+        .Err(_) => return api_error(500u16, "store_error", "failed to load client")
+    }
+    api_json_response(200u16, build_client_summary(p))
+}
+
+pub fn api_clients_create(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let ctx = match require_admin_api(state, req, "admin:clients:write", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let body = match decode_json_body<CreateClientRequest>(req, state.cfg.max_body_bytes) {
+        .Ok(b) => move b
+        .Err(resp) => return move resp
+    }
+    let id = match body.id {
+        .Some(v) => v.clone()
+        .None => match body.name {
+            .Some(n) => n.clone()
+            .None => return api_error(422u16, "invalid_request", "id or name is required")
+        }
+    }
+    if (try homelab_obs_core.validate_ident(id)).is_err() {
+        return api_error(422u16, "invalid_id", "invalid principal identifier")
+    }
+    let display_name = body.display_name ?? (body.name ?? id.clone())
+    let kind = body.kind ?? "agent"
+    if kind != "human" && kind != "agent" && kind != "service" {
+        return api_error(422u16, "invalid_kind", "kind must be human, agent, or service")
+    }
+    let auth_method = body.auth_method ?? "mtls"
+    if auth_method != "mtls" && auth_method != "oidc" {
+        return api_error(422u16, "invalid_auth_method", "auth_method must be mtls or oidc")
+    }
+    let issuer = body.issuer ?? "local-ca"
+    let subject = body.subject ?? "spiffe://homelab.example.internal/client/$id"
+    let now_ts = now_rfc3339()
+
+    let prec = homelab_obs_store.PrincipalRecord {
+        id: id.clone(),
+        kind,
+        auth_method,
+        issuer,
+        subject: subject.clone(),
+        display_name,
+        enabled: true,
+        created_at: now_ts.clone(),
+    }
+    match try homelab_obs_store.create_principal(prec.clone()) {
+        .Ok(_) => ()
+        .Err(.Conflict) => return api_error(409u16, "conflict", "principal already exists")
+        .Err(_) => return api_error(500u16, "store_error", "failed to create principal")
+    }
+
+    if body.role is .Some(r) {
+        let _ = try homelab_obs_store.assign_principal_role(id, r)
+    }
+    for i in 0..body.role_ids.len() {
+        let _ = try homelab_obs_store.assign_principal_role(id, body.role_ids[i])
+    }
+    for i in 0..body.group_ids.len() {
+        let _ = try homelab_obs_store.add_principal_to_group(id, body.group_ids[i])
+    }
+
+    let issued_cert: Option<homelab_obs_store.CertRecord> = .None
+    let issued_pem: Option<str> = .None
+    let issued_chain: Option<str> = .None
+
+    if body.csr_pem is .Some(csr) {
+        match (state.cfg.ca_cert_path, state.cfg.ca_key_path) {
+            (.Some(ca_cert), .Some(ca_key)) => {
+                let ttl = body.ttl_days ?? 90u64
+                let signed = match try homelab_obs_pki.sign_client_csr(csr, ca_cert, ca_key, id, subject, ttl) {
+                    .Ok(s) => move s
+                    .Err(homelab_obs_pki.PkiError { message }) => {
+                        let _ = try homelab_obs_store.delete_principal(id)
+                        return api_error(422u16, "csr_sign_failed", message)
+                    }
+                }
+                let cert_id = match try generate_random_hex(8) {
+                    .Ok(h) => "cert_$h"
+                    .Err(_) => "cert_${id}"
+                }
+                let crec = homelab_obs_store.CertRecord {
+                    cert_id,
+                    principal_id: id.clone(),
+                    serial_hex: signed.metadata.serial_hex,
+                    sha256_hex: signed.metadata.sha256_hex,
+                    subject_dn: signed.metadata.subject_dn,
+                    san_uri: signed.metadata.san_uri,
+                    not_before: signed.metadata.not_before,
+                    not_after: signed.metadata.not_after,
+                    status: "active",
+                    created_at: now_ts,
+                }
+                match try homelab_obs_store.insert_cert(crec.clone()) {
+                    .Ok(_) => {
+                        issued_cert = .Some(move crec)
+                        issued_pem = .Some(signed.cert_pem)
+                        issued_chain = .Some(signed.chain_pem)
+                    }
+                    .Err(_) => {
+                        let _ = try homelab_obs_store.delete_principal(id)
+                        return api_error(500u16, "store_error", "failed to store signed certificate")
+                    }
+                }
+            }
+            _ => {
+                let _ = try homelab_obs_store.delete_principal(id)
+                return api_error(501u16, "local_ca_disabled", "local CA signing is not configured")
+            }
+        }
+    }
+
+    audit_admin_mutation(state, ctx, "admin:clients:create", .Some(id), "ok")
+    api_json_response(201u16, CreateClientResponse {
+        principal: prec,
+        cert: issued_cert,
+        cert_pem: issued_pem,
+        chain_pem: issued_chain,
+    })
+}
+
+pub fn api_clients_patch(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let ctx = match require_admin_api(state, req, "admin:clients:write", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let .Some(id) = req.param(0) else {
+        return api_error(400u16, "bad_request", "missing client id")
+    }
+    let body = match decode_json_body<PatchClientRequest>(req, state.cfg.max_body_bytes) {
+        .Ok(b) => move b
+        .Err(resp) => return move resp
+    }
+    let existing = match try homelab_obs_store.get_principal(id) {
+        .Ok(.Some(p)) => move p
+        .Ok(.None) => return api_error(404u16, "not_found", "client not found")
+        .Err(_) => return api_error(500u16, "store_error", "failed to load client")
+    }
+    if body.enabled is .Some(en) {
+        let _ = try homelab_obs_store.set_principal_enabled(id, en)
+        if !en {
+            let still_has_admin = (try homelab_obs_store.has_admin_iam_principal()).ok() ?? false
+            if !still_has_admin {
+                let _ = try homelab_obs_store.set_principal_enabled(id, true)
+                return api_error(409u16, "last_admin_guard", "cannot disable the last admin IAM principal")
+            }
+        }
+    }
+    for i in 0..body.add_roles.len() {
+        let _ = try homelab_obs_store.assign_principal_role(id, body.add_roles[i])
+    }
+    for i in 0..body.remove_roles.len() {
+        let _ = try homelab_obs_store.unassign_principal_role(id, body.remove_roles[i])
+        let still_has_admin = (try homelab_obs_store.has_admin_iam_principal()).ok() ?? false
+        if !still_has_admin {
+            let _ = try homelab_obs_store.assign_principal_role(id, body.remove_roles[i])
+            return api_error(409u16, "last_admin_guard", "cannot remove role from last admin IAM principal")
+        }
+    }
+    for i in 0..body.add_groups.len() {
+        let _ = try homelab_obs_store.add_principal_to_group(id, body.add_groups[i])
+    }
+    for i in 0..body.remove_groups.len() {
+        let _ = try homelab_obs_store.remove_principal_from_group(id, body.remove_groups[i])
+    }
+    let updated = (try homelab_obs_store.get_principal(id)).ok() ?? .Some(existing)
+    audit_admin_mutation(state, ctx, "admin:clients:update", .Some(id), "ok")
+    match updated {
+        .Some(p) => api_json_response(200u16, build_client_summary(p))
+        .None => api_error(404u16, "not_found", "client not found")
+    }
+}
+
+pub fn api_clients_delete(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let ctx = match require_admin_api(state, req, "admin:clients:write", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let .Some(id) = req.param(0) else {
+        return api_error(400u16, "bad_request", "missing client id")
+    }
+    if id == ctx.principal.id {
+        return api_error(409u16, "self_delete_denied", "cannot delete the currently authenticated admin principal")
+    }
+    let deleted = match try homelab_obs_store.delete_principal(id) {
+        .Ok(d) => d
+        .Err(_) => return api_error(500u16, "store_error", "failed to delete client")
+    }
+    if !deleted {
+        return api_error(404u16, "not_found", "client not found")
+    }
+    audit_admin_mutation(state, ctx, "admin:clients:delete", .Some(id), "ok")
+    api_json_response(200u16, OkResponse { ok: true })
+}
+
+pub fn api_clients_issue_cert(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let ctx = match require_admin_api(state, req, "admin:certs:write", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let .Some(id) = req.param(0) else {
+        return api_error(400u16, "bad_request", "missing client id")
+    }
+    let p = match try homelab_obs_store.get_principal(id) {
+        .Ok(.Some(rec)) => move rec
+        .Ok(.None) => return api_error(404u16, "not_found", "client not found")
+        .Err(_) => return api_error(500u16, "store_error", "failed to load client")
+    }
+    let body = match decode_json_body<IssueCertRequest>(req, state.cfg.max_body_bytes) {
+        .Ok(b) => move b
+        .Err(resp) => return move resp
+    }
+    let now_ts = now_rfc3339()
+    let cert_id = match try generate_random_hex(8) {
+        .Ok(h) => "cert_$h"
+        .Err(_) => "cert_${id}"
+    }
+
+    if body.csr_pem is .Some(csr) {
+        let (.Some(ca_cert), .Some(ca_key)) = (state.cfg.ca_cert_path.clone(), state.cfg.ca_key_path.clone()) else {
+            return api_error(501u16, "local_ca_disabled", "local CA signing is not configured")
+        }
+        let ttl = body.ttl_days ?? 90u64
+        let san = body.san_uri ?? p.subject
+        let signed = match try homelab_obs_pki.sign_client_csr(csr, ca_cert, ca_key, p.id, san, ttl) {
+            .Ok(s) => move s
+            .Err(homelab_obs_pki.PkiError { message }) => return api_error(422u16, "csr_sign_failed", message)
+        }
+        let crec = homelab_obs_store.CertRecord {
+            cert_id,
+            principal_id: p.id.clone(),
+            serial_hex: signed.metadata.serial_hex,
+            sha256_hex: signed.metadata.sha256_hex,
+            subject_dn: signed.metadata.subject_dn,
+            san_uri: signed.metadata.san_uri,
+            not_before: signed.metadata.not_before,
+            not_after: signed.metadata.not_after,
+            status: "active",
+            created_at: now_ts,
+        }
+        match try homelab_obs_store.insert_cert(crec.clone()) {
+            .Ok(_) => ()
+            .Err(.Conflict) => return api_error(409u16, "conflict", "certificate already registered")
+            .Err(_) => return api_error(500u16, "store_error", "failed to insert certificate")
+        }
+        audit_admin_mutation(state, ctx, "admin:certs:issue", .Some(crec.cert_id.clone()), "ok")
+        return api_json_response(201u16, IssueCertResponse {
+            cert: crec,
+            cert_pem: .Some(signed.cert_pem),
+            chain_pem: .Some(signed.chain_pem),
+        })
+    }
+
+    if body.cert_pem is .Some(pem) {
+        let meta = match try homelab_obs_pki.inspect_cert_pem(pem) {
+            .Ok(m) => move m
+            .Err(homelab_obs_pki.PkiError { message }) => return api_error(422u16, "invalid_cert", message)
+        }
+        if meta.is_ca || !meta.has_client_auth_eku {
+            return api_error(422u16, "invalid_cert", "certificate must be a leaf clientAuth certificate")
+        }
+        let crec = homelab_obs_store.CertRecord {
+            cert_id,
+            principal_id: p.id.clone(),
+            serial_hex: meta.serial_hex,
+            sha256_hex: meta.sha256_hex,
+            subject_dn: meta.subject_dn,
+            san_uri: meta.san_uri,
+            not_before: meta.not_before,
+            not_after: meta.not_after,
+            status: "active",
+            created_at: now_ts,
+        }
+        match try homelab_obs_store.insert_cert(crec.clone()) {
+            .Ok(_) => ()
+            .Err(.Conflict) => return api_error(409u16, "conflict", "certificate already registered")
+            .Err(_) => return api_error(500u16, "store_error", "failed to insert certificate")
+        }
+        audit_admin_mutation(state, ctx, "admin:certs:register", .Some(crec.cert_id.clone()), "ok")
+        return api_json_response(201u16, IssueCertResponse {
+            cert: crec,
+            cert_pem: .Some(pem),
+            chain_pem: .None,
+        })
+    }
+
+    api_error(422u16, "invalid_request", "either csr_pem or cert_pem is required")
+}
+
+pub fn api_clients_revoke_cert(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let ctx = match require_admin_api(state, req, "admin:certs:revoke", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let .Some(client_id) = req.param(0) else {
+        return api_error(400u16, "bad_request", "missing client id")
+    }
+    let .Some(cert_id) = req.param(1) else {
+        return api_error(400u16, "bad_request", "missing cert id")
+    }
+    let body = match decode_optional_json_body<RevokeCertRequest>(req, state.cfg.max_body_bytes) {
+        .Ok(b) => move b
+        .Err(resp) => return move resp
+    }
+    let reason: Option<str> = match body {
+        .Some(r) => r.reason
+        .None => .Some("revoked_by_admin")
+    }
+    let cert = match try homelab_obs_store.get_cert_by_id(cert_id) {
+        .Ok(.Some(c)) => move c
+        .Ok(.None) => return api_error(404u16, "not_found", "certificate not found")
+        .Err(_) => return api_error(500u16, "store_error", "failed to load certificate")
+    }
+    if cert.principal_id != client_id {
+        return api_error(404u16, "not_found", "certificate does not belong to client")
+    }
+    let ok = match try homelab_obs_store.revoke_cert(cert_id, now_rfc3339(), reason) {
+        .Ok(v) => v
+        .Err(_) => return api_error(500u16, "store_error", "failed to revoke certificate")
+    }
+    if !ok {
+        return api_error(409u16, "already_revoked", "certificate already revoked")
+    }
+    audit_admin_mutation(state, ctx, "admin:certs:revoke", .Some(cert_id), "ok")
+    api_json_response(200u16, OkResponse { ok: true })
+}
+
+pub fn api_clients_revoke_all(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let ctx = match require_admin_api(state, req, "admin:certs:revoke", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let .Some(client_id) = req.param(0) else {
+        return api_error(400u16, "bad_request", "missing client id")
+    }
+    let certs = match try homelab_obs_store.list_certs_for_principal(client_id) {
+        .Ok(cs) => move cs
+        .Err(_) => return api_error(500u16, "store_error", "failed to list certs")
+    }
+    let ts = now_rfc3339()
+    for i in 0..certs.len() {
+        if certs[i].status == "active" {
+            let _ = try homelab_obs_store.revoke_cert(certs[i].cert_id, ts, .Some("client_revoked"))
+        }
+    }
+    audit_admin_mutation(state, ctx, "admin:clients:revoke", .Some(client_id), "ok")
+    api_json_response(200u16, OkResponse { ok: true })
+}
+
+// --- Upstreams & Tools ---
+
+pub fn api_upstreams_list(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let _ = match require_admin_api(state, req, "admin:upstreams:read", false) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let ups = match try homelab_obs_store.list_upstreams() {
+        .Ok(u) => move u
+        .Err(_) => return api_error(500u16, "store_error", "failed to list upstreams")
+    }
+    let out: Vec<UpstreamWithToolsDto> = []
+    for i in 0..ups.len() {
+        let tools = (try homelab_obs_store.list_upstream_tools(ups[i].id)).ok() ?? []
+        out.push(UpstreamWithToolsDto {
+            upstream: ups[i].clone(),
+            tools,
+        })
+    }
+    api_json_response(200u16, out)
+}
+
+pub fn api_upstreams_get(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let _ = match require_admin_api(state, req, "admin:upstreams:read", false) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let .Some(name) = req.param(0) else {
+        return api_error(400u16, "bad_request", "missing upstream name")
+    }
+    let u = match try homelab_obs_store.get_upstream(name) {
+        .Ok(.Some(rec)) => move rec
+        .Ok(.None) => return api_error(404u16, "not_found", "upstream not found")
+        .Err(_) => return api_error(500u16, "store_error", "failed to load upstream")
+    }
+    let tools = (try homelab_obs_store.list_upstream_tools(u.id)).ok() ?? []
+    api_json_response(200u16, UpstreamWithToolsDto { upstream: u, tools })
+}
+
+pub fn api_upstreams_upsert(
+    state: GatewayState,
+    req: http.Request,
+    path_name: Option<str>,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let ctx = match require_admin_api(state, req, "admin:upstreams:write", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let settings = match try homelab_obs_store.get_gateway_settings() {
+        .Ok(s) => move s
+        .Err(_) => return api_error(500u16, "store_error", "failed to read settings")
+    }
+    if !settings.allow_command_mutations {
+        return api_error(403u16, "command_mutations_disabled", "command mutations are disabled by policy")
+    }
+    let body = match decode_json_body<UpsertUpstreamRequest>(req, state.cfg.max_body_bytes) {
+        .Ok(b) => move b
+        .Err(resp) => return move resp
+    }
+    let id = match path_name {
+        .Some(n) => n.clone()
+        .None => match body.id {
+            .Some(n) => n.clone()
+            .None => return api_error(422u16, "invalid_request", "upstream id is required")
+        }
+    }
+    let rec = homelab_obs_store.UpstreamRecord {
+        id: id.clone(),
+        description: body.description,
+        transport: body.transport,
+        command_or_url: body.command_or_url,
+        args_json: std.json.encode(body.args),
+        timeout_s: body.timeout_s,
+        idle_timeout_s: body.idle_timeout_s,
+        max_output_bytes: body.max_output_bytes,
+        enabled: body.enabled,
+        updated_at: now_rfc3339(),
+    }
+    match try homelab_obs_store.upsert_upstream(rec.clone()) {
+        .Ok(_) => ()
+        .Err(.Config(e)) => return api_error(422u16, "invalid_upstream", "$e")
+        .Err(_) => return api_error(500u16, "store_error", "failed to save upstream")
+    }
+    audit_admin_mutation(state, ctx, "admin:upstreams:upsert", .Some(id), "ok")
+    api_json_response(200u16, rec)
+}
+
+pub fn api_upstreams_delete(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let ctx = match require_admin_api(state, req, "admin:upstreams:write", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let .Some(name) = req.param(0) else {
+        return api_error(400u16, "bad_request", "missing upstream name")
+    }
+    let ok = match try homelab_obs_store.delete_upstream(name) {
+        .Ok(v) => v
+        .Err(_) => return api_error(500u16, "store_error", "failed to delete upstream")
+    }
+    if !ok {
+        return api_error(404u16, "not_found", "upstream not found")
+    }
+    audit_admin_mutation(state, ctx, "admin:upstreams:delete", .Some(name), "ok")
+    api_json_response(200u16, OkResponse { ok: true })
+}
+
+pub fn api_upstreams_inspect(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let ctx = match require_admin_api(state, req, "admin:upstreams:write", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let .Some(name) = req.param(0) else {
+        return api_error(400u16, "bad_request", "missing upstream name")
+    }
+    let u = match try homelab_obs_store.get_upstream(name) {
+        .Ok(.Some(rec)) => move rec
+        .Ok(.None) => return api_error(404u16, "not_found", "upstream not found")
+        .Err(_) => return api_error(500u16, "store_error", "failed to load upstream")
+    }
+    let discovered = match try inspect_stdio_upstream(u) {
+        .Ok(ds) => move ds
+        .Err(GatewayError { message }) => return api_error(502u16, "inspect_failed", message)
+    }
+    let existing_tools = (try homelab_obs_store.list_upstream_tools(name)).ok() ?? []
+    let ts = now_rfc3339()
+    for i in 0..discovered.len() {
+        let d = discovered[i]
+        let prev_allowed = false
+        for j in 0..existing_tools.len() {
+            if existing_tools[j].tool_name == d.tool_name {
+                prev_allowed = existing_tools[j].allowlisted
+                break
+            }
+        }
+        let _ = try homelab_obs_store.upsert_tool(homelab_obs_store.ToolRecord {
+            upstream_id: name.clone(),
+            tool_name: d.tool_name.clone(),
+            allowlisted: prev_allowed,
+            access_class: d.access_class.clone(),
+            description: d.description.clone(),
+            input_schema_json: d.input_schema_json.clone(),
+            schema_hash: d.schema_hash.clone(),
+            last_refreshed_at: .Some(ts.clone()),
+        })
+    }
+    audit_admin_mutation(state, ctx, "admin:upstreams:inspect", .Some(name), "ok")
+    api_json_response(200u16, discovered)
+}
+
+pub fn api_upstreams_toggle_tool(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let ctx = match require_admin_api(state, req, "admin:upstreams:write", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let body = match decode_json_body<ToggleToolRequest>(req, state.cfg.max_body_bytes) {
+        .Ok(b) => move b
+        .Err(resp) => return move resp
+    }
+    let ok = match try homelab_obs_store.set_tool_allowlisted(body.upstream, body.tool, body.allowed) {
+        .Ok(v) => v
+        .Err(_) => return api_error(500u16, "store_error", "failed to update tool")
+    }
+    if !ok {
+        return api_error(404u16, "not_found", "tool not found")
+    }
+    audit_admin_mutation(state, ctx, "admin:upstreams:toggle_tool", .Some("${body.upstream}__${body.tool}"), "ok")
+    api_json_response(200u16, OkResponse { ok: true })
+}
+
+// --- Built-in Modules ---
+
+pub fn api_modules_get(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let _ = match require_admin_api(state, req, "admin:modules:read", false) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let .Some(kind) = req.param(0) else {
+        return api_error(400u16, "bad_request", "missing module kind")
+    }
+    match kind {
+        "resolvers" => match try homelab_obs_store.list_resolvers() {
+            .Ok(xs) => api_json_response(200u16, xs)
+            .Err(_) => api_error(500u16, "store_error", "failed to list resolvers")
+        }
+        "prometheus" => match try homelab_obs_store.list_prometheus() {
+            .Ok(xs) => api_json_response(200u16, xs)
+            .Err(_) => api_error(500u16, "store_error", "failed to list prometheus")
+        }
+        "proxmox" => match try homelab_obs_store.list_proxmox() {
+            .Ok(xs) => api_json_response(200u16, xs)
+            .Err(_) => api_error(500u16, "store_error", "failed to list proxmox")
+        }
+        "probes" => match try homelab_obs_store.list_probes() {
+            .Ok(xs) => api_json_response(200u16, xs)
+            .Err(_) => api_error(500u16, "store_error", "failed to list probes")
+        }
+        "tailscale" => match try homelab_obs_store.get_gateway_settings() {
+            .Ok(s) => api_json_response(200u16, TailscaleStatusDto { tailscale_enabled: s.tailscale_enabled })
+            .Err(_) => api_error(500u16, "store_error", "failed to read settings")
+        }
+        _ => api_error(404u16, "not_found", "unknown module kind")
+    }
+}
+
+pub fn api_modules_post(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let ctx = match require_admin_api(state, req, "admin:modules:write", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let .Some(kind) = req.param(0) else {
+        return api_error(400u16, "bad_request", "missing module kind")
+    }
+    match kind {
+        "resolvers" => {
+            let item = match decode_json_body<homelab_obs_core.ResolverConfig>(req, state.cfg.max_body_bytes) {
+                .Ok(v) => move v
+                .Err(resp) => return move resp
+            }
+            match try homelab_obs_store.upsert_resolver(item.clone()) {
+                .Ok(_) => {
+                    audit_admin_mutation(state, ctx, "admin:modules:resolvers", .Some(item.name.clone()), "ok")
+                    api_json_response(200u16, item)
+                }
+                .Err(.Config(e)) => api_error(422u16, "invalid_config", "$e")
+                .Err(_) => api_error(500u16, "store_error", "failed to save resolver")
+            }
+        }
+        "prometheus" => {
+            let item = match decode_json_body<homelab_obs_core.PrometheusConfig>(req, state.cfg.max_body_bytes) {
+                .Ok(v) => move v
+                .Err(resp) => return move resp
+            }
+            match try homelab_obs_store.upsert_prometheus(item.clone()) {
+                .Ok(_) => {
+                    audit_admin_mutation(state, ctx, "admin:modules:prometheus", .Some(item.name.clone()), "ok")
+                    api_json_response(200u16, item)
+                }
+                .Err(.Config(e)) => api_error(422u16, "invalid_config", "$e")
+                .Err(_) => api_error(500u16, "store_error", "failed to save prometheus instance")
+            }
+        }
+        "proxmox" => {
+            let item = match decode_json_body<homelab_obs_core.ProxmoxConfig>(req, state.cfg.max_body_bytes) {
+                .Ok(v) => move v
+                .Err(resp) => return move resp
+            }
+            match try homelab_obs_store.upsert_proxmox(item.clone()) {
+                .Ok(_) => {
+                    audit_admin_mutation(state, ctx, "admin:modules:proxmox", .Some(item.name.clone()), "ok")
+                    api_json_response(200u16, item)
+                }
+                .Err(.Config(e)) => api_error(422u16, "invalid_config", "$e")
+                .Err(_) => api_error(500u16, "store_error", "failed to save proxmox node")
+            }
+        }
+        "probes" => {
+            let settings = match try homelab_obs_store.get_gateway_settings() {
+                .Ok(s) => move s
+                .Err(_) => return api_error(500u16, "store_error", "failed to read settings")
+            }
+            if !settings.allow_command_mutations {
+                return api_error(403u16, "command_mutations_disabled", "probe command mutations are disabled")
+            }
+            let item = match decode_json_body<homelab_obs_core.NamedProbeConfig>(req, state.cfg.max_body_bytes) {
+                .Ok(v) => move v
+                .Err(resp) => return move resp
+            }
+            match try homelab_obs_store.upsert_probe(item.clone()) {
+                .Ok(_) => {
+                    audit_admin_mutation(state, ctx, "admin:modules:probes", .Some(item.name.clone()), "ok")
+                    api_json_response(200u16, item)
+                }
+                .Err(.Config(e)) => api_error(422u16, "invalid_config", "$e")
+                .Err(_) => api_error(500u16, "store_error", "failed to save probe")
+            }
+        }
+        "tailscale" => {
+            let item = match decode_json_body<TailscaleToggleRequest>(req, state.cfg.max_body_bytes) {
+                .Ok(v) => move v
+                .Err(resp) => return move resp
+            }
+            let settings = match try homelab_obs_store.get_gateway_settings() {
+                .Ok(s) => move s
+                .Err(_) => return api_error(500u16, "store_error", "failed to read settings")
+            }
+            settings.tailscale_enabled = item.tailscale_enabled
+            match try homelab_obs_store.upsert_gateway_settings(settings) {
+                .Ok(_) => {
+                    audit_admin_mutation(state, ctx, "admin:modules:tailscale", .Some("tailscale"), "ok")
+                    api_json_response(200u16, TailscaleStatusDto { tailscale_enabled: item.tailscale_enabled })
+                }
+                .Err(_) => api_error(500u16, "store_error", "failed to update tailscale setting")
+            }
+        }
+        _ => api_error(404u16, "not_found", "unknown module kind")
+    }
+}
+
+pub fn api_modules_delete(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let ctx = match require_admin_api(state, req, "admin:modules:write", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let .Some(kind) = req.param(0) else {
+        return api_error(400u16, "bad_request", "missing module kind")
+    }
+    let .Some(name) = req.param(1) else {
+        return api_error(400u16, "bad_request", "missing module item name")
+    }
+    let ok = match kind {
+        "resolvers" => (try homelab_obs_store.delete_resolver(name)).ok() ?? false
+        "prometheus" => (try homelab_obs_store.delete_prometheus(name)).ok() ?? false
+        "proxmox" => (try homelab_obs_store.delete_proxmox(name)).ok() ?? false
+        "probes" => (try homelab_obs_store.delete_probe(name)).ok() ?? false
+        _ => return api_error(404u16, "not_found", "unknown module kind")
+    }
+    if !ok {
+        return api_error(404u16, "not_found", "module entry not found")
+    }
+    audit_admin_mutation(state, ctx, "admin:modules:delete", .Some("$kind:$name"), "ok")
+    api_json_response(200u16, OkResponse { ok: true })
+}
+
+// --- IAM Roles, Groups, Matrix & Policy Evaluator ---
+
+pub fn api_iam_roles_list(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let _ = match require_admin_api(state, req, "admin:iam:read", false) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let roles = match try homelab_obs_store.list_roles() {
+        .Ok(rs) => move rs
+        .Err(_) => return api_error(500u16, "store_error", "failed to list roles")
+    }
+    let out: Vec<RoleWithPoliciesDto> = []
+    for i in 0..roles.len() {
+        let policies = (try homelab_obs_store.list_role_policies(roles[i].id)).ok() ?? []
+        out.push(RoleWithPoliciesDto { role: roles[i].clone(), policies })
+    }
+    api_json_response(200u16, out)
+}
+
+pub fn api_iam_roles_upsert(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let ctx = match require_admin_api(state, req, "admin:iam:manage", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let body = match decode_json_body<UpsertRoleRequest>(req, state.cfg.max_body_bytes) {
+        .Ok(b) => move b
+        .Err(resp) => return move resp
+    }
+    let core_role = homelab_obs_core.Role {
+        id: body.id.clone(),
+        description: body.description.clone(),
+        allows: body.allows.clone(),
+        denies: body.denies.clone(),
+        limits: homelab_obs_core.RoleLimits {
+            max_output_bytes: body.max_output_bytes,
+            max_timeout_s: body.max_timeout_s,
+            require_read_only: body.require_read_only,
+        },
+    }
+    if (try homelab_obs_core.validate_iam_role(core_role)).is_err() {
+        return api_error(422u16, "invalid_role", "role failed IAM schema validation")
+    }
+    let rr = homelab_obs_store.RoleRecord {
+        id: body.id.clone(),
+        description: body.description,
+        max_output_bytes: body.max_output_bytes,
+        max_timeout_s: body.max_timeout_s,
+        require_read_only: body.require_read_only,
+    }
+    match try homelab_obs_store.upsert_role(rr.clone()) {
+        .Ok(_) => ()
+        .Err(_) => return api_error(500u16, "store_error", "failed to save role")
+    }
+    let old_policies = (try homelab_obs_store.list_role_policies(body.id)).ok() ?? []
+    for i in 0..old_policies.len() {
+        let _ = try homelab_obs_store.delete_role_policy(old_policies[i].id)
+    }
+    for i in 0..body.allows.len() {
+        let r = body.allows[i]
+        let tjson: Option<str> = match r.allowed_targets {
+            .Some(ts) => .Some(std.json.encode(ts))
+            .None => .None
+        }
+        let _ = try homelab_obs_store.add_role_policy(homelab_obs_store.RolePolicyRecord {
+            id: r.id.clone(),
+            role_id: body.id.clone(),
+            effect: "allow",
+            action: r.action.clone(),
+            allowed_targets_json: tjson,
+        })
+    }
+    for i in 0..body.denies.len() {
+        let r = body.denies[i]
+        let tjson: Option<str> = match r.allowed_targets {
+            .Some(ts) => .Some(std.json.encode(ts))
+            .None => .None
+        }
+        let _ = try homelab_obs_store.add_role_policy(homelab_obs_store.RolePolicyRecord {
+            id: r.id.clone(),
+            role_id: body.id.clone(),
+            effect: "deny",
+            action: r.action.clone(),
+            allowed_targets_json: tjson,
+        })
+    }
+    let policies = (try homelab_obs_store.list_role_policies(body.id)).ok() ?? []
+    audit_admin_mutation(state, ctx, "admin:iam:roles:upsert", .Some(body.id), "ok")
+    api_json_response(200u16, RoleWithPoliciesDto { role: rr, policies })
+}
+
+pub fn api_iam_roles_delete(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let ctx = match require_admin_api(state, req, "admin:iam:manage", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let .Some(id) = req.param(0) else {
+        return api_error(400u16, "bad_request", "missing role id")
+    }
+    for i in 0..ctx.effective_roles.len() {
+        if ctx.effective_roles[i].id == id {
+            return api_error(409u16, "last_admin_guard", "cannot delete a role currently held by the active admin")
+        }
+    }
+    let ok = match try homelab_obs_store.delete_role(id) {
+        .Ok(v) => v
+        .Err(_) => return api_error(500u16, "store_error", "failed to delete role")
+    }
+    if !ok {
+        return api_error(404u16, "not_found", "role not found")
+    }
+    audit_admin_mutation(state, ctx, "admin:iam:roles:delete", .Some(id), "ok")
+    api_json_response(200u16, OkResponse { ok: true })
+}
+
+pub fn api_iam_groups_list(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let _ = match require_admin_api(state, req, "admin:iam:read", false) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let groups = match try homelab_obs_store.list_groups() {
+        .Ok(gs) => move gs
+        .Err(_) => return api_error(500u16, "store_error", "failed to list groups")
+    }
+    api_json_response(200u16, groups)
+}
+
+pub fn api_iam_groups_upsert(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let ctx = match require_admin_api(state, req, "admin:iam:manage", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let body = match decode_json_body<UpsertGroupRequest>(req, state.cfg.max_body_bytes) {
+        .Ok(b) => move b
+        .Err(resp) => return move resp
+    }
+    let core_g = homelab_obs_core.Group {
+        id: body.id.clone(),
+        display_name: body.display_name.clone(),
+        role_ids: body.role_ids.clone(),
+    }
+    if (try homelab_obs_core.validate_group(core_g)).is_err() {
+        return api_error(422u16, "invalid_group", "group failed IAM schema validation")
+    }
+    let grec = homelab_obs_store.GroupRecord {
+        id: body.id.clone(),
+        display_name: body.display_name,
+    }
+    match try homelab_obs_store.upsert_group(grec.clone()) {
+        .Ok(_) => ()
+        .Err(_) => return api_error(500u16, "store_error", "failed to save group")
+    }
+    for i in 0..body.role_ids.len() {
+        let _ = try homelab_obs_store.assign_group_role(body.id, body.role_ids[i])
+    }
+    audit_admin_mutation(state, ctx, "admin:iam:groups:upsert", .Some(body.id), "ok")
+    api_json_response(200u16, grec)
+}
+
+pub fn api_iam_groups_delete(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let ctx = match require_admin_api(state, req, "admin:iam:manage", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let .Some(id) = req.param(0) else {
+        return api_error(400u16, "bad_request", "missing group id")
+    }
+    let ok = match try homelab_obs_store.delete_group(id) {
+        .Ok(v) => v
+        .Err(_) => return api_error(500u16, "store_error", "failed to delete group")
+    }
+    if !ok {
+        return api_error(404u16, "not_found", "group not found")
+    }
+    audit_admin_mutation(state, ctx, "admin:iam:groups:delete", .Some(id), "ok")
+    api_json_response(200u16, OkResponse { ok: true })
+}
+
+pub fn compute_iam_matrix() -> Vec<IamMatrixEntryDto> needs { sql.Db, sql.sqlite.Sqlite } {
+    let obs_cfg = match try homelab_obs_store.export_obs_config() {
+        .Ok(c) => move c
+        .Err(_) => return []
+    }
+    let catalog = match try homelab_obs_core.build_catalog(obs_cfg) {
+        .Ok(c) => move c
+        .Err(_) => return []
+    }
+    let db_tools = (try homelab_obs_store.list_tools()).ok() ?? []
+    let principals = (try homelab_obs_store.list_principals()).ok() ?? []
+    let tools = catalog.tools()
+    let out: Vec<IamMatrixEntryDto> = []
+
+    for i in 0..principals.len() {
+        let prec = principals[i]
+        let .Some((principal, roles)) = load_principal_and_roles(prec.id) else {
+            continue
+        }
+        for j in 0..tools.len() {
+            let tname = tools[j].name.clone()
+            let up = match homelab_obs_core.split_upstream_tool(tname) {
+                .Some((u, _)) => move u
+                .None => "builtin"
+            }
+            let cls = if homelab_obs_core.is_reserved_builtin_tool(tname) {
+                homelab_obs_core.ToolAccessClass.ReadOnly
+            } else {
+                let found = homelab_obs_core.ToolAccessClass.Mutating
+                match homelab_obs_core.split_upstream_tool(tname) {
+                    .Some((u_id, sub)) => {
+                        for k in 0..db_tools.len() {
+                            if db_tools[k].upstream_id == u_id && db_tools[k].tool_name == sub {
+                                found = if db_tools[k].access_class == "read_only" { .ReadOnly } else { .Mutating }
+                                break
+                            }
+                        }
+                    }
+                    .None => ()
+                }
+                found
+            }
+            let dec = homelab_obs_core.evaluate_policy(
+                principal,
+                roles,
+                homelab_obs_core.AuthzRequest {
+                    plane: .Mcp,
+                    action: "tool:$tname",
+                    access_class: cls,
+                    target: .None,
+                },
+                obs_cfg.max_output_bytes,
+                20,
+            )
+            let (dec_str, reason_str) = match dec {
+                .Allow { .. } => ("allow", "matched allow policy")
+                .Deny { reason, .. } => ("deny", "$reason")
+            }
+            out.push(IamMatrixEntryDto {
+                principal_id: prec.id.clone(),
+                principal_kind: prec.kind.clone(),
+                tool_name: move tname,
+                upstream: move up,
+                decision: move dec_str,
+                reason: move reason_str,
+            })
+        }
+    }
+    move out
+}
+
+pub fn api_iam_matrix(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let _ = match require_admin_api(state, req, "admin:iam:read", false) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    api_json_response(200u16, compute_iam_matrix())
+}
+
+pub fn api_iam_evaluate(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let _ = match require_admin_api(state, req, "admin:iam:read", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let body = match decode_json_body<IamEvaluateRequest>(req, state.cfg.max_body_bytes) {
+        .Ok(b) => move b
+        .Err(resp) => return move resp
+    }
+    let pid = match body.principal_id {
+        .Some(v) => move v
+        .None => match body.client_id {
+            .Some(v) => move v
+            .None => return api_error(422u16, "invalid_request", "principal_id or client_id is required")
+        }
+    }
+    let .Some((principal, roles)) = load_principal_and_roles(pid) else {
+        return api_error(404u16, "not_found", "principal not found")
+    }
+    let action = match body.action {
+        .Some(a) => move a
+        .None => match body.tool_name {
+            .Some(tn) => {
+                let qualified = match body.upstream {
+                    .Some(up) => {
+                        if !up.is_empty() && up != "builtin" && !tn.contains("__") {
+                            "${up}__${tn}"
+                        } else {
+                            tn.clone()
+                        }
+                    }
+                    .None => tn.clone()
+                }
+                "tool:$qualified"
+            }
+            .None => return api_error(422u16, "invalid_request", "action or tool_name is required")
+        }
+    }
+    let plane: homelab_obs_core.AuthzPlane = match body.plane {
+        .Some("admin") => homelab_obs_core.AuthzPlane.Admin
+        .Some("mcp") => homelab_obs_core.AuthzPlane.Mcp
+        .Some(_) => return api_error(422u16, "invalid_plane", "plane must be mcp or admin")
+        .None => if action.starts_with("admin:") { homelab_obs_core.AuthzPlane.Admin } else { homelab_obs_core.AuthzPlane.Mcp }
+    }
+    let access_class = match body.access_class {
+        .Some("mutating") => homelab_obs_core.ToolAccessClass.Mutating
+        .Some("read_only") | .None => homelab_obs_core.ToolAccessClass.ReadOnly
+        .Some(_) => return api_error(422u16, "invalid_access_class", "access_class must be read_only or mutating")
+    }
+    let settings = (try homelab_obs_store.get_gateway_settings()).ok() ?? homelab_obs_store.GatewaySettings {}
+    let dec = homelab_obs_core.evaluate_policy(
+        principal,
+        roles,
+        homelab_obs_core.AuthzRequest {
+            plane,
+            action,
+            access_class,
+            target: body.target,
+        },
+        settings.max_output_bytes,
+        20,
+    )
+    match dec {
+        .Allow { max_output_bytes, max_timeout_s } => api_json_response(200u16, IamEvaluateResponse {
+            decision: "allow",
+            reason: .Some("matched allow policy"),
+            max_output_bytes: .Some(max_output_bytes),
+            max_timeout_s: .Some(max_timeout_s),
+        })
+        .Deny { reason, rule_id } => api_json_response(200u16, IamEvaluateResponse {
+            decision: "deny",
+            reason: .Some("$reason"),
+            rule_id,
+        })
+    }
+}
+
+// --- Auth Providers, CA & CRL ---
+
+pub fn api_auth_providers_list(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let _ = match require_admin_api(state, req, "admin:auth:read", false) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let providers = match try homelab_obs_store.list_auth_providers() {
+        .Ok(ps) => move ps
+        .Err(_) => return api_error(500u16, "store_error", "failed to list auth providers")
+    }
+    api_json_response(200u16, providers)
+}
+
+pub fn api_auth_providers_put(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let ctx = match require_admin_api(state, req, "admin:auth:write", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let body = match decode_json_body<UpsertAuthProviderRequest>(req, state.cfg.max_body_bytes) {
+        .Ok(b) => move b
+        .Err(resp) => return move resp
+    }
+    if (try homelab_obs_core.validate_ident(body.id)).is_err() {
+        return api_error(422u16, "invalid_id", "invalid auth provider id")
+    }
+    if body.kind != "mtls" && body.kind != "oidc" {
+        return api_error(422u16, "invalid_kind", "kind must be mtls or oidc")
+    }
+    if body.kind == "oidc" && body.enabled {
+        return api_error(501u16, "oidc_not_configured", "OIDC provider enablement is reserved for Phase 2")
+    }
+    let rec = homelab_obs_store.AuthProviderRecord {
+        id: body.id.clone(),
+        kind: body.kind,
+        enabled: body.enabled,
+        config_json: body.config_json,
+        updated_at: now_rfc3339(),
+    }
+    match try homelab_obs_store.upsert_auth_provider(rec.clone()) {
+        .Ok(_) => ()
+        .Err(_) => return api_error(500u16, "store_error", "failed to save auth provider")
+    }
+    audit_admin_mutation(state, ctx, "admin:auth:providers:upsert", .Some(body.id), "ok")
+    api_json_response(200u16, rec)
+}
+
+pub fn api_auth_ca_get(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let _ = match require_admin_api(state, req, "admin:auth:read", false) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let cas = (try homelab_obs_store.list_cas()).ok() ?? []
+    let crl_ts = std.sync.Shared.with_mutex(state.crl_updated_at, |mut s: str| -> str { s.clone() })
+    api_json_response(200u16, CaSummaryResponse {
+        local_signing_enabled: state.cfg.ca_cert_path.is_some() && state.cfg.ca_key_path.is_some(),
+        crl_updated_at: crl_ts,
+        cas,
+    })
+}
+
+pub fn api_auth_ca_post(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let ctx = match require_admin_api(state, req, "admin:auth:write", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let body = match decode_json_body<ImportCaRequest>(req, state.cfg.max_body_bytes) {
+        .Ok(b) => move b
+        .Err(resp) => return move resp
+    }
+    if (try homelab_obs_core.validate_ident(body.id)).is_err() {
+        return api_error(422u16, "invalid_id", "invalid CA id")
+    }
+    let meta = match try homelab_obs_pki.inspect_cert_pem(body.cert_pem) {
+        .Ok(m) => move m
+        .Err(homelab_obs_pki.PkiError { message }) => return api_error(422u16, "invalid_ca_pem", message)
+    }
+    if !meta.is_ca {
+        return api_error(422u16, "not_a_ca", "certificate must have BasicConstraints CA:TRUE")
+    }
+    let rec = homelab_obs_store.TrustedCaRecord {
+        id: body.id.clone(),
+        subject_dn: meta.subject_dn,
+        sha256_hex: meta.sha256_hex,
+        cert_pem: body.cert_pem,
+        is_signing: body.is_signing,
+        active: body.active,
+        not_before: meta.not_before,
+        not_after: meta.not_after,
+        created_at: now_rfc3339(),
+    }
+    match try homelab_obs_store.upsert_ca(rec.clone()) {
+        .Ok(_) => ()
+        .Err(_) => return api_error(500u16, "store_error", "failed to save trusted CA")
+    }
+    audit_admin_mutation(state, ctx, "admin:auth:ca:upsert", .Some(body.id), "ok")
+    api_json_response(201u16, rec)
+}
+
+pub fn api_auth_ca_pem(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let _ = match require_admin_api(state, req, "admin:auth:read", false) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let cas = (try homelab_obs_store.get_active_cas()).ok() ?? []
+    let pem = if !cas.is_empty() {
+        cas[0].cert_pem.clone()
+    } else if state.cfg.ca_cert_path is .Some(p) {
+        let read_opt: Option<str> = try std.sys.Fs.read_text(p)
+        match read_opt {
+            .Some(txt) => move txt
+            .None => return api_error(404u16, "not_found", "CA certificate not found")
+        }
+    } else {
+        return api_error(404u16, "not_found", "no active CA configured")
+    }
+    http.Response {
+        status: 200u16,
+        content_type: "application/x-pem-file",
+        headers: API_SECURITY_HEADERS,
+        body: http.Body.Text(move pem),
+    }
+}
+
+pub fn api_auth_crl_get(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let _ = match require_admin_api(state, req, "admin:auth:read", false) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let (.Some(ca_cert), .Some(ca_key)) = (state.cfg.ca_cert_path.clone(), state.cfg.ca_key_path.clone()) else {
+        return api_error(501u16, "local_ca_disabled", "local CA key not configured for CRL generation")
+    }
+    let revoked = (try homelab_obs_store.list_revoked_serials()).ok() ?? []
+    let num = std.sync.Shared.with_mutex(state.crl_number, |mut n: u64| -> u64 { n })
+    let crl_pem = match try homelab_obs_pki.generate_crl_pem(ca_cert, ca_key, revoked, num) {
+        .Ok(p) => move p
+        .Err(homelab_obs_pki.PkiError { message }) => return api_error(500u16, "crl_failed", message)
+    }
+    http.Response {
+        status: 200u16,
+        content_type: "application/x-pem-file",
+        headers: API_SECURITY_HEADERS,
+        body: http.Body.Text(move crl_pem),
+    }
+}
+
+pub fn api_auth_crl_rotate(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let ctx = match require_admin_api(state, req, "admin:auth:write", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let (.Some(ca_cert), .Some(ca_key)) = (state.cfg.ca_cert_path.clone(), state.cfg.ca_key_path.clone()) else {
+        return api_error(501u16, "local_ca_disabled", "local CA key not configured for CRL generation")
+    }
+    let next_num = std.sync.Shared.with_mutex(state.crl_number, |mut n: u64| -> u64 {
+        n += 1
+        n
+    })
+    let revoked = (try homelab_obs_store.list_revoked_serials()).ok() ?? []
+    let _ = match try homelab_obs_pki.generate_crl_pem(ca_cert, ca_key, revoked, next_num) {
+        .Ok(p) => move p
+        .Err(homelab_obs_pki.PkiError { message }) => return api_error(500u16, "crl_failed", message)
+    }
+    let ts = now_rfc3339()
+    std.sync.Shared.with_mutex(state.crl_updated_at, |mut s: str| -> () { s = ts.clone() })
+    audit_admin_mutation(state, ctx, "admin:auth:crl:rotate", .Some("crl#$next_num"), "ok")
+    api_json_response(200u16, OkResponse { ok: true })
+}
+
+// --- Audit & Config Export / Validate / Import ---
+
+priv fn parse_query_pairs(req: http.Request) -> Vec<(str, str)> {
+    let qbytes = req.query()
+    if qbytes.len() == 0 { return [] }
+    match try http.text(qbytes, 0, qbytes.len()) {
+        .Ok(qstr) => http.Form.parse(qstr)
+        .Err(_) => []
+    }
+}
+
+pub fn api_audit_list(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let _ = match require_admin_api(state, req, "admin:audit:read", false) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let q = parse_query_pairs(req)
+    let before_seq: Option<u64> = match http.Form.get_cloned(q.view_of(), "before_seq") {
+        .Some(s) => (try std.num.parse_u64(s)).ok()
+        .None => .None
+    }
+    let limit: u64 = match http.Form.get_cloned(q.view_of(), "limit") {
+        .Some(s) => (try std.num.parse_u64(s)).ok() ?? 50u64
+        .None => 50u64
+    }
+    let event_type = http.Form.get_cloned(q.view_of(), "event_type")
+    let outcome = http.Form.get_cloned(q.view_of(), "outcome")
+    let principal_id = http.Form.get_cloned(q.view_of(), "principal_id")
+
+    let rows = match try homelab_obs_store.list_audit_events(homelab_obs_store.AuditFilter {
+        before_seq,
+        limit,
+        event_type,
+        outcome,
+        principal_id,
+    }) {
+        .Ok(rs) => move rs
+        .Err(_) => return api_error(500u16, "store_error", "failed to query audit log")
+    }
+    api_json_response(200u16, rows)
+}
+
+pub fn api_audit_stream(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let _ = match require_admin_api(state, req, "admin:audit:read", false) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    if !validate_sec_fetch_same_origin_if_present(req) {
+        return api_error(403u16, "cross_origin_denied", "Sec-Fetch-Site must be same-origin")
+    }
+    let rows = (try homelab_obs_store.list_audit_events(homelab_obs_store.AuditFilter { limit: 25 })).ok() ?? []
+    let buf = std.bytes.Bytes.new()
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let client_name = match r.principal_id {
+            .Some(p) => p.clone()
+            .None => "anonymous"
+        }
+        let client_id = match r.principal_id {
+            .Some(p) => p.clone()
+            .None => ""
+        }
+        let summary = match r.deny_reason {
+            .Some(dr) => dr.clone()
+            .None => r.outcome.clone()
+        }
+        let redacted_payload = match r.target {
+            .Some(t) => t.clone()
+            .None => ""
+        }
+        let ui_row = homelab_obs_ui.AuditRow {
+            id: r.event_id.clone(),
+            timestamp: r.ts.clone(),
+            client_name,
+            client_id,
+            tool_name: r.action.clone(),
+            upstream: r.plane.clone(),
+            decision: r.decision.clone(),
+            duration_ms: r.duration_ms,
+            summary,
+            redacted_payload,
+        }
+        buf.push_str("id: ${r.seq}\ndata: ")
+        buf.push_str(std.json.encode(ui_row))
+        buf.push_str("\n\n")
+    }
+    http.Response {
+        status: 200u16,
+        content_type: "text/event-stream; charset=utf-8",
+        headers: API_SECURITY_HEADERS,
+        body: http.Body.Text(buf.to_str() ?? ""),
+    }
+}
+
+pub fn api_config_export(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let _ = match require_admin_api(state, req, "admin:config:read", false) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    if !validate_sec_fetch_same_origin_if_present(req) {
+        return api_error(403u16, "cross_origin_denied", "Sec-Fetch-Site must be same-origin")
+    }
+    let cfg = match try homelab_obs_store.export_obs_config() {
+        .Ok(c) => move c
+        .Err(_) => return api_error(500u16, "store_error", "failed to export config")
+    }
+    api_json_response(200u16, cfg)
+}
+
+pub fn api_config_validate(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let _ = match require_admin_api(state, req, "admin:config:read", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let cfg = match decode_json_body<homelab_obs_core.ObsConfig>(req, state.cfg.max_body_bytes) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    match try homelab_obs_core.validate_config(cfg) {
+        .Ok(_) => api_json_response(200u16, ValidateConfigResponse { valid: true })
+        .Err(e) => api_error(422u16, "invalid_config", "$e")
+    }
+}
+
+pub fn api_config_import(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let ctx = match require_admin_api(state, req, "admin:config:write", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let cfg = match decode_json_body<homelab_obs_core.ObsConfig>(req, state.cfg.max_body_bytes) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let settings = match try homelab_obs_store.get_gateway_settings() {
+        .Ok(s) => move s
+        .Err(_) => return api_error(500u16, "store_error", "failed to read settings")
+    }
+    if !settings.allow_command_mutations && (!cfg.probes.is_empty() || !cfg.upstreams.is_empty()) {
+        return api_error(403u16, "command_mutations_disabled", "command mutations are disabled")
+    }
+    match try homelab_obs_store.import_obs_config(cfg, now_rfc3339()) {
+        .Ok(_) => ()
+        .Err(.Config(e)) => return api_error(422u16, "invalid_config", "$e")
+        .Err(_) => return api_error(500u16, "store_error", "failed to import config")
+    }
+    audit_admin_mutation(state, ctx, "admin:config:import", .Some("obs_config"), "ok")
+    api_json_response(200u16, OkResponse { ok: true })
+}
