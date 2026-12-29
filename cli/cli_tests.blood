@@ -1,0 +1,358 @@
+namespace homelab_obs_mcp
+
+test "cli: parse_cli_args handles global flags, inline values, repeated --arg, and errors" {
+    let parsed = parse_cli_args([
+        "--json",
+        "--db", "/tmp/test.db",
+        "upstream", "add",
+        "--id=forgejo",
+        "--command", "/usr/local/bin/forgejo-mcp",
+        "--arg", "--read-only",
+        "--arg=--verbose",
+        "--disabled",
+    ])?
+    assert parsed.json
+    assert !parsed.help
+    assert !parsed.version
+    assert parsed.db_path == .Some("/tmp/test.db")
+    assert parsed.positionals == ["upstream", "add"]
+    assert flag_req(parsed, "id")? == "forgejo"
+    assert flag_req(parsed, "command")? == "/usr/local/bin/forgejo-mcp"
+    assert flag_all(parsed, "arg") == ["--read-only", "--verbose"]
+    assert flag_bool(parsed, "disabled")
+    assert !flag_bool(parsed, "signing")
+
+    // Inline --db=path and -h
+    let h = parse_cli_args(["ca", "-h", "--db=/tmp/a.db"])?
+    assert h.help
+    assert h.db_path == .Some("/tmp/a.db")
+    assert h.positionals == ["ca"]
+
+    // Missing value for value flag fails with exit_code 2.
+    match try parse_cli_args(["--db"]) {
+        .Err(CliError { exit_code: 2, .. }) => ()
+        _ => assert false
+    }
+    match try parse_cli_args(["client", "create", "--id"]) {
+        .Err(CliError { exit_code: 2, .. }) => ()
+        _ => assert false
+    }
+
+    // Boolean flag passed a value fails with exit_code 2.
+    match try parse_cli_args(["--signing=true"]) {
+        .Err(CliError { exit_code: 2, .. }) => ()
+        _ => assert false
+    }
+
+    // Unknown short flag fails with exit_code 2.
+    match try parse_cli_args(["-x"]) {
+        .Err(CliError { exit_code: 2, .. }) => ()
+        _ => assert false
+    }
+
+    // Unknown long flag rejected by check_allowed_flags.
+    let bad_flag = parse_cli_args(["backup", "--out", "/tmp/x.db", "--bogus", "1"])?
+    match try check_allowed_flags(bad_flag, ["out"]) {
+        .Err(CliError { exit_code: 2, .. }) => ()
+        _ => assert false
+    }
+}
+
+test "cli: help texts and version JSON schema" {
+    let root = root_help_text()
+    assert root.contains("homelab-mcp")
+    assert root.contains("bootstrap")
+    assert root.contains("break-glass")
+    assert root.contains("connect")
+    assert root.contains("iam")
+    assert root.contains("backup")
+
+    let groups: [str] = [
+        "stdio", "connect", "serve", "bootstrap", "break-glass",
+        "config", "ca", "client", "cert", "upstream", "module",
+        "role", "iam", "audit", "backup", "version",
+    ]
+    for g in groups {
+        assert group_help_text(g).is_some()
+    }
+    assert group_help_text("nonexistent").is_none()
+
+    let ver = VersionOutput { name: CLI_NAME, version: CLI_VERSION }
+    let encoded = std.json.encode(ver)
+    let decoded = std.json.decode<VersionOutput>(encoded)?
+    assert decoded == ver
+    assert decoded.name == "homelab-mcp"
+    assert decoded.version == "0.0.1a"
+}
+
+test "cli: read_secret_file_0600 enforces 0600 regular file and rejects loose perms, dirs, and symlinks" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "homelab-mcp-cli-secret-test")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ok_path = "${tmp.path()}/pass-ok.txt"
+        let loose_world = "${tmp.path()}/pass-world.txt"
+        let loose_group = "${tmp.path()}/pass-group.txt"
+        let empty_path = "${tmp.path()}/pass-empty.txt"
+        let multiline_path = "${tmp.path()}/pass-multi.txt"
+        let subdir = "${tmp.path()}/subdir"
+        let symlink_path = "${tmp.path()}/pass-link.txt"
+
+        write_file_atomic_mode(ok_path, std.bytes.of_str("CorrectHorseBatteryStaple!\r\n").view_of(), 0o600u32, true)?
+        let secret = read_secret_file_0600(ok_path, "test password")?
+        assert secret == "CorrectHorseBatteryStaple!"
+
+        // World-readable file (0644) must be refused.
+        write_file_atomic_mode(loose_world, std.bytes.of_str("secret123\n").view_of(), 0o644u32, false)?
+        let cmd_chmod_w = std.sys.command("/usr/bin/chmod")
+        cmd_chmod_w.args.push("0644")
+        cmd_chmod_w.args.push("--")
+        cmd_chmod_w.args.push(loose_world.clone())
+        let _ = std.sys.Process.run(cmd_chmod_w)?
+        match try read_secret_file_0600(loose_world, "test password") {
+            .Err(CliError { message, .. }) => assert message.contains("0600")
+            .Ok(_) => assert false
+        }
+
+        // Group-readable file (0640) must be refused.
+        write_file_atomic_mode(loose_group, std.bytes.of_str("secret123\n").view_of(), 0o640u32, false)?
+        let cmd_chmod_g = std.sys.command("/usr/bin/chmod")
+        cmd_chmod_g.args.push("0640")
+        cmd_chmod_g.args.push("--")
+        cmd_chmod_g.args.push(loose_group.clone())
+        let _ = std.sys.Process.run(cmd_chmod_g)?
+        match try read_secret_file_0600(loose_group, "test password") {
+            .Err(CliError { message, .. }) => assert message.contains("0600")
+            .Ok(_) => assert false
+        }
+
+        // Directory must be refused.
+        std.sys.Fs.create_dir_mode(subdir, 0o700u32)?
+        match try read_secret_file_0600(subdir, "test password") {
+            .Err(_) => ()
+            .Ok(_) => assert false
+        }
+
+        // Symlink to 0600 file must be refused.
+        let cmd_ln = std.sys.command("/usr/bin/ln")
+        cmd_ln.args.push("-s")
+        cmd_ln.args.push("--")
+        cmd_ln.args.push(ok_path.clone())
+        cmd_ln.args.push(symlink_path.clone())
+        let _ = std.sys.Process.run(cmd_ln)?
+        match try read_secret_file_0600(symlink_path, "test password") {
+            .Err(CliError { message, .. }) => assert message.contains("symlink")
+            .Ok(_) => assert false
+        }
+
+        // Empty, multiline, and oversized secrets must be refused.
+        write_file_atomic_mode(empty_path, std.bytes.of_str("\n").view_of(), 0o600u32, true)?
+        match try read_secret_file_0600(empty_path, "test password") {
+            .Err(_) => ()
+            .Ok(_) => assert false
+        }
+        write_file_atomic_mode(multiline_path, std.bytes.of_str("line1\nline2\n").view_of(), 0o600u32, true)?
+        match try read_secret_file_0600(multiline_path, "test password") {
+            .Err(_) => ()
+            .Ok(_) => assert false
+        }
+        let oversize_path = "${tmp.path()}/pass-oversize.txt"
+        let big = std.bytes.Bytes.new()
+        for _ in 0..300 { big.push_byte('A') }
+        write_file_atomic_mode(oversize_path, big.view_of(), 0o600u32, true)?
+        match try read_secret_file_0600(oversize_path, "test password") {
+            .Err(CliError { message, .. }) => assert message.contains("size")
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "cli: hash_password_openssl hashes via stdin with random 16-char salt and rejects control chars" {
+    provide { std.sys.SystemProcess, std.sys.Random.Live } {
+        let h1 = hash_password_openssl("S3cretPassphrase!")?
+        let h2 = hash_password_openssl("S3cretPassphrase!")?
+        assert h1.starts_with("$$6$$")
+        assert h2.starts_with("$$6$$")
+        assert h1 != h2
+
+        match try hash_password_openssl("bad\npass") {
+            .Err(CliError { message, .. }) => assert message.contains("newline")
+            .Ok(_) => assert false
+        }
+        match try hash_password_openssl("bad\rpass") {
+            .Err(CliError { message, .. }) => assert message.contains("newline")
+            .Ok(_) => assert false
+        }
+        let nul_buf = std.bytes.Bytes.new()
+        nul_buf.push_str("bad")
+        nul_buf.push_byte(0u8)
+        nul_buf.push_str("pass")
+        let nul_str = nul_buf.to_str() ?? ""
+        match try hash_password_openssl(nul_str) {
+            .Err(CliError { message, .. }) => assert message.contains("NUL")
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "cli: bootstrap, break-glass, last-admin protection, and iam evaluate end-to-end in SQLite" {
+    let migs = homelab_obs_store.migrations()
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: move migs) } {
+        // 1. Bootstrap succeeds once and creates admin role, principal, credential, and audit entry.
+        let boot = bootstrap_in_db("admin", "$$6$$testsalt12345678$$dummyhashvalue000000000000000000000000", .Some("lab-gw"), ":memory:")?
+        assert boot.ok
+        assert boot.admin_user == "admin"
+        assert boot.server_name == "lab-gw"
+        assert homelab_obs_store.has_admin_iam_principal()?
+
+        // 2. Second bootstrap MUST fail (one-way local bootstrap).
+        match try bootstrap_in_db("admin2", "$$6$$testsalt12345678$$dummyhashvalue000000000000000000000000", .None, ":memory:") {
+            .Err(CliError { message, .. }) => assert message.contains("bootstrap refused")
+            .Ok(_) => assert false
+        }
+
+        // 3. Last-admin protection refuses disabling, deleting, role-deleting, unassigning, or denying last admin.
+        match try set_client_enabled_in_db("admin", false) {
+            .Err(CliError { message, .. }) => assert message.contains("last enabled admin")
+            .Ok(_) => assert false
+        }
+        match try delete_client_in_db("admin") {
+            .Err(CliError { message, .. }) => assert message.contains("last enabled admin")
+            .Ok(_) => assert false
+        }
+        match try delete_role_in_db("admin") {
+            .Err(CliError { message, .. }) => assert message.contains("last enabled admin")
+            .Ok(_) => assert false
+        }
+        match try unassign_role_in_db("admin", "admin") {
+            .Err(CliError { message, .. }) => assert message.contains("last enabled admin")
+            .Ok(_) => assert false
+        }
+        match try add_role_policy_in_db("admin", "deny", "admin:iam:*", .Some("pol-deny-lockout"), .None) {
+            .Err(CliError { message, .. }) => assert message.contains("last enabled admin")
+            .Ok(_) => assert false
+        }
+        assert homelab_obs_store.has_admin_iam_principal()?
+
+        // 4. Break-glass updates password, re-enables disabled admin, revokes sessions, and logs break_glass audit event.
+        homelab_obs_store.create_admin_session(homelab_obs_store.AdminSessionRecord {
+            token_hash: "tok-active-1",
+            username: "admin",
+            principal_id: "admin",
+            csrf_token: "csrf-1",
+            created_at_s: 100,
+            expires_at_s: 9999,
+        })?
+        let _ = homelab_obs_store.set_principal_enabled("admin", false)?
+        assert !homelab_obs_store.has_admin_iam_principal()?
+
+        let bg = break_glass_in_db("admin", "$$6$$newsalt123456789$$newhashvalue00000000000000000000000000", ":memory:")?
+        assert bg.ok
+        assert bg.sessions_revoked == 1
+        assert homelab_obs_store.has_admin_iam_principal()?
+        assert homelab_obs_store.get_admin_session("tok-active-1")?.is_none()
+
+        let bg_events = homelab_obs_store.list_audit_events(homelab_obs_store.AuditFilter {
+            limit: 10,
+            event_type: .Some("break_glass"),
+        })?
+        assert bg_events.len() == 1
+        assert bg_events[0].action == "admin:break_glass"
+
+        // 5. IAM evaluation: admin allowed on admin plane, denied PlaneMismatch on mcp plane.
+        let ev_admin_ok = evaluate_iam_in_db("admin", "admin:iam:manage", .Some("admin"), .None, false)?
+        assert ev_admin_ok.decision == "allow"
+
+        let ev_plane_bad = evaluate_iam_in_db("admin", "admin:iam:manage", .Some("mcp"), .None, false)?
+        assert ev_plane_bad.decision == "deny"
+        assert ev_plane_bad.deny_reason == .Some("PlaneMismatch")
+
+        // 6. Agent principal with target-scoped read-only role.
+        homelab_obs_store.create_principal(homelab_obs_store.PrincipalRecord {
+            id: "agent-obs",
+            kind: "agent",
+            auth_method: "mtls",
+            issuer: "local-ca",
+            subject: "spiffe://example.internal/agent/obs",
+            display_name: "Obs Agent",
+            enabled: true,
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        homelab_obs_store.upsert_role(homelab_obs_store.RoleRecord {
+            id: "role-prom-ro",
+            description: "Read-only primary prom",
+            max_output_bytes: .Some(16_384),
+            max_timeout_s: .Some(10),
+            require_read_only: true,
+        })?
+        let _ = add_role_policy_in_db("role-prom-ro", "allow", "tool:prom_query", .Some("pol-prom-allow"), .Some("primary"))?
+        assign_role_in_db("agent-obs", "role-prom-ro")?
+
+        let ev_allow = evaluate_iam_in_db("agent-obs", "tool:prom_query", .Some("mcp"), .Some("primary"), false)?
+        assert ev_allow.decision == "allow"
+        assert ev_allow.max_output_bytes == .Some(16_384)
+        assert ev_allow.max_timeout_s == .Some(10)
+
+        let ev_scope = evaluate_iam_in_db("agent-obs", "tool:prom_query", .Some("mcp"), .Some("secondary"), false)?
+        assert ev_scope.decision == "deny"
+        assert ev_scope.deny_reason == .Some("TargetOutOfScope")
+
+        let ev_mut = evaluate_iam_in_db("agent-obs", "tool:prom_query", .Some("mcp"), .Some("primary"), true)?
+        assert ev_mut.decision == "deny"
+        assert ev_mut.deny_reason == .Some("MutatingToolDenied")
+
+        let _ = add_role_policy_in_db("role-prom-ro", "deny", "tool:prom_query", .Some("pol-prom-deny"), .Some("primary"))?
+        let ev_deny = evaluate_iam_in_db("agent-obs", "tool:prom_query", .Some("mcp"), .Some("primary"), false)?
+        assert ev_deny.decision == "deny"
+        assert ev_deny.deny_reason == .Some("ExplicitDeny")
+        assert ev_deny.rule_id == .Some("pol-prom-deny")
+
+        // 7. Atomic rollback proof: if break-glass fails post-check due to an explicit deny rule,
+        //    password hash and active sessions remain untouched (zero partial commit).
+        homelab_obs_store.upsert_role(homelab_obs_store.RoleRecord {
+            id: "role-block-iam",
+            description: "Blocks IAM",
+            require_read_only: true,
+        })?
+        homelab_obs_store.add_role_policy(homelab_obs_store.RolePolicyRecord {
+            id: "pol-block-iam",
+            role_id: "role-block-iam",
+            effect: "deny",
+            action: "admin:iam:manage",
+            allowed_targets_json: .None,
+        })?
+        homelab_obs_store.assign_principal_role("admin", "role-block-iam")?
+        homelab_obs_store.create_admin_session(homelab_obs_store.AdminSessionRecord {
+            token_hash: "tok-keep-on-rollback",
+            username: "admin",
+            principal_id: "admin",
+            csrf_token: "csrf-keep",
+            created_at_s: 100,
+            expires_at_s: 9999,
+        })?
+        match try break_glass_in_db("admin", "$$6$$shouldrollback12$$hashshouldnotcommit00000000000000000000", ":memory:") {
+            .Err(CliError { message, .. }) => assert message.contains("rolled back")
+            .Ok(_) => assert false
+        }
+        // Verify credential was NOT updated and session was NOT deleted.
+        let cred_after = homelab_obs_store.get_admin_credential("admin")?
+        assert cred_after is .Some(c) && c.password_hash == "$$6$$newsalt123456789$$newhashvalue00000000000000000000000000"
+        assert homelab_obs_store.get_admin_session("tok-keep-on-rollback")?.is_some()
+    }
+}
+
+test "cli: dispatch_cli exit codes for serve, version, help, and unknown command" {
+    provide {
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+    } {
+        assert dispatch_cli(["serve"]) == 2
+        assert dispatch_cli(["version", "--json"]) == 0
+        assert dispatch_cli(["--help"]) == 0
+        assert dispatch_cli(["ca", "--help"]) == 0
+        assert dispatch_cli(["definitely-not-a-command"]) == 2
+    }
+}

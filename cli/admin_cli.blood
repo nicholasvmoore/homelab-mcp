@@ -1,0 +1,3617 @@
+namespace homelab_obs_mcp
+
+pub const CLI_NAME: str = "homelab-mcp"
+pub const CLI_VERSION: str = "0.0.1a"
+
+priv const OPENSSL_BIN: str = "/usr/bin/openssl"
+priv const CRYPT_SALT_ALPHABET: str = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+priv const PASSWD_TIMEOUT_NS: u64 = 15_000_000_000
+priv const MAX_PASS_BYTES: u64 = 256
+priv const DEFAULT_MAX_TIMEOUT_S: u64 = 20
+
+@derive(Eq, Show)
+pub struct CliError {
+    pub message: str
+    pub exit_code: u8 = 1
+}
+
+@derive(Eq, Show)
+pub struct FlagEntry {
+    pub name: str
+    pub value: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct ParsedArgs {
+    pub positionals: Vec<str> = []
+    pub flags: Vec<FlagEntry> = []
+    pub help: bool = false
+    pub version: bool = false
+    pub json: bool = false
+    pub db_path: Option<str> = .None
+}
+
+// --- Structured JSON Response Models (all deny_unknown_fields) ---
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct VersionOutput {
+    pub name: str
+    pub version: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct StatusOutput {
+    pub ok: bool
+    pub action: str
+    pub detail: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BootstrapOutput {
+    pub ok: bool
+    pub admin_user: str
+    pub principal_id: str
+    pub role_id: str
+    pub server_name: str
+    pub db_path: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BreakGlassOutput {
+    pub ok: bool
+    pub admin_user: str
+    pub principal_id: str
+    pub sessions_revoked: i64
+    pub db_path: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ConfigValidateOutput {
+    pub valid: bool
+    pub server_name: str
+    pub max_output_bytes: u64
+    pub resolvers: u64
+    pub prometheus: u64
+    pub proxmox: u64
+    pub probes: u64
+    pub upstreams: u64
+    pub tailscale_enabled: bool
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CrlOutput {
+    pub crl_number: u64
+    pub revoked_count: u64
+    pub out_path: Option<str> = .None
+    pub crl_pem: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ClientDetailOutput {
+    pub principal: homelab_obs_store.PrincipalRecord
+    pub direct_roles: Vec<str>
+    pub effective_roles: Vec<str>
+    pub certs: Vec<homelab_obs_store.CertRecord>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SignedCertOutput {
+    pub cert_id: str
+    pub principal_id: str
+    pub serial_hex: str
+    pub sha256_hex: str
+    pub subject_dn: str
+    pub san_uri: Option<str> = .None
+    pub not_before: str
+    pub not_after: str
+    pub out_path: Option<str> = .None
+    pub cert_pem: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct IssuedP12Output {
+    pub cert_id: str
+    pub principal_id: str
+    pub serial_hex: str
+    pub sha256_hex: str
+    pub subject_dn: str
+    pub san_uri: Option<str> = .None
+    pub not_before: str
+    pub not_after: str
+    pub out_path: str
+    pub bytes_written: u64
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct UpstreamWithToolsOutput {
+    pub upstream: homelab_obs_store.UpstreamRecord
+    pub tools: Vec<homelab_obs_store.ToolRecord>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ModulesOutput {
+    pub tailscale_enabled: bool
+    pub resolvers: Vec<homelab_obs_core.ResolverConfig>
+    pub prometheus: Vec<homelab_obs_core.PrometheusConfig>
+    pub proxmox: Vec<homelab_obs_core.ProxmoxConfig>
+    pub probes: Vec<homelab_obs_core.NamedProbeConfig>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RoleWithPoliciesOutput {
+    pub role: homelab_obs_store.RoleRecord
+    pub policies: Vec<homelab_obs_store.RolePolicyRecord>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct IamEvaluateOutput {
+    pub principal_id: str
+    pub plane: str
+    pub action: str
+    pub target: Option<str> = .None
+    pub access_class: str
+    pub decision: str
+    pub max_output_bytes: Option<u64> = .None
+    pub max_timeout_s: Option<u64> = .None
+    pub deny_reason: Option<str> = .None
+    pub rule_id: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BackupOutput {
+    pub ok: bool
+    pub db_path: str
+    pub out_path: str
+    pub busy: i64
+    pub log_frames: i64
+    pub checkpointed_frames: i64
+}
+
+// --- Stdio & Basic Helpers ---
+
+priv fn print_out(s: str) needs { std.sys.Stdio } {
+    let payload = std.bytes.of_str(s)
+    let _ = try std.sys.Stdio.write_out(payload.view_of())
+}
+
+priv fn println_out(s: str) needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 1)
+    buf.push_str(s)
+    buf.push_byte('\n')
+    let _ = try std.sys.Stdio.write_out(buf.view_of())
+}
+
+priv fn cli_err(msg: str) -> CliError {
+    CliError { message: msg.clone(), exit_code: 1 }
+}
+
+priv fn usage_err(msg: str) -> CliError {
+    CliError { message: msg.clone(), exit_code: 2 }
+}
+
+priv fn has_control_char(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7F { return true }
+    }
+    false
+}
+
+priv fn trim_ascii(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n {
+        let b = s.byte(start)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            start += 1
+        } else {
+            break
+        }
+    }
+    let end = n
+    while end > start {
+        let b = s.byte(end - 1)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    s[start..end].clone()
+}
+
+priv fn has_dotdot_segment(path: str) -> bool {
+    let n = path.len()
+    let seg_start: u64 = 0
+    for i in 0..=n {
+        let at_sep = i == n || path.byte(i) == '/' || path.byte(i) == '\\'
+        if at_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2 && path.byte(seg_start) == '.' && path.byte(seg_start + 1) == '.' {
+                return true
+            }
+            seg_start = i + 1
+        }
+    }
+    false
+}
+
+priv fn validate_path_arg(path: str, label: str) -> () fails { CliError } {
+    if path.is_empty() || path.len() > 1024 {
+        fail cli_err("$label path must be 1..=1024 bytes")
+    }
+    if path.byte(0) == '-' {
+        fail cli_err("$label path must not start with '-'")
+    }
+    if has_control_char(path) {
+        fail cli_err("$label path contains control characters")
+    }
+}
+
+priv fn map_store_err(op: str, e: homelab_obs_store.StoreError) -> CliError {
+    match e {
+        .NotFound => cli_err("$op: not found")
+        .Conflict => cli_err("$op: already exists (conflict)")
+        .Constraint => cli_err("$op: constraint violation (check foreign keys and value bounds)")
+        .InvalidInput => cli_err("$op: invalid input")
+        .InvalidJson => cli_err("$op: invalid JSON")
+        .Io => cli_err("$op: filesystem I/O error")
+        .Busy => cli_err("$op: database busy; retry after active writers complete")
+        .Config(ce) => cli_err("$op: config validation error ($ce)")
+        .Db(se) => cli_err("$op: database error ($se)")
+    }
+}
+
+// --- Argument Parsing ---
+
+priv fn is_bool_flag(name: str) -> bool {
+    match name {
+        "help"
+        | "h"
+        | "version"
+        | "json"
+        | "signing"
+        | "disabled"
+        | "allow-mutating"
+        | "mutating"
+        | "enable"
+        | "disable" => true
+        _ => false
+    }
+}
+
+pub fn parse_cli_args(raw: Vec<str>) -> ParsedArgs fails { CliError } {
+    let out = ParsedArgs {}
+    let i: u64 = 0
+    let after_ddash = false
+    while i < raw.len() {
+        let tok = raw[i]
+        if after_ddash {
+            out.positionals.push(tok.clone())
+            i += 1
+            continue
+        }
+        if tok == "--" {
+            after_ddash = true
+            i += 1
+            continue
+        }
+        if tok == "-h" {
+            out.help = true
+            i += 1
+            continue
+        }
+        if tok.starts_with("--") && tok.len() > 2 {
+            let body = tok[2..tok.len()]
+            let (name, inline_val): (str, Option<str>) = match try body.find("=") {
+                .Ok(eq_idx) => (body[0..eq_idx].clone(), .Some(body[(eq_idx + 1)..body.len()].clone()))
+                .Err(_) => (body.clone(), .None)
+            }
+            if name.is_empty() {
+                fail usage_err("empty flag name")
+            }
+            if name == "help" {
+                out.help = true
+                i += 1
+                continue
+            }
+            if name == "version" {
+                out.version = true
+                i += 1
+                continue
+            }
+            if name == "json" {
+                out.json = true
+                i += 1
+                continue
+            }
+            if name == "db" {
+                let v = match inline_val {
+                    .Some(iv) => move iv
+                    .None => {
+                        if i + 1 >= raw.len() {
+                            fail usage_err("--db requires a file path argument")
+                        }
+                        i += 1
+                        raw[i].clone()
+                    }
+                }
+                out.db_path = .Some(move v)
+                i += 1
+                continue
+            }
+            if is_bool_flag(name) {
+                if inline_val is .Some(iv) {
+                    fail usage_err("flag --$name does not accept a value (got '$iv')")
+                }
+                out.flags.push(FlagEntry { name, value: .None })
+                i += 1
+                continue
+            }
+            let val = match inline_val {
+                .Some(iv) => move iv
+                .None => {
+                    if i + 1 >= raw.len() {
+                        fail usage_err("flag --$name requires a value")
+                    }
+                    i += 1
+                    raw[i].clone()
+                }
+            }
+            out.flags.push(FlagEntry { name, value: .Some(move val) })
+            i += 1
+            continue
+        }
+        if tok.starts_with("-") && tok.len() > 1 {
+            fail usage_err("unknown short flag: $tok (use --help for usage)")
+        }
+        out.positionals.push(tok.clone())
+        i += 1
+    }
+    move out
+}
+
+priv fn flag_opt(args: ParsedArgs, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for f in args.flags {
+        if f.name == name {
+            if f.value is .Some(v) {
+                found = .Some(v.clone())
+            }
+        }
+    }
+    move found
+}
+
+priv fn flag_req(args: ParsedArgs, name: str) -> str fails { CliError } {
+    match flag_opt(args, name) {
+        .Some(v) => move v
+        .None => fail usage_err("missing required flag --$name")
+    }
+}
+
+priv fn flag_all(args: ParsedArgs, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in args.flags {
+        if f.name == name {
+            if f.value is .Some(v) {
+                out.push(v.clone())
+            }
+        }
+    }
+    move out
+}
+
+priv fn flag_bool(args: ParsedArgs, name: str) -> bool {
+    for f in args.flags {
+        if f.name == name { return true }
+    }
+    false
+}
+
+priv fn flag_u64_opt(args: ParsedArgs, name: str) -> Option<u64> fails { CliError } {
+    match flag_opt(args, name) {
+        .None => .None
+        .Some(raw) => {
+            let parsed: Option<u64> = try std.num.parse_u64(raw)
+            match parsed {
+                .Some(v) => .Some(v)
+                .None => fail usage_err("flag --$name expects an unsigned integer, got '$raw'")
+            }
+        }
+    }
+}
+
+priv fn flag_u64_default(args: ParsedArgs, name: str, def: u64) -> u64 fails { CliError } {
+    match flag_u64_opt(args, name)? {
+        .Some(v) => v
+        .None => def
+    }
+}
+
+priv fn parse_bool_str(raw: str, flag_name: str) -> bool fails { CliError } {
+    match raw {
+        "true" | "1" | "yes" => true
+        "false" | "0" | "no" => false
+        _ => fail usage_err("flag --$flag_name expects true or false, got '$raw'")
+    }
+}
+
+priv fn check_allowed_flags(args: ParsedArgs, allowed: [str]) -> () fails { CliError } {
+    for f in args.flags {
+        let ok = false
+        for a in allowed {
+            if f.name == a {
+                ok = true
+                break
+            }
+        }
+        if !ok {
+            fail usage_err("unknown flag --${f.name} for this command (use --help for usage)")
+        }
+    }
+}
+
+priv fn split_csv_targets(raw: str) -> Vec<str> fails { CliError } {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let start: u64 = 0
+    for i in 0..=n {
+        if i == n || raw.byte(i) == ',' {
+            let tok = trim_ascii(raw[start..i])
+            if !tok.is_empty() {
+                if (try homelab_obs_core.validate_ident(tok)).is_err() {
+                    fail usage_err("invalid target identifier: '$tok'")
+                }
+                for j in 0..out.len() {
+                    if out[j] == tok {
+                        fail usage_err("duplicate target identifier: '$tok'")
+                    }
+                }
+                out.push(move tok)
+            }
+            start = i + 1
+        }
+    }
+    if out.is_empty() {
+        fail usage_err("--targets must contain at least one valid identifier")
+    }
+    move out
+}
+
+// --- Help Text ---
+
+pub fn root_help_text() -> str {
+    """
+    homelab-mcp $CLI_VERSION - Homelab MCP Gateway & Admin CLI
+
+    Usage:
+      homelab-mcp [global-flags] <command> [subcommand] [flags]
+      homelab-mcp                          Run legacy stdio MCP server (HOMELAB_OBS_CONFIG)
+
+    Global flags:
+      --db <path>      SQLite database path (default: $$HOMELAB_MCP_DB or ~/.local/share/homelab-mcp/gateway.db)
+      --json           Emit structured JSON output
+      -h, --help       Show help for root or any command group
+      --version        Show version information
+
+    Commands:
+      stdio            Run ephemeral stdio MCP server (--config <path> or HOMELAB_OBS_CONFIG)
+      connect          Bridge local stdio MCP client to remote mTLS gateway
+      serve            Start HTTP/mTLS gateway & Admin UI server
+      bootstrap        One-way initial setup of local admin user and admin role
+      break-glass      Local recovery: reset admin password, re-enable admin, revoke sessions
+      config           Import, export, or validate ObsConfig JSON
+      ca               Manage trusted CA certificates and CRL generation
+      client           Manage IAM principals (agents, humans, services)
+      cert             Sign CSRs, issue PKCS#12 bundles, list, and revoke client certificates
+      upstream         Manage external MCP upstreams and per-tool allowlists
+      module           Manage built-in observability modules (resolvers, prom, proxmox, probes, tailscale)
+      role             Manage RBAC roles, allow/deny policy rules, and role assignments
+      iam              Evaluate effective IAM policy decisions
+      audit            Inspect cursor-paginated audit events
+      backup           Checkpoint SQLite WAL and create an atomic 0600 backup
+      version          Print version information
+      help             Show usage help for a command group
+
+    Run 'homelab-mcp <command> --help' for command-specific flags.
+    """
+}
+
+pub fn group_help_text(group: str) -> Option<str> {
+    match group {
+        "stdio" => .Some("""
+            Usage:
+              homelab-mcp stdio [--config <path>]
+
+            Runs the ephemeral stdio MCP server using --config <path> or HOMELAB_OBS_CONFIG.
+            """)
+        "connect" => .Some("""
+            Usage:
+              homelab-mcp connect --url <https://...> --cert <path> --key <path> --ca <path> [--timeout <1..120>]
+
+            Bridges newline-delimited JSON-RPC over stdio to a remote mTLS Streamable HTTP MCP gateway.
+            """)
+        "serve" => .Some("""
+            Usage:
+              homelab-mcp serve [flags]
+
+            Starts the gateway HTTP/mTLS server (wired in the gateway integration commit).
+            """)
+        "bootstrap" => .Some("""
+            Usage:
+              homelab-mcp bootstrap --db <path> --admin-user <user> --admin-pass-file <path> [--server-name <name>]
+
+            Performs one-way local bootstrap: refuses if an enabled admin:iam:manage principal already exists.
+            The password file must be a regular file with 0600 (no group/world) permissions.
+            """)
+        "break-glass" => .Some("""
+            Usage:
+              homelab-mcp break-glass --db <path> --admin-user <user> --reset-pass-file <path>
+
+            Local-OS recovery: updates admin password from a 0600 file, ensures admin principal is enabled
+            with admin:iam:manage access, revokes active sessions for that user, and writes a break_glass audit event.
+            """)
+        "config" => .Some("""
+            Usage:
+              homelab-mcp config import --file <path> [--db <path>] [--json]
+              homelab-mcp config export [--db <path>]
+              homelab-mcp config validate --file <path> [--json]
+            """)
+        "ca" => .Some("""
+            Usage:
+              homelab-mcp ca show [--db <path>] [--json]
+              homelab-mcp ca import --id <id> --cert <path> [--signing] [--db <path>] [--json]
+              homelab-mcp ca init-local --id <id> --cn <cn> --cert-out <path> --key-out <path> [--days 3650] [--db <path>] [--json]
+              homelab-mcp ca crl --ca-cert <path> --ca-key <path> --crl-number <n> [--out <path>] [--db <path>] [--json]
+            """)
+        "client" => .Some("""
+            Usage:
+              homelab-mcp client list [--db <path>] [--json]
+              homelab-mcp client create --id <id> --name <display_name> [--kind agent|human|service]
+                  [--auth-method mtls|oidc] [--issuer <issuer>] [--subject <subject>] [--disabled] [--db <path>] [--json]
+              homelab-mcp client show --id <id> [--db <path>] [--json]
+              homelab-mcp client enable --id <id> [--db <path>] [--json]
+              homelab-mcp client disable --id <id> [--db <path>] [--json]
+              homelab-mcp client delete --id <id> [--db <path>] [--json]
+            """)
+        "cert" => .Some("""
+            Usage:
+              homelab-mcp cert list [--principal <id>] [--db <path>] [--json]
+              homelab-mcp cert show --cert-id <id> [--db <path>] [--json]
+              homelab-mcp cert sign-csr --principal <id> --csr <path> --ca-cert <path> --ca-key <path>
+                  --cn <cn> --san-uri <uri> [--days 90] [--out <path>] [--db <path>] [--json]
+              homelab-mcp cert issue-p12 --principal <id> --ca-cert <path> --ca-key <path>
+                  --cn <cn> --san-uri <uri> --pass-file <path> --out <path> [--days 90] [--db <path>] [--json]
+              homelab-mcp cert revoke --cert-id <id> [--reason <str>] [--db <path>] [--json]
+            """)
+        "upstream" => .Some("""
+            Usage:
+              homelab-mcp upstream list [--db <path>] [--json]
+              homelab-mcp upstream add --id <id> --command <cmd_or_url> [--transport stdio|streamable_http]
+                  [--arg <val>...] [--args-json <json>] [--description <desc>] [--timeout <1..20>]
+                  [--max-output-bytes <1024..262144>] [--disabled] [--db <path>] [--json]
+              homelab-mcp upstream remove --id <id> [--db <path>] [--json]
+              homelab-mcp upstream allow-tool --upstream <id> --tool <name> [--access-class read_only|mutating]
+                  [--description <desc>] [--db <path>] [--json]
+              homelab-mcp upstream deny-tool --upstream <id> --tool <name> [--db <path>] [--json]
+            """)
+        "module" => .Some("""
+            Usage:
+              homelab-mcp module list [--db <path>] [--json]
+              homelab-mcp module add-resolver --name <name> --ip <ip> [--db <path>] [--json]
+              homelab-mcp module remove-resolver --name <name> [--db <path>] [--json]
+              homelab-mcp module add-prom --name <name> --ssh-target <target> [--url <http://127.0.0.1:9090>] [--db <path>] [--json]
+              homelab-mcp module remove-prom --name <name> [--db <path>] [--json]
+              homelab-mcp module add-proxmox --name <name> --ssh-target <target> [--db <path>] [--json]
+              homelab-mcp module remove-proxmox --name <name> [--db <path>] [--json]
+              homelab-mcp module add-probe --name <name> --ssh-target <target> --command <cmd>
+                  [--description <desc>] [--expect-contains <str>] [--db <path>] [--json]
+              homelab-mcp module remove-probe --name <name> [--db <path>] [--json]
+              homelab-mcp module set-tailscale (--enabled true|false | --enable | --disable) [--db <path>] [--json]
+            """)
+        "role" => .Some("""
+            Usage:
+              homelab-mcp role list [--db <path>] [--json]
+              homelab-mcp role create --id <id> [--description <desc>] [--max-output-bytes <1024..262144>]
+                  [--max-timeout <1..20>] [--allow-mutating] [--require-read-only true|false] [--db <path>] [--json]
+              homelab-mcp role delete --id <id> [--db <path>] [--json]
+              homelab-mcp role grant --role <role_id> --action <action> [--id <rule_id>] [--targets <t1,t2>] [--db <path>] [--json]
+              homelab-mcp role deny --role <role_id> --action <action> [--id <rule_id>] [--targets <t1,t2>] [--db <path>] [--json]
+              homelab-mcp role assign --principal <principal_id> --role <role_id> [--db <path>] [--json]
+              homelab-mcp role unassign --principal <principal_id> --role <role_id> [--db <path>] [--json]
+            """)
+        "iam" => .Some("""
+            Usage:
+              homelab-mcp iam evaluate --principal <id> --action <action> [--plane mcp|admin]
+                  [--target <t>] [--mutating] [--db <path>] [--json]
+            """)
+        "audit" => .Some("""
+            Usage:
+              homelab-mcp audit list [--limit 50] [--before-seq <n>] [--type <event_type>]
+                  [--outcome <outcome>] [--principal <id>] [--db <path>] [--json]
+            """)
+        "backup" => .Some("""
+            Usage:
+              homelab-mcp backup --out <path> [--db <path>] [--json]
+            """)
+        "version" => .Some("""
+            Usage:
+              homelab-mcp version [--json]
+            """)
+        _ => .None
+    }
+}
+
+// --- Filesystem, Password, Clock & Random Helpers ---
+
+pub fn resolve_db_path(flag_db: Option<str>) -> str needs { std.sys.Env } fails { CliError } {
+    match flag_db {
+        .Some(p) => {
+            validate_path_arg(p, "db")?
+            p.clone()
+        }
+        .None => match std.sys.Env.var("HOMELAB_MCP_DB") {
+            .Some(env_p) => {
+                if !env_p.is_empty() {
+                    validate_path_arg(env_p, "HOMELAB_MCP_DB")?
+                    return move env_p
+                }
+                match std.sys.Env.var("HOME") {
+                    .Some(h) => {
+                        if h.is_empty() {
+                            fail cli_err("cannot resolve default DB path: pass --db <path> or set HOMELAB_MCP_DB")
+                        }
+                        "$h/.local/share/homelab-mcp/gateway.db"
+                    }
+                    .None => fail cli_err("cannot resolve default DB path: pass --db <path> or set HOMELAB_MCP_DB")
+                }
+            }
+            .None => match std.sys.Env.var("HOME") {
+                .Some(h) => {
+                    if h.is_empty() {
+                        fail cli_err("cannot resolve default DB path: pass --db <path> or set HOMELAB_MCP_DB")
+                    }
+                    "$h/.local/share/homelab-mcp/gateway.db"
+                }
+                .None => fail cli_err("cannot resolve default DB path: pass --db <path> or set HOMELAB_MCP_DB")
+            }
+        }
+    }
+}
+
+priv fn ensure_parent_dir(path: str) -> () needs { std.sys.Fs } fails { CliError } {
+    let last_slash: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(pos) => {
+            if pos > 0 {
+                let parent = path[0..pos]
+                try {
+                    std.sys.Fs.make_dir_all(parent)?
+                } catch {
+                    std.sys.IoError { kind, .. } => fail cli_err("failed to create parent directory $parent: $kind")
+                }
+            }
+        }
+        .None => ()
+    }
+}
+
+priv fn validate_output_path(path: str, label: str) -> () fails { CliError } {
+    validate_path_arg(path, label)?
+    if has_dotdot_segment(path) {
+        fail cli_err("$label path must not contain '..' segments")
+    }
+    if path.ends_with("/") || path == "." || path == ".." {
+        fail cli_err("$label path must name a file, not a directory")
+    }
+}
+
+/// Read a secret/password file after verifying it is a non-symlink regular file
+/// with strict POSIX permissions (no group or world bits set, e.g. 0600/0400).
+pub fn read_secret_file_0600(path: str, label: str) -> str needs { std.sys.Fs } fails { CliError } {
+    validate_path_arg(path, label)?
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail cli_err("cannot stat $label file $path: $kind")
+    }
+    if st.kind != .File {
+        fail cli_err("$label file $path must be a regular file (not a symlink or directory)")
+    }
+    if st.mode == 0u16 {
+        fail cli_err("cannot verify POSIX permissions on $label file $path")
+    }
+    if (st.mode & 63u16) != 0u16 {
+        fail cli_err("$label file $path has insecure permissions (group/world bits set; chmod 0600 required)")
+    }
+    if st.len == 0 || st.len > MAX_PASS_BYTES + 2 {
+        fail cli_err("$label file $path size must be 1..=${MAX_PASS_BYTES + 2} bytes")
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail cli_err("failed to read $label file $path: $kind")
+        std.Malformed { .. } => fail cli_err("$label file $path is not valid UTF-8")
+    }
+    let end = raw.len()
+    if end > 0 && raw.byte(end - 1) == '\n' {
+        end -= 1
+    }
+    if end > 0 && raw.byte(end - 1) == '\r' {
+        end -= 1
+    }
+    let secret = raw[0..end].clone()
+    if secret.is_empty() || secret.len() > MAX_PASS_BYTES {
+        fail cli_err("$label secret must be 1..=${MAX_PASS_BYTES} bytes")
+    }
+    for i in 0..secret.len() {
+        let b = secret.byte(i)
+        if b == 0 || b == '\r' || b == '\n' {
+            fail cli_err("$label secret must not contain NUL or embedded newlines")
+        }
+    }
+    move secret
+}
+
+priv fn write_file_atomic_mode(path: str, data: [u8], mode: u32, verify_0600: bool) -> () needs { std.sys.Fs } fails { CliError } {
+    validate_output_path(path, "output")?
+    let bad_existing = match try std.sys.Fs.lstat(path) {
+        .Ok(st) => (st.kind is .Symlink) || (st.kind is .Dir)
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => false
+        .Err(_) => true
+    }
+    if bad_existing {
+        fail cli_err("refusing to overwrite symlink or directory at $path")
+    }
+    ensure_parent_dir(path)?
+    try {
+        let staged = std.sys.AtomicFile.create(path, mode)?
+        match try staged.write_all(data) {
+            .Ok(_) => std.sys.AtomicFile.commit_durable(move staged, .Stable)?
+            .Err(e) => {
+                std.sys.AtomicFile.abort(move staged)
+                fail e
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail cli_err("failed to write $path: $kind")
+    }
+    if verify_0600 {
+        let st = try {
+            std.sys.Fs.lstat(path)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail cli_err("failed to verify mode on $path: $kind")
+        }
+        if st.kind != .File || st.mode == 0u16 || (st.mode & 63u16) != 0u16 {
+            fail cli_err("output file $path failed 0600 permission check")
+        }
+    }
+}
+
+priv fn now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+priv fn random_id(prefix: str, num_bytes: u64) -> str needs { std.sys.Random } fails { CliError } {
+    let bytes = try {
+        std.sys.Random.bytes(num_bytes)?
+    } catch {
+        std.os.Errno { code } => fail cli_err("CSPRNG error (errno $code)")
+    }
+    let hex = std.enc.hex_str(bytes)
+    "${prefix}-${hex}"
+}
+
+/// Generate a 16-character crypt(3) SHA-512 salt and hash `password` via
+/// `/usr/bin/openssl passwd -6 -salt <salt> -stdin` (never passing password in argv).
+pub fn hash_password_openssl(password: str) -> str needs { std.sys.Process, std.sys.Random } fails { CliError } {
+    if password.is_empty() || password.len() > MAX_PASS_BYTES {
+        fail cli_err("password length must be 1..=${MAX_PASS_BYTES} bytes")
+    }
+    for i in 0..password.len() {
+        let b = password.byte(i)
+        if b == 0 || b == '\r' || b == '\n' {
+            fail cli_err("password must not contain NUL or newline characters")
+        }
+    }
+    let salt_raw = try {
+        std.sys.Random.bytes(16)?
+    } catch {
+        std.os.Errno { code } => fail cli_err("CSPRNG error generating password salt (errno $code)")
+    }
+    let salt_buf = std.bytes.Bytes.with_capacity(16)
+    for i in 0..16 {
+        let idx = (salt_raw[i] & 63u8).to_u64()
+        salt_buf.push_byte(CRYPT_SALT_ALPHABET.byte(idx))
+    }
+    let salt = salt_buf.to_str() ?? ""
+    if salt.len() != 16 {
+        fail cli_err("internal error building password salt")
+    }
+
+    let cmd = std.sys.command(OPENSSL_BIN)
+    let args: [str] = ["passwd", "-6", "-salt", salt, "-stdin"]
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C"])
+    cmd.timeout_ns = PASSWD_TIMEOUT_NS
+
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let c = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail cli_err("failed to spawn openssl passwd: $kind")
+    }
+
+    let stdin_payload = std.bytes.of_str("${password}\n")
+    match try c.write_all(stdin_payload.view_of()) {
+        .Ok(_) => c.close_stdin()
+        .Err(e) => {
+            std.sys.IoChild.abort(move c)
+            fail cli_err("failed writing password to openssl stdin: ${e.kind}")
+        }
+    }
+
+    let out_buf = std.bytes.Bytes.new()
+    loop {
+        match try c.read_stdout_some(mut out_buf) {
+            .Ok(0) => break
+            .Ok(_) => {
+                if out_buf.len() > 1024 {
+                    std.sys.IoChild.abort(move c)
+                    fail cli_err("openssl passwd output exceeded 1024 bytes")
+                }
+            }
+            .Err(e) => {
+                std.sys.IoChild.abort(move c)
+                fail cli_err("failed reading openssl passwd stdout: ${e.kind}")
+            }
+        }
+    }
+
+    let status = match try std.sys.IoChild.close_exit(move c) {
+        .Ok(st) => st
+        .Err(e) => fail cli_err("openssl passwd wait error: ${e.kind}")
+    }
+    match status {
+        .Code { code: 0 } => ()
+        .Code { code } => fail cli_err("openssl passwd exited with status $code")
+        _ => fail cli_err("openssl passwd terminated abnormally")
+    }
+
+    let hash_str = trim_ascii(out_buf.to_str() ?? "")
+    if !hash_str.starts_with("$$6$$") || hash_str.len() < 40 {
+        fail cli_err("unexpected password hash format from openssl passwd")
+    }
+    move hash_str
+}
+
+priv fn emit_cli_audit(
+    event_type: str,
+    principal_id: Option<str>,
+    cred_id: Option<str>,
+    action: str,
+    target: Option<str>,
+    decision: str,
+    outcome: str,
+) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { CliError } {
+    let ev = homelab_obs_store.AuditEventInput {
+        ts: now_rfc3339(),
+        event_id: random_id("evt", 8)?,
+        plane: "cli",
+        event_type: event_type.clone(),
+        principal_id: principal_id.clone(),
+        auth_method: .None,
+        cred_id: cred_id.clone(),
+        action: action.clone(),
+        target: target.clone(),
+        decision: decision.clone(),
+        deny_reason: .None,
+        rule_id: .None,
+        outcome: outcome.clone(),
+    }
+    match try homelab_obs_store.append_audit_event(ev) {
+        .Ok(_) => ()
+        .Err(e) => fail map_store_err("audit", e)
+    }
+}
+
+// --- Last-Admin Protection Helpers ---
+
+priv fn action_matches_admin_iam(action: str) -> bool {
+    action == "admin:iam:manage" || action == "admin:iam:*" || action == "admin:*"
+}
+
+priv fn has_admin_iam_excluding(
+    exclude_principal: Option<str>,
+    exclude_role: Option<str>,
+) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { CliError } {
+    let principals = match try homelab_obs_store.list_principals() {
+        .Ok(v) => move v
+        .Err(e) => fail map_store_err("list principals", e)
+    }
+    for p in principals {
+        if !p.enabled { continue }
+        if exclude_principal is .Some(ep) && p.id == ep { continue }
+        let role_ids = match try homelab_obs_store.list_effective_role_ids(p.id) {
+            .Ok(v) => move v
+            .Err(e) => fail map_store_err("list effective roles", e)
+        }
+        let has_allow = false
+        let has_deny = false
+        for rid in role_ids {
+            if exclude_role is .Some(er) && rid == er { continue }
+            let pols = match try homelab_obs_store.list_role_policies(rid) {
+                .Ok(v) => move v
+                .Err(e) => fail map_store_err("list role policies", e)
+            }
+            for pol in pols {
+                if action_matches_admin_iam(pol.action) {
+                    if pol.effect == "deny" { has_deny = true }
+                    if pol.effect == "allow" { has_allow = true }
+                }
+            }
+        }
+        if has_allow && !has_deny {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_has_admin_iam() -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { CliError } {
+    match try homelab_obs_store.has_admin_iam_principal() {
+        .Ok(b) => b
+        .Err(e) => fail map_store_err("check admin principal", e)
+    }
+}
+
+// --- Core DB-Backed Command Implementations (Testable with Memory or File SQLite) ---
+
+pub fn bootstrap_in_db(
+    admin_user: str,
+    password_hash: str,
+    server_name_opt: Option<str>,
+    db_path_label: str,
+) -> BootstrapOutput needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { CliError } {
+    if (try homelab_obs_core.validate_ident(admin_user)).is_err() {
+        fail usage_err("invalid --admin-user '$admin_user': must be 1..=64 ASCII [A-Za-z0-9_-] and not start with '-'")
+    }
+    if server_name_opt is .Some(sn) {
+        if (try homelab_obs_core.validate_ident(sn)).is_err() {
+            fail usage_err("invalid --server-name '$sn'")
+        }
+    }
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> BootstrapOutput {
+            provide { sql.InTx(tx.id()) } {
+                if check_has_admin_iam()? {
+                    fail cli_err("bootstrap refused: an enabled admin:iam:manage principal already exists; use 'break-glass' for recovery")
+                }
+
+                let ts = now_rfc3339()
+                let settings = match try homelab_obs_store.get_gateway_settings() {
+                    .Ok(s) => move s
+                    .Err(e) => fail map_store_err("get gateway settings", e)
+                }
+                let final_server_name = match server_name_opt {
+                    .Some(sn) => {
+                        let updated = homelab_obs_store.GatewaySettings {
+                            id: settings.id,
+                            server_name: sn.clone(),
+                            max_output_bytes: settings.max_output_bytes,
+                            tailscale_enabled: settings.tailscale_enabled,
+                            allow_command_mutations: settings.allow_command_mutations,
+                            audit_max_rows: settings.audit_max_rows,
+                            audit_next_seq: settings.audit_next_seq,
+                        }
+                        match try homelab_obs_store.upsert_gateway_settings(updated) {
+                            .Ok(_) => ()
+                            .Err(e) => fail map_store_err("update server_name", e)
+                        }
+                        sn.clone()
+                    }
+                    .None => settings.server_name
+                }
+
+                match try homelab_obs_store.upsert_role(homelab_obs_store.RoleRecord {
+                    id: "admin",
+                    description: "Bootstrap administrator role",
+                    max_output_bytes: .None,
+                    max_timeout_s: .None,
+                    require_read_only: false,
+                }) {
+                    .Ok(_) => ()
+                    .Err(e) => fail map_store_err("create admin role", e)
+                }
+
+                // Ensure admin:* allow policy exists on role "admin".
+                let existing_pols = match try homelab_obs_store.list_role_policies("admin") {
+                    .Ok(v) => move v
+                    .Err(e) => fail map_store_err("list admin role policies", e)
+                }
+                let has_admin_star = false
+                for pol in existing_pols {
+                    if pol.effect == "allow" && pol.action == "admin:*" {
+                        has_admin_star = true
+                        break
+                    }
+                }
+                if !has_admin_star {
+                    let pol_id = "pol-admin-all"
+                    match try homelab_obs_store.add_role_policy(homelab_obs_store.RolePolicyRecord {
+                        id: pol_id,
+                        role_id: "admin",
+                        effect: "allow",
+                        action: "admin:*",
+                        allowed_targets_json: .None,
+                    }) {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("add admin:* policy", e)
+                    }
+                }
+
+                let principal_id = admin_user.clone()
+                let existing_p = match try homelab_obs_store.get_principal(principal_id) {
+                    .Ok(opt) => move opt
+                    .Err(e) => fail map_store_err("lookup principal", e)
+                }
+                match existing_p {
+                    .None => {
+                        match try homelab_obs_store.create_principal(homelab_obs_store.PrincipalRecord {
+                            id: principal_id.clone(),
+                            kind: "human",
+                            auth_method: "oidc",
+                            issuer: "local-admin",
+                            subject: admin_user.clone(),
+                            display_name: admin_user.clone(),
+                            enabled: true,
+                            created_at: ts.clone(),
+                        }) {
+                            .Ok(_) => ()
+                            .Err(e) => fail map_store_err("create admin principal", e)
+                        }
+                    }
+                    .Some(_) => {
+                        let _ = match try homelab_obs_store.set_principal_enabled(principal_id, true) {
+                            .Ok(b) => b
+                            .Err(e) => fail map_store_err("enable admin principal", e)
+                        }
+                    }
+                }
+
+                match try homelab_obs_store.assign_principal_role(principal_id, "admin") {
+                    .Ok(_) => ()
+                    .Err(e) => fail map_store_err("assign admin role", e)
+                }
+
+                match try homelab_obs_store.upsert_admin_credential(homelab_obs_store.AdminCredentialRecord {
+                    username: admin_user.clone(),
+                    principal_id: principal_id.clone(),
+                    password_hash: password_hash.clone(),
+                    updated_at: ts,
+                }) {
+                    .Ok(_) => ()
+                    .Err(e) => fail map_store_err("store admin credential", e)
+                }
+
+                emit_cli_audit(
+                    "admin_mutation",
+                    .Some(principal_id.clone()),
+                    .None,
+                    "admin:bootstrap",
+                    .Some(principal_id.clone()),
+                    "allow",
+                    "ok",
+                )?
+
+                BootstrapOutput {
+                    ok: true,
+                    admin_user: admin_user.clone(),
+                    principal_id,
+                    role_id: "admin",
+                    server_name: final_server_name,
+                    db_path: db_path_label.clone(),
+                }
+            }
+        })?
+    } catch {
+        CliError { message, exit_code } => fail CliError { message, exit_code }
+        e => fail map_store_err("bootstrap transaction", homelab_obs_store.map_sql_error(e))
+    }
+}
+
+pub fn break_glass_in_db(
+    admin_user: str,
+    password_hash: str,
+    db_path_label: str,
+) -> BreakGlassOutput needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { CliError } {
+    if (try homelab_obs_core.validate_ident(admin_user)).is_err() {
+        fail usage_err("invalid --admin-user '$admin_user'")
+    }
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> BreakGlassOutput {
+            provide { sql.InTx(tx.id()) } {
+                let ts = now_rfc3339()
+
+                let existing_cred = match try homelab_obs_store.get_admin_credential(admin_user) {
+                    .Ok(opt) => move opt
+                    .Err(e) => fail map_store_err("lookup admin credential", e)
+                }
+                let principal_id = match existing_cred {
+                    .Some(c) => c.principal_id.clone()
+                    .None => admin_user.clone()
+                }
+
+                let existing_p = match try homelab_obs_store.get_principal(principal_id) {
+                    .Ok(opt) => move opt
+                    .Err(e) => fail map_store_err("lookup principal", e)
+                }
+                match existing_p {
+                    .Some(_) => {
+                        let _ = match try homelab_obs_store.set_principal_enabled(principal_id, true) {
+                            .Ok(b) => b
+                            .Err(e) => fail map_store_err("enable admin principal", e)
+                        }
+                    }
+                    .None => {
+                        match try homelab_obs_store.create_principal(homelab_obs_store.PrincipalRecord {
+                            id: principal_id.clone(),
+                            kind: "human",
+                            auth_method: "oidc",
+                            issuer: "local-admin",
+                            subject: admin_user.clone(),
+                            display_name: admin_user.clone(),
+                            enabled: true,
+                            created_at: ts.clone(),
+                        }) {
+                            .Ok(_) => ()
+                            .Err(e) => fail map_store_err("create recovery principal", e)
+                        }
+                    }
+                }
+
+                match try homelab_obs_store.upsert_role(homelab_obs_store.RoleRecord {
+                    id: "admin",
+                    description: "Bootstrap administrator role",
+                    max_output_bytes: .None,
+                    max_timeout_s: .None,
+                    require_read_only: false,
+                }) {
+                    .Ok(_) => ()
+                    .Err(e) => fail map_store_err("ensure admin role", e)
+                }
+
+                let pols = match try homelab_obs_store.list_role_policies("admin") {
+                    .Ok(v) => move v
+                    .Err(e) => fail map_store_err("list admin role policies", e)
+                }
+                let has_allow = false
+                for pol in pols {
+                    if pol.effect == "allow" && action_matches_admin_iam(pol.action) {
+                        has_allow = true
+                        break
+                    }
+                }
+                if !has_allow {
+                    let pol_id = random_id("pol-bg", 6)?
+                    match try homelab_obs_store.add_role_policy(homelab_obs_store.RolePolicyRecord {
+                        id: pol_id,
+                        role_id: "admin",
+                        effect: "allow",
+                        action: "admin:*",
+                        allowed_targets_json: .None,
+                    }) {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("add recovery admin:* policy", e)
+                    }
+                }
+
+                match try homelab_obs_store.assign_principal_role(principal_id, "admin") {
+                    .Ok(_) => ()
+                    .Err(e) => fail map_store_err("assign admin role", e)
+                }
+
+                match try homelab_obs_store.upsert_admin_credential(homelab_obs_store.AdminCredentialRecord {
+                    username: admin_user.clone(),
+                    principal_id: principal_id.clone(),
+                    password_hash: password_hash.clone(),
+                    updated_at: ts,
+                }) {
+                    .Ok(_) => ()
+                    .Err(e) => fail map_store_err("update admin credential", e)
+                }
+
+                // Revoke all existing sessions for this user or principal.
+                let revoked_sessions = try {
+                    sql"""
+                        DELETE FROM admin_sessions
+                        WHERE username = $admin_user OR principal_id = $principal_id
+                    """.exec()?
+                } catch {
+                    e => fail map_store_err("revoke admin sessions", homelab_obs_store.map_sql_error(e))
+                }
+
+                // Verify recovery principal actually evaluates to Allow for admin:iam:manage.
+                // Failing here rolls back the entire transaction atomically.
+                let eval = evaluate_iam_in_db(principal_id, "admin:iam:manage", .Some("admin"), .None, false)?
+                if eval.decision != "allow" {
+                    let why = eval.deny_reason ?? "denied"
+                    let rid = eval.rule_id ?? "none"
+                    fail cli_err("break-glass rolled back: principal '$principal_id' is still denied admin:iam:manage ($why, rule=$rid)")
+                }
+
+                emit_cli_audit(
+                    "break_glass",
+                    .Some(principal_id.clone()),
+                    .None,
+                    "admin:break_glass",
+                    .Some(admin_user.clone()),
+                    "allow",
+                    "ok",
+                )?
+
+                BreakGlassOutput {
+                    ok: true,
+                    admin_user: admin_user.clone(),
+                    principal_id,
+                    sessions_revoked: revoked_sessions,
+                    db_path: db_path_label.clone(),
+                }
+            }
+        })?
+    } catch {
+        CliError { message, exit_code } => fail CliError { message, exit_code }
+        e => fail map_store_err("break-glass transaction", homelab_obs_store.map_sql_error(e))
+    }
+}
+
+priv fn parse_principal_kind(s: str) -> homelab_obs_core.PrincipalKind fails { CliError } {
+    match s {
+        "human" => .Human
+        "agent" => .Agent
+        "service" => .Service
+        _ => fail usage_err("invalid principal kind '$s' (expected human, agent, or service)")
+    }
+}
+
+priv fn parse_auth_method(s: str) -> homelab_obs_core.AuthMethod fails { CliError } {
+    match s {
+        "mtls" => .Mtls
+        "oidc" => .Oidc
+        _ => fail usage_err("invalid auth_method '$s' (expected mtls or oidc)")
+    }
+}
+
+priv fn deny_reason_to_str(r: homelab_obs_core.DenyReason) -> str {
+    match r {
+        .PrincipalDisabled => "PrincipalDisabled"
+        .PlaneMismatch => "PlaneMismatch"
+        .ExplicitDeny => "ExplicitDeny"
+        .NoMatchingGrant => "NoMatchingGrant"
+        .MutatingToolDenied => "MutatingToolDenied"
+        .TargetOutOfScope => "TargetOutOfScope"
+        .InvalidRequest => "InvalidRequest"
+    }
+}
+
+pub fn evaluate_iam_in_db(
+    principal_id: str,
+    action: str,
+    plane_opt: Option<str>,
+    target: Option<str>,
+    mutating: bool,
+) -> IamEvaluateOutput needs { sql.Db, sql.sqlite.Sqlite } fails { CliError } {
+    let prec = match try homelab_obs_store.get_principal(principal_id) {
+        .Ok(.Some(p)) => move p
+        .Ok(.None) => fail cli_err("principal not found: $principal_id")
+        .Err(e) => fail map_store_err("get principal", e)
+    }
+
+    let group_ids = match try homelab_obs_store.list_principal_group_ids(principal_id) {
+        .Ok(v) => move v
+        .Err(e) => fail map_store_err("list principal groups", e)
+    }
+    let direct_role_ids = match try homelab_obs_store.list_principal_role_ids(principal_id) {
+        .Ok(v) => move v
+        .Err(e) => fail map_store_err("list principal roles", e)
+    }
+    let eff_role_ids = match try homelab_obs_store.list_effective_role_ids(principal_id) {
+        .Ok(v) => move v
+        .Err(e) => fail map_store_err("list effective roles", e)
+    }
+    let all_roles = match try homelab_obs_store.list_roles() {
+        .Ok(v) => move v
+        .Err(e) => fail map_store_err("list roles", e)
+    }
+    let settings = match try homelab_obs_store.get_gateway_settings() {
+        .Ok(s) => move s
+        .Err(e) => fail map_store_err("get gateway settings", e)
+    }
+
+    let core_principal = homelab_obs_core.Principal {
+        id: prec.id.clone(),
+        kind: parse_principal_kind(prec.kind)?,
+        auth_method: parse_auth_method(prec.auth_method)?,
+        issuer: prec.issuer.clone(),
+        subject: prec.subject.clone(),
+        display_name: prec.display_name.clone(),
+        enabled: prec.enabled,
+        group_ids,
+        role_ids: direct_role_ids,
+    }
+
+    let effective_roles: Vec<homelab_obs_core.Role> = []
+    for rid in eff_role_ids {
+        let role_rec: Option<homelab_obs_store.RoleRecord> = .None
+        for r in all_roles {
+            if r.id == rid {
+                role_rec = .Some(r.clone())
+                break
+            }
+        }
+        let .Some(rr) = role_rec else { continue }
+        let pols = match try homelab_obs_store.list_role_policies(rid) {
+            .Ok(v) => move v
+            .Err(e) => fail map_store_err("list role policies", e)
+        }
+        let allows: Vec<homelab_obs_core.GrantRule> = []
+        let denies: Vec<homelab_obs_core.GrantRule> = []
+        for pol in pols {
+            let targets: Option<Vec<str>> = match pol.allowed_targets_json {
+                .None => .None
+                .Some(raw_j) => match try std.json.decode<Vec<str>>(raw_j) {
+                    .Ok(tv) => .Some(move tv)
+                    .Err(_) => fail cli_err("corrupt allowed_targets_json on policy ${pol.id}")
+                }
+            }
+            let rule = homelab_obs_core.GrantRule {
+                id: pol.id.clone(),
+                action: pol.action.clone(),
+                allowed_targets: move targets,
+            }
+            if pol.effect == "deny" {
+                denies.push(move rule)
+            } else {
+                allows.push(move rule)
+            }
+        }
+        effective_roles.push(homelab_obs_core.Role {
+            id: rr.id,
+            description: rr.description,
+            allows: move allows,
+            denies: move denies,
+            limits: homelab_obs_core.RoleLimits {
+                max_output_bytes: rr.max_output_bytes,
+                max_timeout_s: rr.max_timeout_s,
+                require_read_only: rr.require_read_only,
+            },
+        })
+    }
+
+    let (plane, plane_str): (homelab_obs_core.AuthzPlane, str) = match plane_opt {
+        .Some("admin") => (.Admin, "admin")
+        .Some("mcp") => (.Mcp, "mcp")
+        .Some(other) => fail usage_err("invalid --plane '$other' (expected mcp or admin)")
+        .None => if action.starts_with("admin:") { (.Admin, "admin") } else { (.Mcp, "mcp") }
+    }
+    let access_class: homelab_obs_core.ToolAccessClass = if mutating { .Mutating } else { .ReadOnly }
+    let access_str = if mutating { "mutating" } else { "read_only" }
+
+    let req = homelab_obs_core.AuthzRequest {
+        plane,
+        action: action.clone(),
+        access_class,
+        target: target.clone(),
+    }
+    let dec = homelab_obs_core.evaluate_policy(
+        core_principal,
+        effective_roles,
+        req,
+        settings.max_output_bytes,
+        DEFAULT_MAX_TIMEOUT_S,
+    )
+
+    match dec {
+        .Allow { max_output_bytes, max_timeout_s } => IamEvaluateOutput {
+            principal_id: principal_id.clone(),
+            plane: plane_str,
+            action: action.clone(),
+            target: target.clone(),
+            access_class: access_str,
+            decision: "allow",
+            max_output_bytes: .Some(max_output_bytes),
+            max_timeout_s: .Some(max_timeout_s),
+            deny_reason: .None,
+            rule_id: .None,
+        }
+        .Deny { reason, rule_id } => IamEvaluateOutput {
+            principal_id: principal_id.clone(),
+            plane: plane_str,
+            action: action.clone(),
+            target: target.clone(),
+            access_class: access_str,
+            decision: "deny",
+            max_output_bytes: .None,
+            max_timeout_s: .None,
+            deny_reason: .Some(deny_reason_to_str(reason)),
+            rule_id,
+        }
+    }
+}
+
+pub fn set_client_enabled_in_db(id: str, enabled: bool) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { CliError } {
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                let had_admin = check_has_admin_iam()?
+                let updated = match try homelab_obs_store.set_principal_enabled(id, enabled) {
+                    .Ok(b) => b
+                    .Err(e) => fail map_store_err("update principal enabled", e)
+                }
+                if !updated {
+                    fail cli_err("principal not found: $id")
+                }
+                if !enabled && had_admin && !check_has_admin_iam()? {
+                    fail cli_err("refusing to disable '$id': would remove the last enabled admin:iam:manage principal")
+                }
+                let act = if enabled { "admin:principals:enable" } else { "admin:principals:disable" }
+                emit_cli_audit("admin_mutation", .None, .None, act, .Some(id.clone()), "allow", "ok")?
+            }
+        })?
+    } catch {
+        CliError { message, exit_code } => fail CliError { message, exit_code }
+        e => fail map_store_err("update principal enabled transaction", homelab_obs_store.map_sql_error(e))
+    }
+}
+
+pub fn delete_client_in_db(id: str) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { CliError } {
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                let had_admin = check_has_admin_iam()?
+                let exists = match try homelab_obs_store.get_principal(id) {
+                    .Ok(opt) => opt.is_some()
+                    .Err(e) => fail map_store_err("get principal", e)
+                }
+                if !exists {
+                    fail cli_err("principal not found: $id")
+                }
+                if had_admin && !has_admin_iam_excluding(.Some(id.clone()), .None)? {
+                    fail cli_err("refusing to delete '$id': would remove the last enabled admin:iam:manage principal")
+                }
+                let deleted = match try homelab_obs_store.delete_principal(id) {
+                    .Ok(b) => b
+                    .Err(e) => fail map_store_err("delete principal", e)
+                }
+                if !deleted {
+                    fail cli_err("principal not found: $id")
+                }
+                if had_admin && !check_has_admin_iam()? {
+                    fail cli_err("refusing to delete '$id': would remove the last enabled admin:iam:manage principal")
+                }
+                emit_cli_audit("admin_mutation", .None, .None, "admin:principals:delete", .Some(id.clone()), "allow", "ok")?
+            }
+        })?
+    } catch {
+        CliError { message, exit_code } => fail CliError { message, exit_code }
+        e => fail map_store_err("delete principal transaction", homelab_obs_store.map_sql_error(e))
+    }
+}
+
+pub fn delete_role_in_db(id: str) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { CliError } {
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                let had_admin = check_has_admin_iam()?
+                if had_admin && !has_admin_iam_excluding(.None, .Some(id.clone()))? {
+                    fail cli_err("refusing to delete role '$id': would remove the last enabled admin:iam:manage principal")
+                }
+                let deleted = match try homelab_obs_store.delete_role(id) {
+                    .Ok(b) => b
+                    .Err(e) => fail map_store_err("delete role", e)
+                }
+                if !deleted {
+                    fail cli_err("role not found: $id")
+                }
+                if had_admin && !check_has_admin_iam()? {
+                    fail cli_err("refusing to delete role '$id': would remove the last enabled admin:iam:manage principal")
+                }
+                emit_cli_audit("admin_mutation", .None, .None, "admin:roles:delete", .Some(id.clone()), "allow", "ok")?
+            }
+        })?
+    } catch {
+        CliError { message, exit_code } => fail CliError { message, exit_code }
+        e => fail map_store_err("delete role transaction", homelab_obs_store.map_sql_error(e))
+    }
+}
+
+pub fn add_role_policy_in_db(
+    role_id: str,
+    effect: str,
+    action: str,
+    rule_id_opt: Option<str>,
+    targets_opt: Option<str>,
+) -> homelab_obs_store.RolePolicyRecord needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { CliError } {
+    if (try homelab_obs_core.validate_action_pattern(action)).is_err() {
+        fail usage_err("invalid action pattern '$action' (must start with admin: or tool:)")
+    }
+    let rule_id = match rule_id_opt {
+        .Some(rid) => {
+            if (try homelab_obs_core.validate_ident(rid)).is_err() {
+                fail usage_err("invalid policy rule --id '$rid'")
+            }
+            rid.clone()
+        }
+        .None => random_id("pol", 6)?
+    }
+    let allowed_targets_json: Option<str> = match targets_opt {
+        .None => .None
+        .Some(raw_t) => {
+            let tv = split_csv_targets(raw_t)?
+            .Some(std.json.encode(tv))
+        }
+    }
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> homelab_obs_store.RolePolicyRecord {
+            provide { sql.InTx(tx.id()) } {
+                let had_admin = check_has_admin_iam()?
+                let rec = homelab_obs_store.RolePolicyRecord {
+                    id: rule_id.clone(),
+                    role_id: role_id.clone(),
+                    effect: effect.clone(),
+                    action: action.clone(),
+                    allowed_targets_json: allowed_targets_json.clone(),
+                }
+                match try homelab_obs_store.add_role_policy(rec.clone()) {
+                    .Ok(_) => ()
+                    .Err(e) => fail map_store_err("add role policy", e)
+                }
+                if effect == "deny" && had_admin && !check_has_admin_iam()? {
+                    fail cli_err("refusing deny rule '$action' on role '$role_id': would remove the last enabled admin:iam:manage principal")
+                }
+                let audit_act = if effect == "deny" { "admin:roles:deny" } else { "admin:roles:grant" }
+                emit_cli_audit("admin_mutation", .None, .None, audit_act, .Some("$role_id/$rule_id"), "allow", "ok")?
+                move rec
+            }
+        })?
+    } catch {
+        CliError { message, exit_code } => fail CliError { message, exit_code }
+        e => fail map_store_err("add role policy transaction", homelab_obs_store.map_sql_error(e))
+    }
+}
+
+pub fn assign_role_in_db(principal_id: str, role_id: str) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { CliError } {
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                let had_admin = check_has_admin_iam()?
+                match try homelab_obs_store.assign_principal_role(principal_id, role_id) {
+                    .Ok(_) => ()
+                    .Err(e) => fail map_store_err("assign role", e)
+                }
+                if had_admin && !check_has_admin_iam()? {
+                    fail cli_err("refusing to assign role '$role_id' to '$principal_id': role deny rule would remove the last enabled admin:iam:manage principal")
+                }
+                emit_cli_audit("admin_mutation", .None, .None, "admin:roles:assign", .Some("$principal_id:$role_id"), "allow", "ok")?
+            }
+        })?
+    } catch {
+        CliError { message, exit_code } => fail CliError { message, exit_code }
+        e => fail map_store_err("assign role transaction", homelab_obs_store.map_sql_error(e))
+    }
+}
+
+pub fn unassign_role_in_db(principal_id: str, role_id: str) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { CliError } {
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                let had_admin = check_has_admin_iam()?
+                let removed = match try homelab_obs_store.unassign_principal_role(principal_id, role_id) {
+                    .Ok(b) => b
+                    .Err(e) => fail map_store_err("unassign role", e)
+                }
+                if !removed {
+                    fail cli_err("role '$role_id' is not directly assigned to principal '$principal_id'")
+                }
+                if had_admin && !check_has_admin_iam()? {
+                    fail cli_err("refusing to unassign role '$role_id' from '$principal_id': would remove the last enabled admin:iam:manage principal")
+                }
+                emit_cli_audit("admin_mutation", .None, .None, "admin:roles:unassign", .Some("$principal_id:$role_id"), "allow", "ok")?
+            }
+        })?
+    } catch {
+        CliError { message, exit_code } => fail CliError { message, exit_code }
+        e => fail map_store_err("unassign role transaction", homelab_obs_store.map_sql_error(e))
+    }
+}
+
+// --- Command Handlers ---
+
+priv fn cmd_version(json_mode: bool) -> u8 needs { std.sys.Stdio } {
+    if json_mode {
+        let out = VersionOutput { name: CLI_NAME, version: CLI_VERSION }
+        println_out(std.json.encode(out))
+    } else {
+        println_out("$CLI_NAME $CLI_VERSION")
+    }
+    0
+}
+
+priv fn cmd_connect(args: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { CliError } {
+    check_allowed_flags(args, ["url", "cert", "key", "ca", "timeout"])?
+    let cfg = homelab_obs_connect.ConnectConfig {
+        url: flag_req(args, "url")?,
+        cert_path: flag_req(args, "cert")?,
+        key_path: flag_req(args, "key")?,
+        ca_path: flag_req(args, "ca")?,
+        timeout_s: flag_u64_default(args, "timeout", 30)?,
+    }
+    if (try homelab_obs_connect.validate_connect_config(cfg)).is_err() {
+        // Call again to surface exact error message.
+        match try homelab_obs_connect.validate_connect_config(cfg) {
+            .Ok(_) => ()
+            .Err(homelab_obs_connect.ConnectError { message }) => fail cli_err(message)
+        }
+    }
+    homelab_obs_connect.run_stdio_bridge(cfg)
+}
+
+priv fn cmd_bootstrap(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CliError } {
+    check_allowed_flags(args, ["admin-user", "admin-pass-file", "server-name"])?
+    let db_path = resolve_db_path(args.db_path)?
+    let admin_user = flag_req(args, "admin-user")?
+    let pass_file = flag_req(args, "admin-pass-file")?
+    let server_name_opt = flag_opt(args, "server-name")
+
+    let password = read_secret_file_0600(pass_file, "admin password")?
+    let pw_hash = hash_password_openssl(password)?
+
+    ensure_parent_dir(db_path)?
+    let out = try {
+        provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+            match try homelab_obs_store.init_schema() {
+                .Ok(_) => ()
+                .Err(e) => fail map_store_err("init schema", e)
+            }
+            bootstrap_in_db(admin_user, pw_hash, server_name_opt, db_path.clone())?
+        }
+    } catch {
+        CliError { message, exit_code } => fail CliError { message, exit_code }
+        e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+    }
+
+    if args.json {
+        println_out(std.json.encode(out))
+    } else {
+        println_out("Bootstrapped admin '${out.admin_user}' (role=${out.role_id}, server=${out.server_name}) in ${out.db_path}")
+    }
+}
+
+priv fn cmd_break_glass(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CliError } {
+    check_allowed_flags(args, ["admin-user", "reset-pass-file"])?
+    let db_path = resolve_db_path(args.db_path)?
+    let admin_user = flag_req(args, "admin-user")?
+    let pass_file = flag_req(args, "reset-pass-file")?
+
+    let password = read_secret_file_0600(pass_file, "reset password")?
+    let pw_hash = hash_password_openssl(password)?
+
+    ensure_parent_dir(db_path)?
+    let out = try {
+        provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+            match try homelab_obs_store.init_schema() {
+                .Ok(_) => ()
+                .Err(e) => fail map_store_err("init schema", e)
+            }
+            break_glass_in_db(admin_user, pw_hash, db_path.clone())?
+        }
+    } catch {
+        CliError { message, exit_code } => fail CliError { message, exit_code }
+        e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+    }
+
+    if args.json {
+        println_out(std.json.encode(out))
+    } else {
+        println_out("Break-glass complete for '${out.admin_user}' (principal=${out.principal_id}, sessions_revoked=${out.sessions_revoked})")
+    }
+}
+
+priv fn read_and_validate_obs_config(path: str) -> homelab_obs_core.ObsConfig needs { std.sys.Fs } fails { CliError } {
+    validate_path_arg(path, "config")?
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail cli_err("failed to read config $path: $kind")
+        std.Malformed { .. } => fail cli_err("config $path is not valid UTF-8")
+    }
+    let cfg = match try std.json.decode<homelab_obs_core.ObsConfig>(raw) {
+        .Ok(c) => move c
+        .Err(e) => fail cli_err("invalid ObsConfig JSON: ${e.format()}")
+    }
+    match try homelab_obs_core.validate_config(cfg) {
+        .Ok(_) => move cfg
+        .Err(e) => fail cli_err("ObsConfig validation failed: $e")
+    }
+}
+
+priv fn cmd_config(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CliError } {
+    if args.positionals.len() < 2 {
+        fail usage_err("config requires a subcommand: import, export, or validate")
+    }
+    let sub = args.positionals[1]
+    match sub {
+        "validate" => {
+            check_allowed_flags(args, ["file"])?
+            let file_path = match flag_opt(args, "file") {
+                .Some(p) => move p
+                .None => if args.positionals.len() >= 3 {
+                    args.positionals[2].clone()
+                } else {
+                    fail usage_err("config validate requires --file <path>")
+                }
+            }
+            let cfg = read_and_validate_obs_config(file_path)?
+            let summary = ConfigValidateOutput {
+                valid: true,
+                server_name: cfg.server_name,
+                max_output_bytes: cfg.max_output_bytes,
+                resolvers: cfg.resolvers.len(),
+                prometheus: cfg.prometheus.len(),
+                proxmox: cfg.proxmox.len(),
+                probes: cfg.probes.len(),
+                upstreams: cfg.upstreams.len(),
+                tailscale_enabled: cfg.tailscale_enabled,
+            }
+            if args.json {
+                println_out(std.json.encode(summary))
+            } else {
+                println_out("Valid ObsConfig: server=${summary.server_name} resolvers=${summary.resolvers} prometheus=${summary.prometheus} proxmox=${summary.proxmox} probes=${summary.probes} upstreams=${summary.upstreams} tailscale=${summary.tailscale_enabled}")
+            }
+        }
+        "import" => {
+            check_allowed_flags(args, ["file"])?
+            let file_path = match flag_opt(args, "file") {
+                .Some(p) => move p
+                .None => if args.positionals.len() >= 3 {
+                    args.positionals[2].clone()
+                } else {
+                    fail usage_err("config import requires --file <path>")
+                }
+            }
+            let cfg = read_and_validate_obs_config(file_path)?
+            let db_path = resolve_db_path(args.db_path)?
+            ensure_parent_dir(db_path)?
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    match try homelab_obs_store.import_obs_config(cfg.clone(), now_rfc3339()) {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("import config", e)
+                    }
+                    emit_cli_audit("admin_mutation", .None, .None, "admin:config:import", .Some(file_path.clone()), "allow", "ok")?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            let summary = ConfigValidateOutput {
+                valid: true,
+                server_name: cfg.server_name,
+                max_output_bytes: cfg.max_output_bytes,
+                resolvers: cfg.resolvers.len(),
+                prometheus: cfg.prometheus.len(),
+                proxmox: cfg.proxmox.len(),
+                probes: cfg.probes.len(),
+                upstreams: cfg.upstreams.len(),
+                tailscale_enabled: cfg.tailscale_enabled,
+            }
+            if args.json {
+                println_out(std.json.encode(summary))
+            } else {
+                println_out("Imported ObsConfig (${summary.server_name}) into $db_path")
+            }
+        }
+        "export" => {
+            check_allowed_flags(args, [])?
+            let db_path = resolve_db_path(args.db_path)?
+            ensure_parent_dir(db_path)?
+            let cfg = try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    match try homelab_obs_store.export_obs_config() {
+                        .Ok(c) => move c
+                        .Err(e) => fail map_store_err("export config", e)
+                    }
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            println_out(std.json.encode(cfg))
+        }
+        _ => fail usage_err("unknown config subcommand: $sub (expected import, export, or validate)")
+    }
+}
+
+priv fn cmd_ca(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CliError } {
+    if args.positionals.len() < 2 {
+        fail usage_err("ca requires a subcommand: show, import, init-local, or crl")
+    }
+    let sub = args.positionals[1]
+    let db_path = resolve_db_path(args.db_path)?
+    ensure_parent_dir(db_path)?
+
+    match sub {
+        "show" => {
+            check_allowed_flags(args, [])?
+            let cas = try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    match try homelab_obs_store.list_cas() {
+                        .Ok(v) => move v
+                        .Err(e) => fail map_store_err("list CAs", e)
+                    }
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(cas))
+            } else if cas.is_empty() {
+                println_out("No trusted CAs configured.")
+            } else {
+                println_out("ID\tSIGNING\tACTIVE\tSHA256\tNOT_AFTER\tSUBJECT")
+                for ca in cas {
+                    println_out("${ca.id}\t${ca.is_signing}\t${ca.active}\t${ca.sha256_hex}\t${ca.not_after}\t${ca.subject_dn}")
+                }
+            }
+        }
+        "import" => {
+            check_allowed_flags(args, ["id", "cert", "signing"])?
+            let id = flag_req(args, "id")?
+            if (try homelab_obs_core.validate_ident(id)).is_err() {
+                fail usage_err("invalid CA --id '$id'")
+            }
+            let cert_path = flag_req(args, "cert")?
+            let is_signing = flag_bool(args, "signing")
+            let info = match try homelab_obs_pki.inspect_ca_cert_file(cert_path) {
+                .Ok(ci) => move ci
+                .Err(homelab_obs_pki.PkiError { message }) => fail cli_err("CA import failed: $message")
+            }
+            let rec = homelab_obs_store.TrustedCaRecord {
+                id: id.clone(),
+                subject_dn: info.subject_dn,
+                sha256_hex: info.sha256_hex,
+                cert_pem: info.cert_pem,
+                is_signing,
+                active: true,
+                not_before: info.not_before,
+                not_after: info.not_after,
+                created_at: now_rfc3339(),
+            }
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    match try homelab_obs_store.upsert_ca(rec.clone()) {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("save CA", e)
+                    }
+                    emit_cli_audit("admin_mutation", .None, .None, "admin:ca:import", .Some(id.clone()), "allow", "ok")?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(rec))
+            } else {
+                println_out("Imported CA '${rec.id}' sha256=${rec.sha256_hex} subject=${rec.subject_dn}")
+            }
+        }
+        "init-local" => {
+            check_allowed_flags(args, ["id", "cn", "cert-out", "key-out", "days"])?
+            let id = flag_req(args, "id")?
+            if (try homelab_obs_core.validate_ident(id)).is_err() {
+                fail usage_err("invalid CA --id '$id'")
+            }
+            let cn = flag_req(args, "cn")?
+            let cert_out = flag_req(args, "cert-out")?
+            let key_out = flag_req(args, "key-out")?
+            let days = flag_u64_default(args, "days", 3650)?
+
+            validate_output_path(cert_out, "CA certificate output")?
+            validate_output_path(key_out, "CA key output")?
+            ensure_parent_dir(cert_out)?
+            ensure_parent_dir(key_out)?
+
+            let info = match try homelab_obs_pki.init_local_ca(cn, cert_out, key_out, days) {
+                .Ok(ci) => move ci
+                .Err(homelab_obs_pki.PkiError { message }) => fail cli_err("CA init-local failed: $message")
+            }
+            let rec = homelab_obs_store.TrustedCaRecord {
+                id: id.clone(),
+                subject_dn: info.subject_dn,
+                sha256_hex: info.sha256_hex,
+                cert_pem: info.cert_pem,
+                is_signing: true,
+                active: true,
+                not_before: info.not_before,
+                not_after: info.not_after,
+                created_at: now_rfc3339(),
+            }
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    match try homelab_obs_store.upsert_ca(rec.clone()) {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("save local CA", e)
+                    }
+                    emit_cli_audit("admin_mutation", .None, .None, "admin:ca:init_local", .Some(id.clone()), "allow", "ok")?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(rec))
+            } else {
+                println_out("Initialized local CA '${rec.id}' cert=$cert_out key=$key_out sha256=${rec.sha256_hex}")
+            }
+        }
+        "crl" => {
+            check_allowed_flags(args, ["ca-cert", "ca-key", "crl-number", "out"])?
+            let ca_cert = flag_req(args, "ca-cert")?
+            let ca_key = flag_req(args, "ca-key")?
+            let crl_num = match flag_u64_opt(args, "crl-number")? {
+                .Some(n) => n
+                .None => fail usage_err("ca crl requires --crl-number <n>")
+            }
+            let out_opt = flag_opt(args, "out")
+            let serials = try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    let rev = match try homelab_obs_store.list_revoked_serials() {
+                        .Ok(v) => move v
+                        .Err(e) => fail map_store_err("list revoked serials", e)
+                    }
+                    emit_cli_audit("admin_mutation", .None, .None, "admin:ca:crl", .Some("crl-$crl_num"), "allow", "ok")?
+                    move rev
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            let rev_count = serials.len()
+            let crl_pem = match try homelab_obs_pki.generate_crl_pem(ca_cert, ca_key, serials, crl_num) {
+                .Ok(p) => move p
+                .Err(homelab_obs_pki.PkiError { message }) => fail cli_err("CRL generation failed: $message")
+            }
+            match out_opt {
+                .Some(out_path) => {
+                    let bytes = std.bytes.of_str(crl_pem)
+                    write_file_atomic_mode(out_path, bytes.view_of(), 0o644u32, false)?
+                    if args.json {
+                        println_out(std.json.encode(CrlOutput {
+                            crl_number: crl_num,
+                            revoked_count: rev_count,
+                            out_path: .Some(out_path),
+                            crl_pem: .None,
+                        }))
+                    } else {
+                        println_out("Wrote CRL #$crl_num ($rev_count revoked) to $out_path")
+                    }
+                }
+                .None => {
+                    if args.json {
+                        println_out(std.json.encode(CrlOutput {
+                            crl_number: crl_num,
+                            revoked_count: rev_count,
+                            out_path: .None,
+                            crl_pem: .Some(crl_pem),
+                        }))
+                    } else {
+                        print_out(crl_pem)
+                    }
+                }
+            }
+        }
+        _ => fail usage_err("unknown ca subcommand: $sub (expected show, import, init-local, or crl)")
+    }
+}
+
+priv fn resolve_id_arg(args: ParsedArgs, flag_name: str, pos_index: u64) -> str fails { CliError } {
+    match flag_opt(args, flag_name) {
+        .Some(v) => move v
+        .None => if args.positionals.len() > pos_index {
+            args.positionals[pos_index].clone()
+        } else {
+            fail usage_err("missing required flag --$flag_name")
+        }
+    }
+}
+
+priv fn cmd_client(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CliError } {
+    if args.positionals.len() < 2 {
+        fail usage_err("client requires a subcommand: list, create, show, enable, disable, or delete")
+    }
+    let sub = args.positionals[1]
+    let db_path = resolve_db_path(args.db_path)?
+    ensure_parent_dir(db_path)?
+
+    match sub {
+        "list" => {
+            check_allowed_flags(args, [])?
+            let items = try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    match try homelab_obs_store.list_principals() {
+                        .Ok(v) => move v
+                        .Err(e) => fail map_store_err("list principals", e)
+                    }
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(items))
+            } else if items.is_empty() {
+                println_out("No principals found.")
+            } else {
+                println_out("ID\tKIND\tAUTH\tENABLED\tNAME\tISSUER\tSUBJECT")
+                for p in items {
+                    println_out("${p.id}\t${p.kind}\t${p.auth_method}\t${p.enabled}\t${p.display_name}\t${p.issuer}\t${p.subject}")
+                }
+            }
+        }
+        "create" => {
+            check_allowed_flags(args, ["id", "name", "kind", "auth-method", "issuer", "subject", "disabled"])?
+            let id = flag_req(args, "id")?
+            let name = flag_req(args, "name")?
+            let kind = flag_opt(args, "kind") ?? "agent"
+            let auth_method = flag_opt(args, "auth-method") ?? "mtls"
+            let issuer = flag_opt(args, "issuer") ?? "local-ca"
+            let subject = flag_opt(args, "subject") ?? id.clone()
+            let enabled = !flag_bool(args, "disabled")
+
+            let core_p = homelab_obs_core.Principal {
+                id: id.clone(),
+                kind: parse_principal_kind(kind)?,
+                auth_method: parse_auth_method(auth_method)?,
+                issuer: issuer.clone(),
+                subject: subject.clone(),
+                display_name: name.clone(),
+                enabled,
+            }
+            match try homelab_obs_core.validate_principal(core_p) {
+                .Ok(_) => ()
+                .Err(e) => fail usage_err("invalid principal fields: $e")
+            }
+
+            let rec = homelab_obs_store.PrincipalRecord {
+                id: id.clone(),
+                kind,
+                auth_method,
+                issuer,
+                subject,
+                display_name: name,
+                enabled,
+                created_at: now_rfc3339(),
+            }
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    match try homelab_obs_store.create_principal(rec.clone()) {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("create principal", e)
+                    }
+                    emit_cli_audit("admin_mutation", .None, .None, "admin:principals:create", .Some(id.clone()), "allow", "ok")?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(rec))
+            } else {
+                println_out("Created principal '${rec.id}' (kind=${rec.kind}, auth=${rec.auth_method}, enabled=${rec.enabled})")
+            }
+        }
+        "show" => {
+            check_allowed_flags(args, ["id"])?
+            let id = resolve_id_arg(args, "id", 2)?
+            let detail = try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    let prec = match try homelab_obs_store.get_principal(id) {
+                        .Ok(.Some(p)) => move p
+                        .Ok(.None) => fail cli_err("principal not found: $id")
+                        .Err(e) => fail map_store_err("get principal", e)
+                    }
+                    let direct_roles = match try homelab_obs_store.list_principal_role_ids(id) {
+                        .Ok(v) => move v
+                        .Err(e) => fail map_store_err("list principal roles", e)
+                    }
+                    let effective_roles = match try homelab_obs_store.list_effective_role_ids(id) {
+                        .Ok(v) => move v
+                        .Err(e) => fail map_store_err("list effective roles", e)
+                    }
+                    let certs = match try homelab_obs_store.list_certs_for_principal(id) {
+                        .Ok(v) => move v
+                        .Err(e) => fail map_store_err("list principal certs", e)
+                    }
+                    ClientDetailOutput {
+                        principal: move prec,
+                        direct_roles,
+                        effective_roles,
+                        certs,
+                    }
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(detail))
+            } else {
+                let p = detail.principal
+                println_out("id: ${p.id}")
+                println_out("name: ${p.display_name}")
+                println_out("kind: ${p.kind}")
+                println_out("auth_method: ${p.auth_method}")
+                println_out("issuer: ${p.issuer}")
+                println_out("subject: ${p.subject}")
+                println_out("enabled: ${p.enabled}")
+                println_out("created_at: ${p.created_at}")
+                println_out("effective_roles: ${std.json.encode(detail.effective_roles)}")
+                println_out("certs: ${detail.certs.len()}")
+            }
+        }
+        "enable" | "disable" => {
+            check_allowed_flags(args, ["id"])?
+            let id = resolve_id_arg(args, "id", 2)?
+            let target_enabled = sub == "enable"
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    set_client_enabled_in_db(id.clone(), target_enabled)?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(StatusOutput {
+                    ok: true,
+                    action: "client.$sub",
+                    detail: id,
+                }))
+            } else {
+                println_out("Updated principal '$id' enabled=$target_enabled")
+            }
+        }
+        "delete" => {
+            check_allowed_flags(args, ["id"])?
+            let id = resolve_id_arg(args, "id", 2)?
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    delete_client_in_db(id.clone())?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(StatusOutput {
+                    ok: true,
+                    action: "client.delete",
+                    detail: id,
+                }))
+            } else {
+                println_out("Deleted principal '$id'")
+            }
+        }
+        _ => fail usage_err("unknown client subcommand: $sub (expected list, create, show, enable, disable, or delete)")
+    }
+}
+
+priv fn cmd_cert(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CliError } {
+    if args.positionals.len() < 2 {
+        fail usage_err("cert requires a subcommand: list, sign-csr, issue-p12, revoke, or show")
+    }
+    let sub = args.positionals[1]
+    let db_path = resolve_db_path(args.db_path)?
+    ensure_parent_dir(db_path)?
+
+    match sub {
+        "list" => {
+            check_allowed_flags(args, ["principal"])?
+            let pid_opt = flag_opt(args, "principal")
+            let certs = try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    match pid_opt {
+                        .Some(pid) => match try homelab_obs_store.list_certs_for_principal(pid) {
+                            .Ok(v) => move v
+                            .Err(e) => fail map_store_err("list principal certs", e)
+                        }
+                        .None => match try homelab_obs_store.list_certs() {
+                            .Ok(v) => move v
+                            .Err(e) => fail map_store_err("list certs", e)
+                        }
+                    }
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(certs))
+            } else if certs.is_empty() {
+                println_out("No certificates found.")
+            } else {
+                println_out("CERT_ID\tPRINCIPAL\tSTATUS\tSERIAL\tNOT_AFTER\tSUBJECT")
+                for c in certs {
+                    println_out("${c.cert_id}\t${c.principal_id}\t${c.status}\t${c.serial_hex}\t${c.not_after}\t${c.subject_dn}")
+                }
+            }
+        }
+        "show" => {
+            check_allowed_flags(args, ["cert-id"])?
+            let cert_id = resolve_id_arg(args, "cert-id", 2)?
+            let cert = try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    match try homelab_obs_store.get_cert_by_id(cert_id) {
+                        .Ok(.Some(c)) => move c
+                        .Ok(.None) => fail cli_err("certificate not found: $cert_id")
+                        .Err(e) => fail map_store_err("get cert", e)
+                    }
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(cert))
+            } else {
+                println_out("cert_id: ${cert.cert_id}")
+                println_out("principal_id: ${cert.principal_id}")
+                println_out("status: ${cert.status}")
+                println_out("serial_hex: ${cert.serial_hex}")
+                println_out("sha256_hex: ${cert.sha256_hex}")
+                println_out("subject_dn: ${cert.subject_dn}")
+                if cert.san_uri is .Some(u) { println_out("san_uri: $u") }
+                println_out("not_before: ${cert.not_before}")
+                println_out("not_after: ${cert.not_after}")
+                if cert.revoked_at is .Some(ra) { println_out("revoked_at: $ra") }
+                if cert.revoked_reason is .Some(rr) { println_out("revoked_reason: $rr") }
+            }
+        }
+        "sign-csr" => {
+            check_allowed_flags(args, ["principal", "csr", "ca-cert", "ca-key", "cn", "san-uri", "days", "out"])?
+            let principal_id = flag_req(args, "principal")?
+            let csr_path = flag_req(args, "csr")?
+            let ca_cert = flag_req(args, "ca-cert")?
+            let ca_key = flag_req(args, "ca-key")?
+            let cn = flag_req(args, "cn")?
+            let san_uri = flag_req(args, "san-uri")?
+            let days = flag_u64_default(args, "days", 90)?
+            let out_opt = flag_opt(args, "out")
+
+            validate_path_arg(csr_path, "CSR")?
+            let csr_pem = try {
+                std.sys.Fs.read_text(csr_path)?
+            } catch {
+                std.sys.IoError { kind, .. } => fail cli_err("failed to read CSR $csr_path: $kind")
+                std.Malformed { .. } => fail cli_err("CSR $csr_path is not valid UTF-8")
+            }
+
+            // Confirm principal exists before signing.
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    match try homelab_obs_store.get_principal(principal_id) {
+                        .Ok(.Some(_)) => ()
+                        .Ok(.None) => fail cli_err("principal not found: $principal_id")
+                        .Err(e) => fail map_store_err("lookup principal", e)
+                    }
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+
+            let signed = match try homelab_obs_pki.sign_client_csr(csr_pem, ca_cert, ca_key, cn, san_uri, days) {
+                .Ok(s) => move s
+                .Err(homelab_obs_pki.PkiError { message }) => fail cli_err("CSR signing failed: $message")
+            }
+
+            let cert_id = random_id("cert", 8)?
+            let rec = homelab_obs_store.CertRecord {
+                cert_id: cert_id.clone(),
+                principal_id: principal_id.clone(),
+                serial_hex: signed.metadata.serial_hex.clone(),
+                sha256_hex: signed.metadata.sha256_hex.clone(),
+                subject_dn: signed.metadata.subject_dn.clone(),
+                san_uri: signed.metadata.san_uri.clone(),
+                not_before: signed.metadata.not_before.clone(),
+                not_after: signed.metadata.not_after.clone(),
+                status: "active",
+                revoked_at: .None,
+                revoked_reason: .None,
+                created_at: now_rfc3339(),
+            }
+
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    match try homelab_obs_store.insert_cert(rec) {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("insert cert record", e)
+                    }
+                    emit_cli_audit(
+                        "admin_mutation",
+                        .Some(principal_id.clone()),
+                        .Some(cert_id.clone()),
+                        "admin:certs:sign_csr",
+                        .Some(signed.metadata.serial_hex.clone()),
+                        "allow",
+                        "ok",
+                    )?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+
+            match out_opt {
+                .Some(out_path) => {
+                    let bytes = std.bytes.of_str(signed.cert_pem)
+                    write_file_atomic_mode(out_path, bytes.view_of(), 0o644u32, false)?
+                    let res = SignedCertOutput {
+                        cert_id: cert_id.clone(),
+                        principal_id,
+                        serial_hex: signed.metadata.serial_hex,
+                        sha256_hex: signed.metadata.sha256_hex,
+                        subject_dn: signed.metadata.subject_dn,
+                        san_uri: signed.metadata.san_uri,
+                        not_before: signed.metadata.not_before,
+                        not_after: signed.metadata.not_after,
+                        out_path: .Some(out_path.clone()),
+                        cert_pem: .None,
+                    }
+                    if args.json {
+                        println_out(std.json.encode(res))
+                    } else {
+                        println_out("Signed cert $cert_id (serial=${res.serial_hex}) -> $out_path")
+                    }
+                }
+                .None => {
+                    if args.json {
+                        let res = SignedCertOutput {
+                            cert_id,
+                            principal_id,
+                            serial_hex: signed.metadata.serial_hex,
+                            sha256_hex: signed.metadata.sha256_hex,
+                            subject_dn: signed.metadata.subject_dn,
+                            san_uri: signed.metadata.san_uri,
+                            not_before: signed.metadata.not_before,
+                            not_after: signed.metadata.not_after,
+                            out_path: .None,
+                            cert_pem: .Some(signed.cert_pem),
+                        }
+                        println_out(std.json.encode(res))
+                    } else {
+                        print_out(signed.cert_pem)
+                    }
+                }
+            }
+        }
+        "issue-p12" => {
+            check_allowed_flags(args, ["principal", "ca-cert", "ca-key", "cn", "san-uri", "pass-file", "out", "days"])?
+            let principal_id = flag_req(args, "principal")?
+            let ca_cert = flag_req(args, "ca-cert")?
+            let ca_key = flag_req(args, "ca-key")?
+            let cn = flag_req(args, "cn")?
+            let san_uri = flag_req(args, "san-uri")?
+            let pass_file = flag_req(args, "pass-file")?
+            let out_path = flag_req(args, "out")?
+            let days = flag_u64_default(args, "days", 90)?
+
+            validate_output_path(out_path, "PKCS#12 output")?
+            let export_pass = read_secret_file_0600(pass_file, "PKCS#12 export password")?
+
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    match try homelab_obs_store.get_principal(principal_id) {
+                        .Ok(.Some(_)) => ()
+                        .Ok(.None) => fail cli_err("principal not found: $principal_id")
+                        .Err(e) => fail map_store_err("lookup principal", e)
+                    }
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+
+            let (p12_bytes, meta) = match try homelab_obs_pki.issue_client_p12(ca_cert, ca_key, cn, san_uri, days, export_pass) {
+                .Ok(res) => move res
+                .Err(homelab_obs_pki.PkiError { message }) => fail cli_err("issue-p12 failed: $message")
+            }
+
+            let bytes_written = p12_bytes.len()
+            let cert_id = random_id("cert", 8)?
+            let rec = homelab_obs_store.CertRecord {
+                cert_id: cert_id.clone(),
+                principal_id: principal_id.clone(),
+                serial_hex: meta.serial_hex.clone(),
+                sha256_hex: meta.sha256_hex.clone(),
+                subject_dn: meta.subject_dn.clone(),
+                san_uri: meta.san_uri.clone(),
+                not_before: meta.not_before.clone(),
+                not_after: meta.not_after.clone(),
+                status: "active",
+                revoked_at: .None,
+                revoked_reason: .None,
+                created_at: now_rfc3339(),
+            }
+            // Persist CertRecord + audit atomically BEFORE writing .p12 to disk
+            // so a DB failure can never leave an untracked CA-signed cert on disk.
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    sql.tx_write(|mut tx: sql.Tx| -> () {
+                        provide { sql.InTx(tx.id()) } {
+                            match try homelab_obs_store.insert_cert(rec.clone()) {
+                                .Ok(_) => ()
+                                .Err(e) => fail map_store_err("insert cert record", e)
+                            }
+                            emit_cli_audit(
+                                "admin_mutation",
+                                .Some(principal_id.clone()),
+                                .Some(cert_id.clone()),
+                                "admin:certs:issue_p12",
+                                .Some(meta.serial_hex.clone()),
+                                "allow",
+                                "ok",
+                            )?
+                        }
+                    })?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+
+            write_file_atomic_mode(out_path, p12_bytes.view_of(), 0o600u32, true)?
+
+            let res = IssuedP12Output {
+                cert_id: cert_id.clone(),
+                principal_id,
+                serial_hex: meta.serial_hex,
+                sha256_hex: meta.sha256_hex,
+                subject_dn: meta.subject_dn,
+                san_uri: meta.san_uri,
+                not_before: meta.not_before,
+                not_after: meta.not_after,
+                out_path: out_path.clone(),
+                bytes_written,
+            }
+            if args.json {
+                println_out(std.json.encode(res))
+            } else {
+                println_out("Issued PKCS#12 bundle $cert_id (serial=${res.serial_hex}, mode=0600) -> $out_path")
+            }
+        }
+        "revoke" => {
+            check_allowed_flags(args, ["cert-id", "reason"])?
+            let cert_id = resolve_id_arg(args, "cert-id", 2)?
+            let reason = flag_opt(args, "reason")
+            let ts = now_rfc3339()
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    let changed = match try homelab_obs_store.revoke_cert(cert_id, ts, reason.clone()) {
+                        .Ok(b) => b
+                        .Err(e) => fail map_store_err("revoke cert", e)
+                    }
+                    if !changed {
+                        fail cli_err("certificate '$cert_id' not found or already revoked")
+                    }
+                    emit_cli_audit("admin_mutation", .None, .Some(cert_id.clone()), "admin:certs:revoke", reason, "allow", "ok")?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(StatusOutput {
+                    ok: true,
+                    action: "cert.revoke",
+                    detail: cert_id,
+                }))
+            } else {
+                println_out("Revoked certificate '$cert_id'")
+            }
+        }
+        _ => fail usage_err("unknown cert subcommand: $sub (expected list, sign-csr, issue-p12, revoke, or show)")
+    }
+}
+
+priv fn cmd_upstream(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CliError } {
+    if args.positionals.len() < 2 {
+        fail usage_err("upstream requires a subcommand: list, add, remove, allow-tool, or deny-tool")
+    }
+    let sub = args.positionals[1]
+    let db_path = resolve_db_path(args.db_path)?
+    ensure_parent_dir(db_path)?
+
+    match sub {
+        "list" => {
+            check_allowed_flags(args, [])?
+            let rows = try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    let ups = match try homelab_obs_store.list_upstreams() {
+                        .Ok(v) => move v
+                        .Err(e) => fail map_store_err("list upstreams", e)
+                    }
+                    let out: Vec<UpstreamWithToolsOutput> = []
+                    for u in ups {
+                        let tools = match try homelab_obs_store.list_upstream_tools(u.id) {
+                            .Ok(tv) => move tv
+                            .Err(e) => fail map_store_err("list upstream tools", e)
+                        }
+                        out.push(UpstreamWithToolsOutput { upstream: u.clone(), tools })
+                    }
+                    move out
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(rows))
+            } else if rows.is_empty() {
+                println_out("No upstreams configured.")
+            } else {
+                println_out("ID\tTRANSPORT\tENABLED\tTIMEOUT\tTOOLS\tCOMMAND_OR_URL")
+                for row in rows {
+                    let u = row.upstream
+                    let allowed: u64 = 0
+                    for t in row.tools {
+                        if t.allowlisted { allowed += 1 }
+                    }
+                    println_out("${u.id}\t${u.transport}\t${u.enabled}\t${u.timeout_s}s\t${allowed}/${row.tools.len()}\t${u.command_or_url}")
+                }
+            }
+        }
+        "add" => {
+            check_allowed_flags(args, ["id", "command", "transport", "arg", "args-json", "description", "timeout", "max-output-bytes", "disabled"])?
+            let id = flag_req(args, "id")?
+            let command_or_url = flag_req(args, "command")?
+            let transport = flag_opt(args, "transport") ?? "stdio"
+            if transport != "stdio" && transport != "streamable_http" {
+                fail usage_err("invalid --transport '$transport' (expected stdio or streamable_http)")
+            }
+            let arg_list = flag_all(args, "arg")
+            let args_json = match flag_opt(args, "args-json") {
+                .Some(j) => {
+                    if !arg_list.is_empty() {
+                        fail usage_err("use either --arg or --args-json, not both")
+                    }
+                    move j
+                }
+                .None => std.json.encode(arg_list)
+            }
+            let description = flag_opt(args, "description") ?? ""
+            let timeout_s = flag_u64_default(args, "timeout", 20)?
+            let max_output_bytes = flag_u64_default(args, "max-output-bytes", 65_536)?
+            let enabled = !flag_bool(args, "disabled")
+
+            let rec = homelab_obs_store.UpstreamRecord {
+                id: id.clone(),
+                description,
+                transport,
+                command_or_url,
+                args_json,
+                timeout_s,
+                idle_timeout_s: 0,
+                max_output_bytes,
+                enabled,
+                updated_at: now_rfc3339(),
+            }
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    match try homelab_obs_store.upsert_upstream(rec.clone()) {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("add upstream", e)
+                    }
+                    emit_cli_audit("admin_mutation", .None, .None, "admin:upstreams:add", .Some(id.clone()), "allow", "ok")?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(rec))
+            } else {
+                println_out("Saved upstream '${rec.id}' (${rec.transport})")
+            }
+        }
+        "remove" => {
+            check_allowed_flags(args, ["id"])?
+            let id = resolve_id_arg(args, "id", 2)?
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    let removed = match try homelab_obs_store.delete_upstream(id) {
+                        .Ok(b) => b
+                        .Err(e) => fail map_store_err("remove upstream", e)
+                    }
+                    if !removed {
+                        fail cli_err("upstream not found: $id")
+                    }
+                    emit_cli_audit("admin_mutation", .None, .None, "admin:upstreams:remove", .Some(id.clone()), "allow", "ok")?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(StatusOutput { ok: true, action: "upstream.remove", detail: id }))
+            } else {
+                println_out("Removed upstream '$id'")
+            }
+        }
+        "allow-tool" => {
+            check_allowed_flags(args, ["upstream", "tool", "access-class", "description"])?
+            let upstream_id = flag_req(args, "upstream")?
+            let tool_name = flag_req(args, "tool")?
+            if (try homelab_obs_core.validate_ident(tool_name)).is_err() || tool_name.contains("__") {
+                fail usage_err("invalid --tool '$tool_name'")
+            }
+            let access_class = flag_opt(args, "access-class") ?? "read_only"
+            if access_class != "read_only" && access_class != "mutating" {
+                fail usage_err("invalid --access-class '$access_class' (expected read_only or mutating)")
+            }
+            let description = flag_opt(args, "description") ?? ""
+            let rec = homelab_obs_store.ToolRecord {
+                upstream_id: upstream_id.clone(),
+                tool_name: tool_name.clone(),
+                allowlisted: true,
+                access_class,
+                description,
+            }
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    match try homelab_obs_store.get_upstream(upstream_id) {
+                        .Ok(.Some(_)) => ()
+                        .Ok(.None) => fail cli_err("upstream not found: $upstream_id")
+                        .Err(e) => fail map_store_err("get upstream", e)
+                    }
+                    match try homelab_obs_store.upsert_tool(rec.clone()) {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("allow tool", e)
+                    }
+                    emit_cli_audit("admin_mutation", .None, .None, "admin:upstreams:allow_tool", .Some("${upstream_id}__${tool_name}"), "allow", "ok")?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(rec))
+            } else {
+                println_out("Allowlisted tool '${upstream_id}__${tool_name}' (${rec.access_class})")
+            }
+        }
+        "deny-tool" => {
+            check_allowed_flags(args, ["upstream", "tool"])?
+            let upstream_id = flag_req(args, "upstream")?
+            let tool_name = flag_req(args, "tool")?
+            if (try homelab_obs_core.validate_ident(tool_name)).is_err() || tool_name.contains("__") {
+                fail usage_err("invalid --tool '$tool_name'")
+            }
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    match try homelab_obs_store.get_upstream(upstream_id) {
+                        .Ok(.Some(_)) => ()
+                        .Ok(.None) => fail cli_err("upstream not found: $upstream_id")
+                        .Err(e) => fail map_store_err("get upstream", e)
+                    }
+                    let updated = match try homelab_obs_store.set_tool_allowlisted(upstream_id, tool_name, false) {
+                        .Ok(b) => b
+                        .Err(e) => fail map_store_err("deny tool", e)
+                    }
+                    if !updated {
+                        match try homelab_obs_store.upsert_tool(homelab_obs_store.ToolRecord {
+                            upstream_id: upstream_id.clone(),
+                            tool_name: tool_name.clone(),
+                            allowlisted: false,
+                            access_class: "read_only",
+                        }) {
+                            .Ok(_) => ()
+                            .Err(e) => fail map_store_err("deny tool", e)
+                        }
+                    }
+                    emit_cli_audit("admin_mutation", .None, .None, "admin:upstreams:deny_tool", .Some("${upstream_id}__${tool_name}"), "allow", "ok")?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(StatusOutput { ok: true, action: "upstream.deny-tool", detail: "${upstream_id}__${tool_name}" }))
+            } else {
+                println_out("Denied tool '${upstream_id}__${tool_name}'")
+            }
+        }
+        _ => fail usage_err("unknown upstream subcommand: $sub (expected list, add, remove, allow-tool, or deny-tool)")
+    }
+}
+
+priv fn cmd_module(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CliError } {
+    if args.positionals.len() < 2 {
+        fail usage_err("module requires a subcommand: list, add-resolver, add-prom, add-proxmox, add-probe, or set-tailscale")
+    }
+    let sub = args.positionals[1]
+    let db_path = resolve_db_path(args.db_path)?
+    ensure_parent_dir(db_path)?
+
+    match sub {
+        "list" => {
+            check_allowed_flags(args, [])?
+            let mods = try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    let settings = match try homelab_obs_store.get_gateway_settings() {
+                        .Ok(s) => move s
+                        .Err(e) => fail map_store_err("get gateway settings", e)
+                    }
+                    let resolvers = match try homelab_obs_store.list_resolvers() {
+                        .Ok(v) => move v
+                        .Err(e) => fail map_store_err("list resolvers", e)
+                    }
+                    let prometheus = match try homelab_obs_store.list_prometheus() {
+                        .Ok(v) => move v
+                        .Err(e) => fail map_store_err("list prometheus", e)
+                    }
+                    let proxmox = match try homelab_obs_store.list_proxmox() {
+                        .Ok(v) => move v
+                        .Err(e) => fail map_store_err("list proxmox", e)
+                    }
+                    let probes = match try homelab_obs_store.list_probes() {
+                        .Ok(v) => move v
+                        .Err(e) => fail map_store_err("list probes", e)
+                    }
+                    ModulesOutput {
+                        tailscale_enabled: settings.tailscale_enabled,
+                        resolvers,
+                        prometheus,
+                        proxmox,
+                        probes,
+                    }
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(mods))
+            } else {
+                println_out("tailscale_enabled: ${mods.tailscale_enabled}")
+                println_out("resolvers (${mods.resolvers.len()}):")
+                for r in mods.resolvers {
+                    println_out("  ${r.name}\t${r.ip}")
+                }
+                println_out("prometheus (${mods.prometheus.len()}):")
+                for p in mods.prometheus {
+                    println_out("  ${p.name}\t${p.ssh_target}\t${p.url}")
+                }
+                println_out("proxmox (${mods.proxmox.len()}):")
+                for p in mods.proxmox {
+                    println_out("  ${p.name}\t${p.ssh_target}")
+                }
+                println_out("probes (${mods.probes.len()}):")
+                for pr in mods.probes {
+                    println_out("  ${pr.name}\t${pr.ssh_target}\t${pr.command}")
+                }
+            }
+        }
+        "add-resolver" => {
+            check_allowed_flags(args, ["name", "ip"])?
+            let r = homelab_obs_core.ResolverConfig {
+                name: flag_req(args, "name")?,
+                ip: flag_req(args, "ip")?,
+            }
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    match try homelab_obs_store.upsert_resolver(r.clone()) {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("add resolver", e)
+                    }
+                    emit_cli_audit("admin_mutation", .None, .None, "admin:modules:add_resolver", .Some(r.name.clone()), "allow", "ok")?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json { println_out(std.json.encode(r)) } else { println_out("Saved resolver '${r.name}' (${r.ip})") }
+        }
+        "remove-resolver" => {
+            check_allowed_flags(args, ["name"])?
+            let name = resolve_id_arg(args, "name", 2)?
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    let ok = match try homelab_obs_store.delete_resolver(name) {
+                        .Ok(b) => b
+                        .Err(e) => fail map_store_err("remove resolver", e)
+                    }
+                    if !ok { fail cli_err("resolver not found: $name") }
+                    emit_cli_audit("admin_mutation", .None, .None, "admin:modules:remove_resolver", .Some(name.clone()), "allow", "ok")?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json { println_out(std.json.encode(StatusOutput { ok: true, action: "module.remove-resolver", detail: name })) } else { println_out("Removed resolver '$name'") }
+        }
+        "add-prom" => {
+            check_allowed_flags(args, ["name", "ssh-target", "url"])?
+            let p = homelab_obs_core.PrometheusConfig {
+                name: flag_req(args, "name")?,
+                ssh_target: flag_req(args, "ssh-target")?,
+                url: flag_opt(args, "url") ?? "http://127.0.0.1:9090",
+            }
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    match try homelab_obs_store.upsert_prometheus(p.clone()) {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("add prometheus", e)
+                    }
+                    emit_cli_audit("admin_mutation", .None, .None, "admin:modules:add_prom", .Some(p.name.clone()), "allow", "ok")?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json { println_out(std.json.encode(p)) } else { println_out("Saved prometheus instance '${p.name}' (${p.ssh_target} -> ${p.url})") }
+        }
+        "remove-prom" => {
+            check_allowed_flags(args, ["name"])?
+            let name = resolve_id_arg(args, "name", 2)?
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    let ok = match try homelab_obs_store.delete_prometheus(name) {
+                        .Ok(b) => b
+                        .Err(e) => fail map_store_err("remove prometheus", e)
+                    }
+                    if !ok { fail cli_err("prometheus instance not found: $name") }
+                    emit_cli_audit("admin_mutation", .None, .None, "admin:modules:remove_prom", .Some(name.clone()), "allow", "ok")?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json { println_out(std.json.encode(StatusOutput { ok: true, action: "module.remove-prom", detail: name })) } else { println_out("Removed prometheus instance '$name'") }
+        }
+        "add-proxmox" => {
+            check_allowed_flags(args, ["name", "ssh-target"])?
+            let p = homelab_obs_core.ProxmoxConfig {
+                name: flag_req(args, "name")?,
+                ssh_target: flag_req(args, "ssh-target")?,
+            }
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    match try homelab_obs_store.upsert_proxmox(p.clone()) {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("add proxmox", e)
+                    }
+                    emit_cli_audit("admin_mutation", .None, .None, "admin:modules:add_proxmox", .Some(p.name.clone()), "allow", "ok")?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json { println_out(std.json.encode(p)) } else { println_out("Saved proxmox node '${p.name}' (${p.ssh_target})") }
+        }
+        "remove-proxmox" => {
+            check_allowed_flags(args, ["name"])?
+            let name = resolve_id_arg(args, "name", 2)?
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    let ok = match try homelab_obs_store.delete_proxmox(name) {
+                        .Ok(b) => b
+                        .Err(e) => fail map_store_err("remove proxmox", e)
+                    }
+                    if !ok { fail cli_err("proxmox node not found: $name") }
+                    emit_cli_audit("admin_mutation", .None, .None, "admin:modules:remove_proxmox", .Some(name.clone()), "allow", "ok")?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json { println_out(std.json.encode(StatusOutput { ok: true, action: "module.remove-proxmox", detail: name })) } else { println_out("Removed proxmox node '$name'") }
+        }
+        "add-probe" => {
+            check_allowed_flags(args, ["name", "ssh-target", "command", "description", "expect-contains"])?
+            let pr = homelab_obs_core.NamedProbeConfig {
+                name: flag_req(args, "name")?,
+                description: flag_opt(args, "description") ?? "",
+                ssh_target: flag_req(args, "ssh-target")?,
+                command: flag_req(args, "command")?,
+                expect_contains: flag_opt(args, "expect-contains"),
+            }
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    match try homelab_obs_store.upsert_probe(pr.clone()) {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("add probe", e)
+                    }
+                    emit_cli_audit("admin_mutation", .None, .None, "admin:modules:add_probe", .Some(pr.name.clone()), "allow", "ok")?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json { println_out(std.json.encode(pr)) } else { println_out("Saved probe '${pr.name}' (${pr.ssh_target})") }
+        }
+        "remove-probe" => {
+            check_allowed_flags(args, ["name"])?
+            let name = resolve_id_arg(args, "name", 2)?
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    let ok = match try homelab_obs_store.delete_probe(name) {
+                        .Ok(b) => b
+                        .Err(e) => fail map_store_err("remove probe", e)
+                    }
+                    if !ok { fail cli_err("probe not found: $name") }
+                    emit_cli_audit("admin_mutation", .None, .None, "admin:modules:remove_probe", .Some(name.clone()), "allow", "ok")?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json { println_out(std.json.encode(StatusOutput { ok: true, action: "module.remove-probe", detail: name })) } else { println_out("Removed probe '$name'") }
+        }
+        "set-tailscale" => {
+            check_allowed_flags(args, ["enabled", "enable", "disable"])?
+            let enabled = if flag_bool(args, "enable") {
+                true
+            } else if flag_bool(args, "disable") {
+                false
+            } else {
+                let raw = flag_req(args, "enabled")?
+                parse_bool_str(raw, "enabled")?
+            }
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    let cur = match try homelab_obs_store.get_gateway_settings() {
+                        .Ok(s) => move s
+                        .Err(e) => fail map_store_err("get gateway settings", e)
+                    }
+                    let upd = homelab_obs_store.GatewaySettings {
+                        id: cur.id,
+                        server_name: cur.server_name,
+                        max_output_bytes: cur.max_output_bytes,
+                        tailscale_enabled: enabled,
+                        allow_command_mutations: cur.allow_command_mutations,
+                        audit_max_rows: cur.audit_max_rows,
+                        audit_next_seq: cur.audit_next_seq,
+                    }
+                    match try homelab_obs_store.upsert_gateway_settings(upd) {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("set tailscale", e)
+                    }
+                    emit_cli_audit("admin_mutation", .None, .None, "admin:modules:set_tailscale", .Some("$enabled"), "allow", "ok")?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(StatusOutput { ok: true, action: "module.set-tailscale", detail: "$enabled" }))
+            } else {
+                println_out("Set tailscale_enabled=$enabled")
+            }
+        }
+        _ => fail usage_err("unknown module subcommand: $sub")
+    }
+}
+
+priv fn cmd_role(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CliError } {
+    if args.positionals.len() < 2 {
+        fail usage_err("role requires a subcommand: list, create, delete, grant, deny, assign, or unassign")
+    }
+    let sub = args.positionals[1]
+    let db_path = resolve_db_path(args.db_path)?
+    ensure_parent_dir(db_path)?
+
+    match sub {
+        "list" => {
+            check_allowed_flags(args, [])?
+            let rows = try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    let roles = match try homelab_obs_store.list_roles() {
+                        .Ok(v) => move v
+                        .Err(e) => fail map_store_err("list roles", e)
+                    }
+                    let out: Vec<RoleWithPoliciesOutput> = []
+                    for r in roles {
+                        let pols = match try homelab_obs_store.list_role_policies(r.id) {
+                            .Ok(pv) => move pv
+                            .Err(e) => fail map_store_err("list role policies", e)
+                        }
+                        out.push(RoleWithPoliciesOutput { role: r.clone(), policies: move pols })
+                    }
+                    move out
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(rows))
+            } else if rows.is_empty() {
+                println_out("No roles configured.")
+            } else {
+                for row in rows {
+                    let r = row.role
+                    println_out("role ${r.id} (read_only=${r.require_read_only}, rules=${row.policies.len()}) ${r.description}")
+                    for p in row.policies {
+                        let t_suffix = match p.allowed_targets_json {
+                            .Some(tj) => " targets=$tj"
+                            .None => ""
+                        }
+                        println_out("  [${p.id}] ${p.effect} ${p.action}${t_suffix}")
+                    }
+                }
+            }
+        }
+        "create" => {
+            check_allowed_flags(args, ["id", "description", "max-output-bytes", "max-timeout", "allow-mutating", "require-read-only"])?
+            let id = flag_req(args, "id")?
+            let description = flag_opt(args, "description") ?? ""
+            let max_output_bytes = flag_u64_opt(args, "max-output-bytes")?
+            let max_timeout_s = flag_u64_opt(args, "max-timeout")?
+            let require_read_only = if flag_bool(args, "allow-mutating") {
+                false
+            } else {
+                match flag_opt(args, "require-read-only") {
+                    .Some(raw) => parse_bool_str(raw, "require-read-only")?
+                    .None => true
+                }
+            }
+
+            let core_role = homelab_obs_core.Role {
+                id: id.clone(),
+                description: description.clone(),
+                limits: homelab_obs_core.RoleLimits {
+                    max_output_bytes,
+                    max_timeout_s,
+                    require_read_only,
+                },
+            }
+            match try homelab_obs_core.validate_iam_role(core_role) {
+                .Ok(_) => ()
+                .Err(e) => fail usage_err("invalid role definition: $e")
+            }
+
+            let rec = homelab_obs_store.RoleRecord {
+                id: id.clone(),
+                description,
+                max_output_bytes,
+                max_timeout_s,
+                require_read_only,
+            }
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    match try homelab_obs_store.upsert_role(rec.clone()) {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("create role", e)
+                    }
+                    emit_cli_audit("admin_mutation", .None, .None, "admin:roles:create", .Some(id.clone()), "allow", "ok")?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(rec))
+            } else {
+                println_out("Saved role '${rec.id}' (require_read_only=${rec.require_read_only})")
+            }
+        }
+        "delete" => {
+            check_allowed_flags(args, ["id"])?
+            let id = resolve_id_arg(args, "id", 2)?
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    delete_role_in_db(id.clone())?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(StatusOutput { ok: true, action: "role.delete", detail: id }))
+            } else {
+                println_out("Deleted role '$id'")
+            }
+        }
+        "grant" | "deny" => {
+            check_allowed_flags(args, ["role", "action", "id", "targets"])?
+            let role_id = flag_req(args, "role")?
+            let action = flag_req(args, "action")?
+            let rule_id_opt = flag_opt(args, "id")
+            let targets_opt = flag_opt(args, "targets")
+            let effect = if sub == "deny" { "deny" } else { "allow" }
+            let rec = try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    add_role_policy_in_db(role_id, effect, action, rule_id_opt, targets_opt)?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(rec))
+            } else {
+                println_out("Added ${rec.effect} rule '${rec.id}' on role '${rec.role_id}': ${rec.action}")
+            }
+        }
+        "assign" => {
+            check_allowed_flags(args, ["principal", "role"])?
+            let principal_id = flag_req(args, "principal")?
+            let role_id = flag_req(args, "role")?
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    assign_role_in_db(principal_id.clone(), role_id.clone())?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(StatusOutput { ok: true, action: "role.assign", detail: "$principal_id:$role_id" }))
+            } else {
+                println_out("Assigned role '$role_id' to principal '$principal_id'")
+            }
+        }
+        "unassign" => {
+            check_allowed_flags(args, ["principal", "role"])?
+            let principal_id = flag_req(args, "principal")?
+            let role_id = flag_req(args, "role")?
+            try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    unassign_role_in_db(principal_id.clone(), role_id.clone())?
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(StatusOutput { ok: true, action: "role.unassign", detail: "$principal_id:$role_id" }))
+            } else {
+                println_out("Unassigned role '$role_id' from principal '$principal_id'")
+            }
+        }
+        _ => fail usage_err("unknown role subcommand: $sub (expected list, create, delete, grant, deny, assign, or unassign)")
+    }
+}
+
+priv fn cmd_iam(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CliError } {
+    if args.positionals.len() < 2 {
+        fail usage_err("iam requires a subcommand: evaluate")
+    }
+    let sub = args.positionals[1]
+    if sub != "evaluate" {
+        fail usage_err("unknown iam subcommand: $sub (expected evaluate)")
+    }
+    check_allowed_flags(args, ["principal", "action", "plane", "target", "mutating"])?
+    let principal_id = flag_req(args, "principal")?
+    let action = flag_req(args, "action")?
+    let plane_opt = flag_opt(args, "plane")
+    let target_opt = flag_opt(args, "target")
+    let mutating = flag_bool(args, "mutating")
+
+    let db_path = resolve_db_path(args.db_path)?
+    ensure_parent_dir(db_path)?
+    let out = try {
+        provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+            match try homelab_obs_store.init_schema() {
+                .Ok(_) => ()
+                .Err(e) => fail map_store_err("init schema", e)
+            }
+            evaluate_iam_in_db(principal_id, action, plane_opt, target_opt, mutating)?
+        }
+    } catch {
+        CliError { message, exit_code } => fail CliError { message, exit_code }
+        e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+    }
+
+    if args.json {
+        println_out(std.json.encode(out))
+    } else if out.decision == "allow" {
+        let mb = out.max_output_bytes ?? 0u64
+        let mt = out.max_timeout_s ?? 0u64
+        println_out("ALLOW principal=${out.principal_id} plane=${out.plane} action=${out.action} max_output_bytes=$mb max_timeout_s=${mt}s")
+    } else {
+        let reason = out.deny_reason ?? "unknown"
+        let rid = out.rule_id ?? "none"
+        println_out("DENY principal=${out.principal_id} plane=${out.plane} action=${out.action} reason=$reason rule_id=$rid")
+    }
+}
+
+priv fn cmd_audit(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CliError } {
+    if args.positionals.len() < 2 {
+        fail usage_err("audit requires a subcommand: list")
+    }
+    let sub = args.positionals[1]
+    if sub != "list" {
+        fail usage_err("unknown audit subcommand: $sub (expected list)")
+    }
+    check_allowed_flags(args, ["limit", "before-seq", "type", "outcome", "principal"])?
+    let filter = homelab_obs_store.AuditFilter {
+        before_seq: flag_u64_opt(args, "before-seq")?,
+        limit: flag_u64_default(args, "limit", 50)?,
+        event_type: flag_opt(args, "type"),
+        outcome: flag_opt(args, "outcome"),
+        principal_id: flag_opt(args, "principal"),
+    }
+    let db_path = resolve_db_path(args.db_path)?
+    ensure_parent_dir(db_path)?
+    let events = try {
+        provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+            match try homelab_obs_store.init_schema() {
+                .Ok(_) => ()
+                .Err(e) => fail map_store_err("init schema", e)
+            }
+            match try homelab_obs_store.list_audit_events(filter) {
+                .Ok(v) => move v
+                .Err(e) => fail map_store_err("list audit events", e)
+            }
+        }
+    } catch {
+        CliError { message, exit_code } => fail CliError { message, exit_code }
+        e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+    }
+    if args.json {
+        println_out(std.json.encode(events))
+    } else if events.is_empty() {
+        println_out("No audit events found.")
+    } else {
+        println_out("SEQ\tTS\tPLANE\tTYPE\tPRINCIPAL\tACTION\tDECISION\tOUTCOME")
+        for ev in events {
+            let pid = ev.principal_id ?? "-"
+            println_out("${ev.seq}\t${ev.ts}\t${ev.plane}\t${ev.event_type}\t${pid}\t${ev.action}\t${ev.decision}\t${ev.outcome}")
+        }
+    }
+}
+
+priv fn cmd_backup(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CliError } {
+    check_allowed_flags(args, ["out"])?
+    let out_path = flag_req(args, "out")?
+    validate_output_path(out_path, "backup output")?
+    let db_path = resolve_db_path(args.db_path)?
+    ensure_parent_dir(db_path)?
+    ensure_parent_dir(out_path)?
+
+    let status = try {
+        provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+            match try homelab_obs_store.init_schema() {
+                .Ok(_) => ()
+                .Err(e) => fail map_store_err("init schema", e)
+            }
+            match try homelab_obs_store.checkpoint_and_backup(out_path) {
+                .Ok(st) => move st
+                .Err(e) => fail map_store_err("backup", e)
+            }
+        }
+    } catch {
+        CliError { message, exit_code } => fail CliError { message, exit_code }
+        e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+    }
+
+    let res = BackupOutput {
+        ok: true,
+        db_path,
+        out_path: out_path.clone(),
+        busy: status.busy,
+        log_frames: status.log,
+        checkpointed_frames: status.checkpointed,
+    }
+    if args.json {
+        println_out(std.json.encode(res))
+    } else {
+        println_out("Backup written (0600) to $out_path (checkpointed=${status.checkpointed}/${status.log})")
+    }
+}
+
+// --- Top-Level CLI Dispatcher ---
+
+pub fn dispatch_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        let args = parse_cli_args(raw_args)?
+
+        if args.version && args.positionals.is_empty() {
+            return cmd_version(args.json)
+        }
+
+        if args.help {
+            if args.positionals.is_empty() {
+                println_out(root_help_text())
+                return 0
+            }
+            let grp = args.positionals[0]
+            match group_help_text(grp) {
+                .Some(txt) => {
+                    println_out(txt)
+                    return 0
+                }
+                .None => {
+                    println_out(root_help_text())
+                    return 0
+                }
+            }
+        }
+
+        if args.positionals.is_empty() {
+            println_out(root_help_text())
+            return 0
+        }
+
+        let cmd = args.positionals[0]
+        match cmd {
+            "version" => {
+                check_allowed_flags(args, [])?
+                return cmd_version(args.json)
+            }
+            "help" => {
+                if args.positionals.len() >= 2 {
+                    match group_help_text(args.positionals[1]) {
+                        .Some(txt) => println_out(txt)
+                        .None => fail usage_err("unknown command '${args.positionals[1]}' (run 'homelab-mcp --help')")
+                    }
+                } else {
+                    println_out(root_help_text())
+                }
+                return 0
+            }
+            "stdio" => {
+                check_allowed_flags(args, ["config"])?
+                let cfg_path = flag_opt(args, "config")
+                return run_stdio_server(cfg_path)
+            }
+            "connect" => return cmd_connect(args)?
+            "serve" => {
+                std.sys.Stdio.eprintln("serve subcommand is wired in the gateway integration commit")
+                return 2
+            }
+            "bootstrap" => {
+                cmd_bootstrap(args)?
+                return 0
+            }
+            "break-glass" => {
+                cmd_break_glass(args)?
+                return 0
+            }
+            "config" => {
+                cmd_config(args)?
+                return 0
+            }
+            "ca" => {
+                cmd_ca(args)?
+                return 0
+            }
+            "client" => {
+                cmd_client(args)?
+                return 0
+            }
+            "cert" => {
+                cmd_cert(args)?
+                return 0
+            }
+            "upstream" => {
+                cmd_upstream(args)?
+                return 0
+            }
+            "module" => {
+                cmd_module(args)?
+                return 0
+            }
+            "role" => {
+                cmd_role(args)?
+                return 0
+            }
+            "iam" => {
+                cmd_iam(args)?
+                return 0
+            }
+            "audit" => {
+                cmd_audit(args)?
+                return 0
+            }
+            "backup" => {
+                cmd_backup(args)?
+                return 0
+            }
+            _ => fail usage_err("unknown command '$cmd' (run 'homelab-mcp --help')")
+        }
+    } catch {
+        CliError { message, exit_code } => {
+            std.sys.Stdio.eprintln("homelab-mcp: $message")
+            exit_code
+        }
+    }
+}

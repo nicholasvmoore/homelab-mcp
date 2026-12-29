@@ -1,0 +1,48 @@
+[Unit]
+Description=homelab-mcp read-only observability MCP gateway
+Documentation=https://github.com/moorenix/homelab-mcp
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=homelab-mcp
+Group=homelab-mcp
+StateDirectory=homelab-mcp
+StateDirectoryMode=0700
+RuntimeDirectory=homelab-mcp
+RuntimeDirectoryMode=0700
+ConfigurationDirectory=homelab-mcp
+ConfigurationDirectoryMode=0750
+EnvironmentFile=-/etc/homelab-mcp/gateway.env
+ExecStart=/usr/local/bin/homelab-mcp serve --db /var/lib/homelab-mcp/gateway.db --listen 127.0.0.1:8080
+Restart=on-failure
+RestartSec=5s
+KillMode=control-group
+TimeoutStopSec=15
+
+# Sandboxing and privilege reduction
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -216,10 +216,13 @@ layer UpstreamRunner.Live: homelab_obs_core.UpstreamRunner needs { std.sys.Proce
     }
 }
 
-priv fn load_config() -> homelab_obs_core.ObsConfig needs { std.sys.Env, std.sys.Fs } fails { homelab_obs_core.ProbeError } {
-    let path = match std.sys.Env.var("HOMELAB_OBS_CONFIG") {
-        .Some(p) => move p
-        .None => fail homelab_obs_core.ProbeError { message: "HOMELAB_OBS_CONFIG env var is required" }
+priv fn load_config(config_path: Option<str>) -> homelab_obs_core.ObsConfig needs { std.sys.Env, std.sys.Fs } fails { homelab_obs_core.ProbeError } {
+    let path = match config_path {
+        .Some(p) => p.clone()
+        .None => match std.sys.Env.var("HOMELAB_OBS_CONFIG") {
+            .Some(p) => move p
+            .None => fail homelab_obs_core.ProbeError { message: "HOMELAB_OBS_CONFIG env var is required" }
+        }
     }
     let raw = try {
         std.sys.Fs.read_text(path)?
@@ -237,9 +240,9 @@ priv fn load_config() -> homelab_obs_core.ObsConfig needs { std.sys.Env, std.sys
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs } {
+pub fn run_stdio_server(config_path: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs } {
     try {
-        let obs_cfg = load_config()?
+        let obs_cfg = load_config(config_path)?
         let catalog = homelab_obs_core.build_catalog(obs_cfg)?
         let cfg = mcp.Session.Config.new(obs_cfg.server_name.clone(), "0.2.0")
         cfg.max_message_bytes = 262_144
@@ -264,4 +267,27 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
         mcp.Error { message, .. } => { std.sys.Stdio.eprintln("homelab-obs-mcp: $message"); 1 }
         mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("homelab-obs-mcp: $message"); 1 }
     }
+}
+
+priv fn collect_cli_args() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    loop {
+        match std.sys.Env.arg(i) {
+            .Some(a) => {
+                out.push(move a)
+                i += 1
+            }
+            .None => break
+        }
+    }
+    move out
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let args = collect_cli_args()
+    if args.is_empty() {
+        return run_stdio_server(.None)
+    }
+    dispatch_cli(args)
 }
