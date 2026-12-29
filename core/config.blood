@@ -83,16 +83,102 @@ pub fn validate_ident(s: str) -> () fails { ConfigError } {
     }
 }
 
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_valid_ipv4(s: str) -> bool {
+    let n = s.len()
+    if n < 7 || n > 15 { return false }
+    let i: u64 = 0
+    let octets: u64 = 0
+    while i < n {
+        let digits: u64 = 0
+        let val: u64 = 0
+        let first_zero = false
+        while i < n && s.byte(i) != '.' {
+            let b = s.byte(i)
+            if b < '0' || b > '9' { return false }
+            if digits == 0 && b == '0' {
+                first_zero = true
+            } else if first_zero {
+                // Reject ambiguous leading zeros (e.g. "01", "00").
+                return false
+            }
+            digits += 1
+            if digits > 3 { return false }
+            val = val * 10 + (b - '0').to_u64()
+            i += 1
+        }
+        if digits == 0 || val > 255 { return false }
+        octets += 1
+        if i < n {
+            // Must be '.' followed by at least one more byte and fewer than 4 octets so far.
+            if octets >= 4 || i + 1 >= n { return false }
+            i += 1
+        }
+    }
+    octets == 4
+}
+
+priv fn parse_ipv6_side(part: str, allow_trailing_ipv4: bool) -> Option<u64> {
+    let n = part.len()
+    if n == 0 { return .Some(0) }
+    if part.byte(0) == ':' || part.byte(n - 1) == ':' { return .None }
+    let pos: u64 = 0
+    let groups: u64 = 0
+    while pos < n {
+        let seg_end = pos
+        let has_dot = false
+        while seg_end < n && part.byte(seg_end) != ':' {
+            if part.byte(seg_end) == '.' { has_dot = true }
+            seg_end += 1
+        }
+        let seg_len = seg_end - pos
+        if seg_len == 0 { return .None }
+        if has_dot {
+            if !allow_trailing_ipv4 || seg_end != n { return .None }
+            if !is_valid_ipv4(part[pos..n]) { return .None }
+            groups += 2
+            break
+        }
+        if seg_len > 4 { return .None }
+        for j in pos..seg_end {
+            if !is_hex_digit(part.byte(j)) { return .None }
+        }
+        groups += 1
+        if seg_end == n { break }
+        pos = seg_end + 1
+    }
+    .Some(groups)
+}
+
+priv fn is_valid_ipv6(s: str) -> bool {
+    let n = s.len()
+    if n < 2 || n > 45 { return false }
+    if !s.contains(":") { return false }
+    match try s.find("::") {
+        .Ok(dcolon) => {
+            let right_start = dcolon + 2
+            let left = s[0..dcolon]
+            let right = s[right_start..n]
+            if right.contains("::") { return false }
+            let .Some(lg) = parse_ipv6_side(left, false) else { return false }
+            let .Some(rg) = parse_ipv6_side(right, true) else { return false }
+            lg + rg <= 7
+        }
+        .Err(_) => {
+            match parse_ipv6_side(s, true) {
+                .Some(total) => total == 8
+                .None => false
+            }
+        }
+    }
+}
+
 pub fn validate_ip_literal(s: str) -> () fails { ConfigError } {
-    if s.is_empty() || s.len() > 45 { fail .InvalidIp }
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        let ok = (b >= '0' && b <= '9')
-            || (b >= 'a' && b <= 'f')
-            || (b >= 'A' && b <= 'F')
-            || b == '.'
-            || b == ':'
-        if !ok { fail .InvalidIp }
+    if !is_valid_ipv4(s) && !is_valid_ipv6(s) {
+        fail .InvalidIp
     }
 }
 
