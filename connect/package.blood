@@ -1,0 +1,11 @@
+Package {
+    name: "homelab_obs_connect"
+    caps: [.Stdio, .Process, .Fs, .Env]
+    deps: [
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}
