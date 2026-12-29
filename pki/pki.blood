@@ -857,7 +857,10 @@ pub fn cert_not_expired_now(der_b64: str) -> bool needs { std.sys.Process, std.s
     if out.timed_out {
         fail PkiError { message: "openssl x509 -checkend timed out" }
     }
-    out.status == 0
+    match out.status {
+        .Code { code: 0 } => true
+        _ => false
+    }
 }
 
 

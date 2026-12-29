@@ -452,8 +452,8 @@ pub fn client_rate_limit_key(req: http.Request, username: str) -> str {
     // Use the last entry (not the attacker-controlled first) for throttling.
     let ip = match req.header("X-Forwarded-For") {
         .Some(xff) => {
-            let mut start = 0u64
-            let mut i = 0u64
+            let start = 0u64
+            let i = 0u64
             while i < xff.len() {
                 if xff[i..].starts_with(",") {
                     start = i + 1

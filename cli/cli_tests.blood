@@ -348,7 +348,11 @@ test "cli: dispatch_cli exit codes for serve, version, help, and unknown command
         std.sys.SystemFs,
         std.sys.Clock.Fixed,
         std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Signals.Live,
     } {
+        // serve now requires --config; missing config returns usage error (2).
         assert dispatch_cli(["serve"]) == 2
         assert dispatch_cli(["version", "--json"]) == 0
         assert dispatch_cli(["--help"]) == 0
