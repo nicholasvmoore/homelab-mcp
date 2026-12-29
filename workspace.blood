@@ -1,4 +1,7 @@
 Workspace {
     toolchain: "0.0.24"
-    members: ["core", "cli", "ui", "pki", "connect"]
+    members: ["core", "store", "cli", "ui", "pki", "connect"]
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+    ]
 }
