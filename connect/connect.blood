@@ -192,6 +192,7 @@ pub fn post_mcp_mtls(
     let cmd = std.sys.command(CURL_BIN)
     let args: [str] = [
         "-fsS",
+        "--globoff",
         "--proto",
         "=https",
         "--tlsv1.2",

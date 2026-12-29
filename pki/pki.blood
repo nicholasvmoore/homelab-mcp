@@ -41,6 +41,7 @@ pub struct SignedCertResult {
 
 priv const OPENSSL_BIN: str = "/usr/bin/openssl"
 priv const CHMOD_BIN: str = "/usr/bin/chmod"
+priv const INSTALL_BIN: str = "/usr/bin/install"
 priv const OPENSSL_TIMEOUT_NS: u64 = 30_000_000_000
 priv const MAX_PEM_BYTES: u64 = 262_144
 priv const DIR_MODE_0700: u32 = 448u32
@@ -208,8 +209,20 @@ priv fn normalize_serial_hex(raw: str, uppercase_even: bool) -> str fails { PkiE
     if hex.is_empty() || hex.len() > 64 {
         fail PkiError { message: "certificate serial hex must be 1..=64 hex characters" }
     }
-    if uppercase_even && (hex.len() % 2 == 1) {
-        "0$hex"
+    if uppercase_even {
+        let first_nz: u64 = 0
+        while first_nz < hex.len() && hex.byte(first_nz) == '0' {
+            first_nz += 1
+        }
+        if first_nz == hex.len() {
+            return "00"
+        }
+        let stripped = hex[first_nz..hex.len()].clone()
+        if stripped.len() % 2 == 1 {
+            "0$stripped"
+        } else {
+            move stripped
+        }
     } else {
         move hex
     }
@@ -718,10 +731,20 @@ pub fn init_local_ca(
         ],
     )?
 
-    let key_bytes = read_file_bytes(tmp_key)?
+    let _ = run_cmd(
+        INSTALL_BIN,
+        ["-m", "0600", "-T", "--", tmp_key, key_out_path.clone()],
+    )?
+    let key_st = try {
+        std.sys.Fs.stat(key_out_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail PkiError { message: "failed to stat installed CA key $key_out_path: $kind" }
+    }
+    if key_st.kind != .File || key_st.mode == 0u16 || (key_st.mode & 63u16) != 0u16 {
+        fail PkiError { message: "installed CA key $key_out_path failed 0600 permission check" }
+    }
+
     let cert_bytes = read_file_bytes(tmp_cert)?
-    write_file_bytes(key_out_path, key_bytes)?
-    chmod_0600(key_out_path)?
     write_file_bytes(cert_out_path, cert_bytes)?
 
     inspect_ca_cert_file(cert_out_path)?
@@ -919,11 +942,23 @@ pub fn generate_crl_pem(
     validate_path(ca_key_path, "CA key")?
 
     let index_buf = std.bytes.Bytes.new()
+    let seen: Vec<str> = []
     for i in 0..revoked_serials_hex.len() {
         let serial = normalize_serial_hex(revoked_serials_hex[i], true)?
+        let dup = false
+        for j in 0..seen.len() {
+            if seen[j] == serial {
+                dup = true
+                break
+            }
+        }
+        if dup {
+            continue
+        }
         index_buf.push_str("R\t991231235959Z\t260101000000Z\t")
         index_buf.push_str(serial)
         index_buf.push_str("\tunknown\t/CN=revoked\n")
+        seen.push(move serial)
     }
     let index_text = index_buf.to_str() ?? ""
 

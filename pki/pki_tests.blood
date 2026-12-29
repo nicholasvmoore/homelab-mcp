@@ -216,6 +216,23 @@ test "generate_crl_pem emits valid X509 CRL with revoked serials" {
         assert crl_text.contains("0123456789ABCDEF")
         assert crl_text.contains("DEADBEEF")
 
+        // Duplicate serials (including case and 0x-prefix variants) are deduplicated cleanly.
+        let dup_serials: Vec<str> = [
+            "0123456789abcdef",
+            "0x0123456789ABCDEF",
+            "deadbeef",
+            "DEADBEEF",
+            "0x00deadbeef",
+        ]
+        let dup_crl = generate_crl_pem(ca_cert, ca_key, dup_serials)?
+        assert dup_crl.contains("-----BEGIN X509 CRL-----")
+        assert dup_crl.contains("-----END X509 CRL-----")
+        let dup_file = td.join("dup.crl.pem")?
+        std.sys.write_text(dup_file, dup_crl)?
+        let dup_text = run_test_openssl(["crl", "-in", dup_file, "-text", "-noout"])?
+        assert dup_text.contains("0123456789ABCDEF")
+        assert dup_text.contains("DEADBEEF")
+
     }
 }
 
