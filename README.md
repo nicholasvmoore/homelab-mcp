@@ -38,6 +38,7 @@ A modular, strictly **read-only** Model Context Protocol (MCP) server for homela
 
 - **Add custom read-only checks:** Add entries to `"probes"` in `config.json`—no recompile needed.
 - **Add a new service module:** Add a new config struct in `core/config.blood`, a handler + schema in `core/handlers.blood`, a `ProbeRunner` method, and deterministic tests in `core/proofs_tests.blood`.
+- **Run full QA checks:** Run `./qa/run.sh` for static security checks, multi-seed Blood property tests, and end-to-end stdio binary tests. See [qa/README.md](qa/README.md) for flags and instructions on adding new suites.
 
 ## License
 
