@@ -487,6 +487,15 @@ priv fn redact_header_line(move s: str, header_lower: str) -> (str, bool) {
                     if b == '\r' || b == '\n' || b == '"' || b == '\'' || b == '}' {
                         break
                     }
+                    if b == '\\' {
+                        if end_pos + 1 < n {
+                            // Consume escape pair so wire-escaped sequences like \" or \\
+                            // are not split, which would corrupt adjacent JSON structure.
+                            end_pos += 2
+                            continue
+                        }
+                        break
+                    }
                     end_pos += 1
                 }
                 if end_pos == cur {
