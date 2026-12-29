@@ -1,0 +1,961 @@
+namespace homelab_obs_gateway
+
+priv fn minimal_upstream_env() -> Vec<str> {
+    [
+        "PATH=/usr/local/bin:/usr/bin:/bin",
+        "LANG=C.UTF-8",
+        "LC_ALL=C.UTF-8",
+        "NO_COLOR=1",
+    ]
+}
+
+priv fn run_cmd_bounded(
+    prog: str,
+    args: [str],
+    stdin_data: Option<str>,
+    env: Option<Vec<str>>,
+    timeout_ns: u64,
+    max_bytes: u64,
+) -> str needs { std.sys.Process } fails { homelab_obs_core.ProbeError } {
+    let cmd = std.sys.command(prog)
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    cmd.timeout_ns = timeout_ns
+    cmd.env = env.clone()
+
+    let stdin_mode = match stdin_data {
+        .Some(_) => std.sys.StdinMode.Pipe
+        .None => std.sys.StdinMode.Null
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: stdin_mode,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+
+    let (ok_exit, captured) = try {
+        let c = std.sys.spawn_io(cmd, opts)?
+        match stdin_data {
+            .Some(data) => {
+                let payload = std.bytes.of_str(data)
+                match try c.write_all(payload.view_of()) {
+                    .Ok(_) => c.close_stdin()
+                    .Err(e) => {
+                        std.sys.IoChild.abort(move c)
+                        fail e
+                    }
+                }
+            }
+            .None => ()
+        }
+        let buf = std.bytes.Bytes.new()
+        let read_err: Option<std.sys.IoKind> = .None
+        let saw_eof = false
+        while buf.len() < max_bytes {
+            match try c.read_stdout_some(mut buf) {
+                .Ok(0) => {
+                    saw_eof = true
+                    break
+                }
+                .Ok(_) => ()
+                .Err(std.sys.IoError { kind, .. }) => {
+                    read_err = .Some(kind)
+                    break
+                }
+            }
+        }
+        if read_err is .Some(kind) {
+            std.sys.IoChild.abort(move c)
+            fail std.sys.IoError { kind, path: "" }
+        }
+        if buf.len() > max_bytes {
+            buf.truncate(max_bytes)
+        }
+        let ok = if saw_eof {
+            match std.sys.IoChild.wait(move c)? {
+                .Code { code: 0 } => true
+                _ => false
+            }
+        } else {
+            std.sys.IoChild.abort(move c)
+            true
+        }
+        (ok, move buf)
+    } catch {
+        std.sys.IoError { kind, .. } => fail homelab_obs_core.ProbeError { message: "subprocess io error: $kind" }
+    }
+
+    if ok_exit {
+        let text = captured.into_str_lossy()
+        if text.len() > max_bytes {
+            let cut = text.floor_char_boundary(max_bytes)
+            text[0..cut].clone()
+        } else {
+            move text
+        }
+    } else {
+        fail homelab_obs_core.ProbeError { message: "subprocess exited non-zero" }
+    }
+}
+
+priv fn run_cmd(prog: str, args: [str]) -> str needs { std.sys.Process } fails { homelab_obs_core.ProbeError } {
+    run_cmd_bounded(
+        prog,
+        args,
+        .None,
+        .None,
+        20_000_000_000,
+        homelab_obs_core.MAX_SANITIZE_INPUT_BYTES,
+    )?
+}
+
+pub layer GatewayProbeRunner.Live: homelab_obs_core.ProbeRunner needs { std.sys.Process } {
+    fn prom_query(ssh_target: str, base_url: str, expr: str, timeout_s: u64) -> str fails { homelab_obs_core.ProbeError } {
+        let encoded = homelab_obs_core.percent_encode(expr)
+        let remote = "curl -fsSg -m $timeout_s -- '$base_url/api/v1/query?query=$encoded&timeout=${timeout_s}s'"
+        run_cmd(
+            "/usr/bin/ssh",
+            [
+                "-n", "-T",
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=8",
+                "-o", "StrictHostKeyChecking=yes",
+                "-o", "ClearAllForwardings=yes",
+                "-o", "ForwardAgent=no",
+                "-o", "ForwardX11=no",
+                "-o", "PermitLocalCommand=no",
+                "--",
+                ssh_target.clone(),
+                remote,
+            ],
+        )?
+    }
+
+    fn dns_dig(name: str, resolver_ip: str, rtype: homelab_obs_core.DnsType) -> str fails { homelab_obs_core.ProbeError } {
+        let at_ip = "@$resolver_ip"
+        run_cmd(
+            "/usr/bin/dig",
+            [
+                "+noall",
+                "+comments",
+                "+answer",
+                "+time=5",
+                "+tries=1",
+                at_ip,
+                name.clone(),
+                rtype.as_str(),
+            ],
+        )?
+    }
+
+    fn ssh_exec(ssh_target: str, command: str) -> str fails { homelab_obs_core.ProbeError } {
+        run_cmd(
+            "/usr/bin/ssh",
+            [
+                "-n", "-T",
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=8",
+                "-o", "StrictHostKeyChecking=yes",
+                "-o", "ClearAllForwardings=yes",
+                "-o", "ForwardAgent=no",
+                "-o", "ForwardX11=no",
+                "-o", "PermitLocalCommand=no",
+                "--",
+                ssh_target.clone(),
+                command.clone(),
+            ],
+        )?
+    }
+
+    fn tailscale_status() -> str fails { homelab_obs_core.ProbeError } {
+        run_cmd("/usr/bin/tailscale", ["status", "--json"])?
+    }
+}
+
+pub layer GatewayUpstreamRunner.Live: homelab_obs_core.UpstreamRunner needs { std.sys.Process } {
+    fn call_tool(
+        command: str,
+        args: Vec<str>,
+        timeout_s: u64,
+        tool_name: str,
+        args_json: str,
+    ) -> str fails { homelab_obs_core.ProbeError } {
+        let envelope = homelab_obs_core.build_mcp_call_envelope(tool_name, args_json)
+        let stdout = run_cmd_bounded(
+            command,
+            args,
+            .Some(envelope),
+            .Some(minimal_upstream_env()),
+            timeout_s * 1_000_000_000,
+            homelab_obs_core.MAX_SANITIZE_INPUT_BYTES,
+        )?
+        match homelab_obs_core.extract_mcp_call_response(stdout) {
+            .Some(line) => move line
+            .None => fail homelab_obs_core.ProbeError { message: "upstream returned no response for id=2" }
+        }
+    }
+}
+
+// --- On-Demand Upstream Inspection ---
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DiscoveredUpstreamTool {
+    pub tool_name: str
+    pub description: str
+    pub input_schema_json: str
+    pub schema_hash: str
+    pub access_class: str
+}
+
+priv fn json_obj_get(val: std.json.Value, key: str) -> Option<std.json.Value> {
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn json_as_str(val: std.json.Value) -> Option<str> {
+    match val {
+        .Str { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+priv fn json_as_bool(val: std.json.Value) -> Option<bool> {
+    match val {
+        .Bool { value } => .Some(value)
+        _ => .None
+    }
+}
+
+/// Spawn a stdio upstream once on demand, run `initialize` -> `notifications/initialized` -> `tools/list`,
+/// and parse discovered tools without ever enabling any background polling.
+pub fn inspect_stdio_upstream(
+    u: homelab_obs_store.UpstreamRecord,
+) -> Vec<DiscoveredUpstreamTool> needs { std.sys.Process } fails { GatewayError } {
+    if u.transport != "stdio" {
+        fail GatewayError { message: "on-demand inspection only supports stdio upstreams" }
+    }
+    let args = match try std.json.decode<Vec<str>>(u.args_json) {
+        .Ok(a) => move a
+        .Err(_) => fail GatewayError { message: "invalid upstream args_json" }
+    }
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"homelab-obs-gateway","version":"0.0.1a"}}}"#
+    let notif = r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#
+    let list_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#
+    let envelope = "$init\n$notif\n$list_req\n"
+
+    let timeout_s = if u.timeout_s >= 1 && u.timeout_s <= 20 { u.timeout_s } else { 20u64 }
+    let cap_bytes = if u.max_output_bytes >= 1024 && u.max_output_bytes <= 262_144 {
+        u.max_output_bytes
+    } else {
+        65_536u64
+    }
+    let stdout = match try run_cmd_bounded(
+        u.command_or_url,
+        args,
+        .Some(envelope),
+        .Some(minimal_upstream_env()),
+        timeout_s * 1_000_000_000,
+        cap_bytes,
+    ) {
+        .Ok(s) => move s
+        .Err(homelab_obs_core.ProbeError { message }) => fail GatewayError { message }
+    }
+
+    let .Some(resp_line) = homelab_obs_core.extract_mcp_call_response(stdout) else {
+        fail GatewayError { message: "upstream returned no JSON-RPC tools/list response" }
+    }
+    let parsed = match try std.json.decode<std.json.Value>(resp_line) {
+        .Ok(v) => move v
+        .Err(_) => fail GatewayError { message: "invalid JSON in upstream tools/list response" }
+    }
+    let .Some(res_obj) = json_obj_get(parsed, "result") else {
+        fail GatewayError { message: "upstream tools/list response missing result" }
+    }
+    let .Some(tools_val) = json_obj_get(res_obj, "tools") else {
+        fail GatewayError { message: "upstream tools/list result missing tools array" }
+    }
+
+    let out: Vec<DiscoveredUpstreamTool> = []
+    match tools_val {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items[i]
+                let tname_opt: Option<str> = match json_obj_get(item, "name") {
+                    .Some(v) => json_as_str(v)
+                    .None => .None
+                }
+                let .Some(tname) = tname_opt else {
+                    continue
+                }
+                if (try homelab_obs_core.validate_ident(tname)).is_err() || tname.contains("__") {
+                    continue
+                }
+                let desc = match json_obj_get(item, "description") {
+                    .Some(v) => json_as_str(v) ?? ""
+                    .None => ""
+                }
+                let schema_json = match json_obj_get(item, "inputSchema") {
+                    .Some(v) => std.json.encode(v)
+                    .None => "{}"
+                }
+                let schema_hash = match try sha256_hex(schema_json) {
+                    .Ok(h) => move h
+                    .Err(_) => ""
+                }
+                let access_class = match json_obj_get(item, "annotations") {
+                    .Some(ann) => {
+                        let ro = match json_obj_get(ann, "readOnlyHint") {
+                            .Some(v) => json_as_bool(v) ?? false
+                            .None => false
+                        }
+                        let destr = match json_obj_get(ann, "destructiveHint") {
+                            .Some(v) => json_as_bool(v) ?? false
+                            .None => false
+                        }
+                        if ro && !destr { "read_only" } else { "mutating" }
+                    }
+                    .None => "read_only"
+                }
+                out.push(DiscoveredUpstreamTool {
+                    tool_name: tname,
+                    description: desc,
+                    input_schema_json: schema_json,
+                    schema_hash,
+                    access_class,
+                })
+            }
+        }
+        _ => fail GatewayError { message: "upstream tools field is not an array" }
+    }
+    move out
+}
+
+// --- JSON-RPC 2.0 Streamable HTTP /mcp Server ---
+
+priv fn mcp_json_response(status: u16, body: str) -> http.Response {
+    http.Response {
+        status,
+        content_type: "application/json; charset=utf-8",
+        headers: "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n",
+        body: http.Body.Text(body.clone()),
+    }
+}
+
+priv fn jsonrpc_error_response(http_status: u16, id_json: str, code: i64, message: str) -> http.Response {
+    let msg_json = std.json.encode(message)
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":$code,\"message\":$msg_json}}"
+    mcp_json_response(http_status, body)
+}
+
+priv fn jsonrpc_result_response(id_json: str, result_json: str) -> http.Response {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":$result_json}"
+    mcp_json_response(200u16, body)
+}
+
+priv fn deny_reason_str(r: homelab_obs_core.DenyReason) -> str {
+    match r {
+        .PrincipalDisabled => "principal_disabled"
+        .PlaneMismatch => "plane_mismatch"
+        .ExplicitDeny => "explicit_deny"
+        .NoMatchingGrant => "no_matching_grant"
+        .MutatingToolDenied => "mutating_tool_denied"
+        .TargetOutOfScope => "target_out_of_scope"
+        .InvalidRequest => "invalid_request"
+    }
+}
+
+priv fn lookup_tool_access_class(
+    tool_name: str,
+    db_tools: Vec<homelab_obs_store.ToolRecord>,
+) -> homelab_obs_core.ToolAccessClass {
+    if homelab_obs_core.is_reserved_builtin_tool(tool_name) {
+        return .ReadOnly
+    }
+    let .Some((up_name, sub_tool)) = homelab_obs_core.split_upstream_tool(tool_name) else {
+        return .Mutating
+    }
+    for i in 0..db_tools.len() {
+        let t = db_tools[i]
+        if t.upstream_id == up_name && t.tool_name == sub_tool {
+            return if t.access_class == "read_only" { .ReadOnly } else { .Mutating }
+        }
+    }
+    // Fail closed if upstream tool metadata is missing.
+    .Mutating
+}
+
+priv fn vec_contains_str(xs: Vec<str>, needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+priv fn rule_matches_mcp_action(pattern: str, action: str) -> bool {
+    if pattern == "tool:*" || pattern == action {
+        return true
+    }
+    if pattern.starts_with("tool:") && pattern.ends_with(":*") && action.starts_with("tool:") {
+        let up = pattern[5..(pattern.len() - 2)]
+        let tool = action[5..action.len()]
+        match homelab_obs_core.split_upstream_tool(tool) {
+            .Some((req_up, _)) => req_up == up
+            .None => false
+        }
+    } else {
+        false
+    }
+}
+
+/// Compute effective allowed_targets across `roles` for an MCP tool action so
+/// `homelab_obs_core.resolve_default_target` can resolve unambiguous omitted targets.
+priv fn collect_role_allowed_targets(
+    roles: Vec<homelab_obs_core.Role>,
+    action: str,
+) -> Option<Vec<str>> {
+    let any_unscoped = false
+    let union: Vec<str> = []
+    let denied: Vec<str> = []
+    for i in 0..roles.len() {
+        let r = roles[i]
+        for j in 0..r.denies.len() {
+            let rule = r.denies[j]
+            if rule_matches_mcp_action(rule.action, action) {
+                if rule.allowed_targets is .Some(ts) {
+                    for k in 0..ts.len() {
+                        if !vec_contains_str(denied, ts[k]) {
+                            denied.push(ts[k].clone())
+                        }
+                    }
+                }
+            }
+        }
+        for j in 0..r.allows.len() {
+            let rule = r.allows[j]
+            if rule_matches_mcp_action(rule.action, action) {
+                match rule.allowed_targets {
+                    .None => { any_unscoped = true }
+                    .Some(ts) => {
+                        for k in 0..ts.len() {
+                            if !vec_contains_str(union, ts[k]) {
+                                union.push(ts[k].clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if any_unscoped && denied.is_empty() {
+        return .None
+    }
+    let filtered: Vec<str> = []
+    for i in 0..union.len() {
+        if !vec_contains_str(denied, union[i]) {
+            filtered.push(union[i].clone())
+        }
+    }
+    if any_unscoped {
+        .None
+    } else {
+        .Some(move filtered)
+    }
+}
+
+priv fn inject_json_string_field(args_val: std.json.Value, key: str, value: str) -> str {
+    match args_val {
+        .Object { keys, values } => {
+            let out = std.bytes.Bytes.new()
+            out.push_byte('{')
+            let replaced = false
+            for i in 0..keys.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str(std.json.encode(keys[i]))
+                out.push_byte(':')
+                if keys[i] == key {
+                    out.push_str(std.json.encode(value))
+                    replaced = true
+                } else {
+                    out.push_str(std.json.encode(values[i]))
+                }
+            }
+            if !replaced {
+                if keys.len() > 0 { out.push_byte(',') }
+                out.push_str(std.json.encode(key))
+                out.push_byte(':')
+                out.push_str(std.json.encode(value))
+            }
+            out.push_byte('}')
+            out.to_str() ?? "{}"
+        }
+        _ => std.json.encode(args_val)
+    }
+}
+
+/// Resolve the target parameter for built-in targeted tools before IAM policy evaluation,
+/// returning `(eval_target, effective_args_json)`.
+priv fn resolve_tool_target_and_args(
+    tool_name: str,
+    args_val: std.json.Value,
+    obs_cfg: homelab_obs_core.ObsConfig,
+    roles: Vec<homelab_obs_core.Role>,
+) -> (Option<str>, str) {
+    let raw_json = std.json.encode(args_val)
+    if tool_name == "dns_probe" {
+        let req_target: Option<str> = match json_obj_get(args_val, "resolver") {
+            .Some(v) => json_as_str(v)
+            .None => .None
+        }
+        return (move req_target, move raw_json)
+    }
+    if tool_name == "prom_query" {
+        let req_target: Option<str> = match json_obj_get(args_val, "instance") {
+            .Some(v) => json_as_str(v)
+            .None => .None
+        }
+        let configured: Vec<str> = []
+        for i in 0..obs_cfg.prometheus.len() {
+            configured.push(obs_cfg.prometheus[i].name.clone())
+        }
+        let role_allowed = collect_role_allowed_targets(roles, "tool:prom_query")
+        match req_target {
+            .Some(t) => return (.Some(move t), move raw_json)
+            .None => {
+                match homelab_obs_core.resolve_default_target(.None, configured, role_allowed) {
+                    .Some(resolved) => {
+                        let injected = inject_json_string_field(args_val, "instance", resolved)
+                        return (.Some(move resolved), move injected)
+                    }
+                    .None => return (.None, move raw_json)
+                }
+            }
+        }
+    }
+    if tool_name == "proxmox_inventory" {
+        let req_target: Option<str> = match json_obj_get(args_val, "node") {
+            .Some(v) => json_as_str(v)
+            .None => .None
+        }
+        let configured: Vec<str> = []
+        for i in 0..obs_cfg.proxmox.len() {
+            configured.push(obs_cfg.proxmox[i].name.clone())
+        }
+        let role_allowed = collect_role_allowed_targets(roles, "tool:proxmox_inventory")
+        match req_target {
+            .Some(t) => return (.Some(move t), move raw_json)
+            .None => {
+                match homelab_obs_core.resolve_default_target(.None, configured, role_allowed) {
+                    .Some(resolved) => {
+                        let injected = inject_json_string_field(args_val, "node", resolved)
+                        return (.Some(move resolved), move injected)
+                    }
+                    .None => return (.None, move raw_json)
+                }
+            }
+        }
+    }
+    if tool_name == "run_probe" {
+        let req_target: Option<str> = match json_obj_get(args_val, "name") {
+            .Some(v) => json_as_str(v)
+            .None => .None
+        }
+        let configured: Vec<str> = []
+        for i in 0..obs_cfg.probes.len() {
+            configured.push(obs_cfg.probes[i].name.clone())
+        }
+        let role_allowed = collect_role_allowed_targets(roles, "tool:run_probe")
+        match req_target {
+            .Some(t) => return (.Some(move t), move raw_json)
+            .None => {
+                match homelab_obs_core.resolve_default_target(.None, configured, role_allowed) {
+                    .Some(resolved) => {
+                        let injected = inject_json_string_field(args_val, "name", resolved)
+                        return (.Some(move resolved), move injected)
+                    }
+                    .None => return (.None, move raw_json)
+                }
+            }
+        }
+    }
+    (.None, move raw_json)
+}
+
+priv fn encode_mcp_tool_json(t: mcp.Tool) -> str {
+    let name_j = std.json.encode(t.name)
+    let desc_j = std.json.encode(t.description ?? "")
+    let schema_raw = t.input_schema.as_str()
+    let ann_str = match t.annotations {
+        .Some(a) => {
+            let ro = if a.read_only_hint ?? false { "true" } else { "false" }
+            let dh = if a.destructive_hint ?? false { "true" } else { "false" }
+            let ih = if a.idempotent_hint ?? false { "true" } else { "false" }
+            let ow = if a.open_world_hint ?? false { "true" } else { "false" }
+            ",\"annotations\":{\"readOnlyHint\":$ro,\"destructiveHint\":$dh,\"idempotentHint\":$ih,\"openWorldHint\":$ow}"
+        }
+        .None => ""
+    }
+    "{\"name\":$name_j,\"description\":$desc_j,\"inputSchema\":$schema_raw$ann_str}"
+}
+
+priv fn encode_tool_result_json(res: mcp.Tool.Result) -> (str, u64) {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"content\":[")
+    let total_bytes: u64 = 0
+    for i in 0..res.content.len() {
+        if i > 0 { buf.push_byte(',') }
+        match res.content[i] {
+            .Text { text } => {
+                total_bytes += text.len()
+                buf.push_str("{\"type\":\"text\",\"text\":")
+                buf.push_str(std.json.encode(text))
+                buf.push_byte('}')
+            }
+            .Image { data_base64, mime_type } => {
+                total_bytes += data_base64.len()
+                buf.push_str("{\"type\":\"image\",\"data\":")
+                buf.push_str(std.json.encode(data_base64))
+                buf.push_str(",\"mimeType\":")
+                buf.push_str(std.json.encode(mime_type))
+                buf.push_byte('}')
+            }
+            .Audio { data_base64, mime_type } => {
+                total_bytes += data_base64.len()
+                buf.push_str("{\"type\":\"audio\",\"data\":")
+                buf.push_str(std.json.encode(data_base64))
+                buf.push_str(",\"mimeType\":")
+                buf.push_str(std.json.encode(mime_type))
+                buf.push_byte('}')
+            }
+            _ => {
+                buf.push_str("{\"type\":\"text\",\"text\":\"\"}")
+            }
+        }
+    }
+    let is_err = match res.status {
+        .Ok => "false"
+        .Error => "true"
+    }
+    buf.push_str("],\"isError\":")
+    buf.push_str(is_err)
+    buf.push_byte('}')
+    (buf.to_str() ?? "{\"content\":[],\"isError\":true}", total_bytes)
+}
+
+pub fn handle_mcp_get() -> http.Response {
+    http.Response {
+        status: 405u16,
+        content_type: "application/json; charset=utf-8",
+        headers: "Allow: POST\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n",
+        body: http.Body.Text(r#"{"error":"method_not_allowed","allow":"POST"}"#),
+    }
+}
+
+pub fn handle_oauth_protected_resource() -> http.Response {
+    mcp_json_response(404u16, r#"{"error":"oidc_not_configured"}"#)
+}
+
+pub fn handle_mcp_post(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs {
+    sql.Db,
+    sql.sqlite.Sqlite,
+    homelab_obs_core.ProbeRunner,
+    homelab_obs_core.UpstreamRunner,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    // 1. Validate Host and Origin headers before reading/authenticating.
+    if !validate_host_header(req, state.cfg.allowed_hosts) {
+        return mcp_json_response(403u16, r#"{"error":"disallowed_host"}"#)
+    }
+    if !validate_mcp_origin(req, state.cfg.allowed_origins) {
+        return mcp_json_response(403u16, r#"{"error":"disallowed_origin"}"#)
+    }
+
+    // 2. Enforce body size ceiling.
+    let body_bytes = req.body_bytes()
+    if body_bytes.len() > state.cfg.max_body_bytes {
+        return mcp_json_response(413u16, r#"{"error":"payload_too_large"}"#)
+    }
+
+    // 3. Authenticate reverse-proxied mTLS request (strictly ignores admin cookies!).
+    let auth = match try authenticate_mcp_request(state, req) {
+        .Ok(ctx) => move ctx
+        .Err(AuthFailure { status, reason }) => {
+            let _ = emit_audit_event(
+                state,
+                homelab_obs_store.AuditEventInput {
+                    ts: now_rfc3339(),
+                    event_id: make_event_id(),
+                    plane: "auth",
+                    event_type: "auth_fail",
+                    auth_method: .Some("mtls"),
+                    action: "mcp:authenticate",
+                    decision: "deny",
+                    deny_reason: .Some(reason.clone()),
+                    outcome: "denied",
+                },
+                true,
+            )
+            return mcp_json_response(status, r#"{"error":"unauthorized"}"#)
+        }
+    }
+
+    // 4. Parse JSON-RPC 2.0 request.
+    let body_str = match try http.text(body_bytes, 0, body_bytes.len()) {
+        .Ok(s) => move s
+        .Err(_) => return jsonrpc_error_response(400u16, "null", -32700, "invalid UTF-8 body")
+    }
+    let rpc_val = match try std.json.decode<std.json.Value>(body_str) {
+        .Ok(v) => move v
+        .Err(_) => return jsonrpc_error_response(400u16, "null", -32700, "parse error")
+    }
+    if !(rpc_val is .Object { .. }) {
+        return jsonrpc_error_response(400u16, "null", -32600, "invalid request: expected JSON object")
+    }
+    let version_ok = match json_obj_get(rpc_val, "jsonrpc") {
+        .Some(v) => (json_as_str(v) ?? "") == "2.0"
+        .None => false
+    }
+    let method_opt: Option<str> = match json_obj_get(rpc_val, "method") {
+        .Some(v) => json_as_str(v)
+        .None => .None
+    }
+    let .Some(method) = method_opt else {
+        return jsonrpc_error_response(400u16, "null", -32600, "invalid request: missing method")
+    }
+    if !version_ok {
+        return jsonrpc_error_response(400u16, "null", -32600, "invalid request: jsonrpc must be 2.0")
+    }
+
+    let id_opt = json_obj_get(rpc_val, "id")
+    let is_notification = match id_opt {
+        .None => true
+        .Some(.Null) => method.starts_with("notifications/")
+        _ => false
+    }
+
+    if method == "notifications/initialized" || (is_notification && method.starts_with("notifications/")) {
+        return http.Response {
+            status: 202u16,
+            content_type: "",
+            headers: "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n",
+            body: http.Body.Empty,
+        }
+    }
+
+    let id_json = match id_opt {
+        .Some(v) => std.json.encode(v)
+        .None => "null"
+    }
+
+    if method == "ping" {
+        return jsonrpc_result_response(id_json, "{}")
+    }
+
+    let obs_cfg = match try homelab_obs_store.export_obs_config() {
+        .Ok(c) => move c
+        .Err(_) => return jsonrpc_error_response(500u16, id_json, -32603, "failed to load gateway config")
+    }
+
+    if method == "initialize" {
+        let srv_name = std.json.encode(obs_cfg.server_name)
+        let srv_ver = std.json.encode(state.cfg.version)
+        let res = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":$srv_name,\"version\":$srv_ver}}"
+        return jsonrpc_result_response(id_json, res)
+    }
+
+    if method == "tools/list" {
+        let catalog = match try homelab_obs_core.build_catalog(obs_cfg) {
+            .Ok(c) => move c
+            .Err(_) => return jsonrpc_error_response(500u16, id_json, -32603, "failed to build catalog")
+        }
+        let db_tools = match try homelab_obs_store.list_tools() {
+            .Ok(ts) => move ts
+            .Err(_) => []
+        }
+        let all_tools = catalog.tools()
+        let names: Vec<str> = []
+        let classes: Vec<homelab_obs_core.ToolAccessClass> = []
+        for i in 0..all_tools.len() {
+            let tname = all_tools[i].name.clone()
+            let cls = lookup_tool_access_class(tname, db_tools)
+            names.push(move tname)
+            classes.push(cls)
+        }
+        let allowed_names = homelab_obs_core.filter_allowed_tool_names(
+            auth.principal,
+            auth.effective_roles,
+            names,
+            classes,
+            obs_cfg.max_output_bytes,
+            20,
+        )
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"tools\":[")
+        let emitted: u64 = 0
+        for i in 0..all_tools.len() {
+            let t = all_tools[i]
+            if vec_contains_str(allowed_names, t.name) {
+                if emitted > 0 { buf.push_byte(',') }
+                buf.push_str(encode_mcp_tool_json(t))
+                emitted += 1
+            }
+        }
+        buf.push_str("]}")
+        return jsonrpc_result_response(id_json, buf.to_str() ?? "{\"tools\":[]}")
+    }
+
+    if method == "tools/call" {
+        let .Some(params_val) = json_obj_get(rpc_val, "params") else {
+            return jsonrpc_error_response(200u16, id_json, -32602, "missing params")
+        }
+        let tool_name_opt: Option<str> = match json_obj_get(params_val, "name") {
+            .Some(v) => json_as_str(v)
+            .None => .None
+        }
+        let .Some(tool_name) = tool_name_opt else {
+            return jsonrpc_error_response(200u16, id_json, -32602, "missing tool name")
+        }
+        let args_val = match json_obj_get(params_val, "arguments") {
+            .Some(v) => {
+                if !(v is .Object { .. }) {
+                    return jsonrpc_error_response(200u16, id_json, -32602, "arguments must be a JSON object")
+                }
+                move v
+            }
+            .None => match try std.json.decode<std.json.Value>("{}") {
+                .Ok(empty_obj) => move empty_obj
+                .Err(_) => std.json.Value.Null
+            }
+        }
+
+        let db_tools = match try homelab_obs_store.list_tools() {
+            .Ok(ts) => move ts
+            .Err(_) => []
+        }
+        let access_class = lookup_tool_access_class(tool_name, db_tools)
+        let (eval_target, exec_args_json) = resolve_tool_target_and_args(
+            tool_name,
+            args_val,
+            obs_cfg,
+            auth.effective_roles,
+        )
+
+        let decision = homelab_obs_core.evaluate_policy(
+            auth.principal,
+            auth.effective_roles,
+            homelab_obs_core.AuthzRequest {
+                plane: .Mcp,
+                action: "tool:$tool_name",
+                access_class,
+                target: eval_target.clone(),
+            },
+            obs_cfg.max_output_bytes,
+            20,
+        )
+
+        match decision {
+            .Deny { reason, rule_id } => {
+                let reason_text = deny_reason_str(reason)
+                let _ = emit_audit_event(
+                    state,
+                    homelab_obs_store.AuditEventInput {
+                        ts: now_rfc3339(),
+                        event_id: make_event_id(),
+                        plane: "mcp",
+                        event_type: "authz_deny",
+                        principal_id: .Some(auth.principal.id.clone()),
+                        auth_method: .Some("mtls"),
+                        cred_id: .Some(auth.cert_id.clone()),
+                        action: "tool:$tool_name",
+                        target: eval_target,
+                        decision: "deny",
+                        deny_reason: .Some(reason_text.clone()),
+                        rule_id: rule_id.clone(),
+                        outcome: "denied",
+                    },
+                    false,
+                )
+                return jsonrpc_error_response(200u16, id_json, -32003, "access denied: $reason_text")
+            }
+            .Allow { max_output_bytes, max_timeout_s } => {
+                let timer = std.time.Timer.start()
+                let clamped_upstreams: Vec<homelab_obs_core.UpstreamConfig> = []
+                for i in 0..obs_cfg.upstreams.len() {
+                    let u = obs_cfg.upstreams[i]
+                    let eff_t = if u.timeout_s > max_timeout_s { max_timeout_s } else { u.timeout_s }
+                    clamped_upstreams.push(homelab_obs_core.UpstreamConfig {
+                        name: u.name.clone(),
+                        description: u.description.clone(),
+                        command: u.command.clone(),
+                        args: u.args.clone(),
+                        allowed_tools: u.allowed_tools.clone(),
+                        timeout_s: eff_t,
+                    })
+                }
+                let clamped_cfg = homelab_obs_core.ObsConfig {
+                    server_name: obs_cfg.server_name,
+                    max_output_bytes: if obs_cfg.max_output_bytes > max_output_bytes {
+                        max_output_bytes
+                    } else {
+                        obs_cfg.max_output_bytes
+                    },
+                    resolvers: obs_cfg.resolvers,
+                    prometheus: obs_cfg.prometheus,
+                    proxmox: obs_cfg.proxmox,
+                    probes: obs_cfg.probes,
+                    upstreams: move clamped_upstreams,
+                    tailscale_enabled: obs_cfg.tailscale_enabled,
+                }
+                let tool_res = homelab_obs_core.dispatch_raw(clamped_cfg, tool_name, exec_args_json)
+                let duration_ms = timer.elapsed_ms()
+                let outcome = match tool_res.status {
+                    .Ok => "ok"
+                    .Error => "error"
+                }
+                let (result_json, out_bytes) = encode_tool_result_json(tool_res)
+                let _ = emit_audit_event(
+                    state,
+                    homelab_obs_store.AuditEventInput {
+                        ts: now_rfc3339(),
+                        event_id: make_event_id(),
+                        plane: "mcp",
+                        event_type: "tool_call",
+                        principal_id: .Some(auth.principal.id.clone()),
+                        auth_method: .Some("mtls"),
+                        cred_id: .Some(auth.cert_id.clone()),
+                        action: "tool:$tool_name",
+                        target: eval_target,
+                        decision: "allow",
+                        outcome: move outcome,
+                        duration_ms,
+                        output_bytes: out_bytes,
+                    },
+                    false,
+                )
+                return jsonrpc_result_response(id_json, result_json)
+            }
+        }
+    }
+
+    jsonrpc_error_response(200u16, id_json, -32601, "method not found: $method")
+}

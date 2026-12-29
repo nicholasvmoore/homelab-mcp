@@ -548,9 +548,11 @@ pub fn group_help_text(group: str) -> Option<str> {
             """)
         "serve" => .Some("""
             Usage:
-              homelab-mcp serve [flags]
+              homelab-mcp serve --config <path>
 
-            Starts the gateway HTTP/mTLS server (wired in the gateway integration commit).
+            Starts the persistent loopback HTTP gateway (Streamable HTTP /mcp + /api/v1 + Style G UI).
+            --config points to a GatewayConfig JSON file (deny_unknown_fields). The gateway listens
+            on 127.0.0.1:<port> behind an external TLS/mTLS-terminating reverse proxy (see ops/DEPLOYMENT.md).
             """)
         "bootstrap" => .Some("""
             Usage:
@@ -3498,9 +3500,40 @@ priv fn cmd_backup(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, s
     }
 }
 
+fn load_gateway_config_file(path: str) -> homelab_obs_gateway.GatewayConfig needs { std.sys.Fs } fails { CliError } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail cli_err("cannot stat gateway config $path: $kind")
+    }
+    if st.kind != .File {
+        fail cli_err("gateway config must be a regular file: $path")
+    }
+    if st.mode == 0u16 || (st.mode & 63u16) != 0u16 {
+        fail cli_err("gateway config must have 0600 or stricter permissions: $path (mode ${st.mode})")
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail cli_err("cannot read gateway config $path: $kind")
+        std.Malformed { .. } => fail cli_err("gateway config is not valid UTF-8: $path")
+    }
+    let cfg = try {
+        std.json.decode<homelab_obs_gateway.GatewayConfig>(raw)?
+    } catch {
+        e => fail cli_err("invalid gateway config JSON: $e")
+    }
+    try {
+        homelab_obs_gateway.validate_gateway_config(cfg)?
+    } catch {
+        homelab_obs_gateway.GatewayError { message } => fail cli_err("invalid gateway config: $message")
+    }
+    move cfg
+}
+
 // --- Top-Level CLI Dispatcher ---
 
-pub fn dispatch_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub fn dispatch_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
     try {
         let args = parse_cli_args(raw_args)?
 
@@ -3555,8 +3588,10 @@ pub fn dispatch_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Pro
             }
             "connect" => return cmd_connect(args)?
             "serve" => {
-                std.sys.Stdio.eprintln("serve subcommand is wired in the gateway integration commit")
-                return 2
+                check_allowed_flags(args, ["config"])?
+                let cfg_path = flag_req(args, "config")?
+                let cfg = load_gateway_config_file(cfg_path)?
+                return homelab_obs_gateway.serve_gateway(cfg)
             }
             "bootstrap" => {
                 cmd_bootstrap(args)?

@@ -4,8 +4,13 @@
   parsing, redaction, and tool dispatch live in `core` and are tested via
   deterministic `provide` layers and randomized property tests.
 * **No unaudited Blood TLS/crypto:** never depend on `pkg/tls`, `pkg/http/tls`,
-  or `pkg/jwt`. Delegate SSH/TLS to audited system binaries via `std.sys.Process`
-  with explicit `argv` arrays (never `/bin/sh -c`).
+  or `pkg/jwt` directly, and never call unaudited TLS APIs (`http.Tls`,
+  `listen_tls`, `TlsListener`, `tls.Config`). Delegate SSH/TLS to audited
+  system binaries via `std.sys.Process` with explicit `argv` arrays (never
+  `/bin/sh -c`). Narrow exception (owner-approved for v0.0.1a): `pkg/http`
+  v0.0.24 transitively locks `tls`/`tls.io` even for plaintext loopback use;
+  the gateway binds `127.0.0.1` only and TLS termination is handled by Caddy.
+  QA gate 01 enforces “no direct dep, no TLS API use” for this case.
 * **Hardened SSH:** always pass `-n -T -o BatchMode=yes -o ConnectTimeout=8
   -o StrictHostKeyChecking=yes -o ClearAllForwardings=yes -o ForwardAgent=no
   -o ForwardX11=no -o PermitLocalCommand=no --`. Never use `accept-new` or
