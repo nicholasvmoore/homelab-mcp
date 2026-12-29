@@ -58,6 +58,8 @@ pub fn validate_query(q: str, max_len: u64) -> str fails { ValidationError } {
     q.clone()
 }
 
+pub const MAX_SANITIZE_INPUT_BYTES: u64 = 524_288
+
 @derive(Eq, Show, std.Json)
 pub struct SanitizedOutput {
     pub text: str
@@ -65,10 +67,20 @@ pub struct SanitizedOutput {
     pub redacted: bool
 }
 
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_b64url_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '-' || b == '_' || b == '='
+}
+
+priv fn is_json_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
 priv fn is_token_byte(b: u8) -> bool {
-    (b >= 'a' && b <= 'z')
-        || (b >= 'A' && b <= 'Z')
-        || (b >= '0' && b <= '9')
+    is_ascii_alnum(b)
         || b == '-'
         || b == '_'
         || b == '.'
@@ -78,17 +90,49 @@ priv fn is_token_byte(b: u8) -> bool {
         || b == ':'
         || b == '!'
         || b == '@'
+        || b == '%'
+        || b == '~'
+        || b == '$'
+        || b == '#'
 }
 
 priv fn ascii_lower_byte(b: u8) -> u8 {
     if b >= 'A' && b <= 'Z' { b + 32 } else { b }
 }
 
-priv fn find_ci_from(haystack: str, needle_lower: str, start: u64) -> Option<u64> {
+priv fn starts_with_at(s: str, pos: u64, lit: str) -> bool {
+    let n = s.len()
+    let m = lit.len()
+    if pos + m > n { return false }
+    for j in 0..m {
+        if s.byte(pos + j) != lit.byte(j) { return false }
+    }
+    true
+}
+
+priv fn find_exact_from(haystack: str, needle: str, start: u64) -> Option<u64> {
     let n = haystack.len()
-    let m = needle_lower.len()
+    let m = needle.len()
     if m == 0 || start + m > n { return .None }
     let limit = n - m
+    for i in start..=limit {
+        let matched = true
+        for j in 0..m {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_ci_in_range(haystack: str, needle_lower: str, start: u64, end_excl: u64) -> Option<u64> {
+    let m = needle_lower.len()
+    let bound = if end_excl <= haystack.len() { end_excl } else { haystack.len() }
+    if m == 0 || start + m > bound { return .None }
+    let limit = bound - m
     for i in start..=limit {
         let matched = true
         for j in 0..m {
@@ -102,47 +146,269 @@ priv fn find_ci_from(haystack: str, needle_lower: str, start: u64) -> Option<u64
     .None
 }
 
-priv fn consume_quoted_or_token(s: str, start: u64, n: u64) -> (bool, u8, u64) {
-    let cur = start
-    // Track whether the value was preceded by an escaped quote (`\"` or `\'`) or plain quote.
-    if cur < n && s.byte(cur) == '\\' && cur + 1 < n && (s.byte(cur + 1) == '"' || s.byte(cur + 1) == '\'') {
-        let q = s.byte(cur + 1)
-        let i = cur + 2
-        while i < n {
-            let b = s.byte(i)
-            if b == '\\' && i + 1 < n && s.byte(i + 1) == q {
-                return (true, q, i + 2)
-            }
-            if b == '\\' && i + 1 < n {
-                i += 2
-            } else {
-                i += 1
+priv fn find_ci_from(haystack: str, needle_lower: str, start: u64) -> Option<u64> {
+    find_ci_in_range(haystack, needle_lower, start, haystack.len())
+}
+
+priv fn count_leading_backslashes_at(s: str, start: u64, n: u64) -> u64 {
+    let k: u64 = 0
+    while start + k < n && s.byte(start + k) == '\\' {
+        k += 1
+    }
+    k
+}
+
+priv fn count_preceding_backslashes(s: str, quote_pos: u64) -> u64 {
+    let k: u64 = 0
+    while quote_pos > k && s.byte(quote_pos - 1 - k) == '\\' {
+        k += 1
+    }
+    k
+}
+
+priv fn push_backslashes(mut out: std.bytes.Bytes, count: u64) {
+    for _ in 0..count {
+        out.push_byte('\\')
+    }
+}
+
+priv fn is_already_redacted(s: str, cur: u64, n: u64) -> bool {
+    if starts_with_at(s, cur, "[REDACTED]") { return true }
+    let bs = count_leading_backslashes_at(s, cur, n)
+    if cur + bs < n && (s.byte(cur + bs) == '"' || s.byte(cur + bs) == '\'') {
+        let q = s.byte(cur + bs)
+        let inner = cur + bs + 1
+        if starts_with_at(s, inner, "[REDACTED]") {
+            let after = inner + 10
+            if after + bs < n {
+                let ok = true
+                for j in 0..bs {
+                    if s.byte(after + j) != '\\' {
+                        ok = false
+                        break
+                    }
+                }
+                if ok && s.byte(after + bs) == q {
+                    return true
+                }
             }
         }
-        return (true, q, n)
     }
-    if cur < n && (s.byte(cur) == '"' || s.byte(cur) == '\'') {
-        let q = s.byte(cur)
-        let i = cur + 1
+    false
+}
+
+/// Consumes a quoted (optionally multi-level backslash-escaped) or unquoted token value.
+/// Returns `(is_quoted, has_closing_quote, backslash_count, quote_char, end_pos)`.
+priv fn consume_quoted_or_token(s: str, start: u64, n: u64) -> (bool, bool, u64, u8, u64) {
+    let bs = count_leading_backslashes_at(s, start, n)
+    if start + bs < n && (s.byte(start + bs) == '"' || s.byte(start + bs) == '\'') {
+        let q = s.byte(start + bs)
+        let i = start + bs + 1
         while i < n {
             let b = s.byte(i)
-            if b == '\\' && i + 1 < n {
-                i += 2
+            if b == '\\' {
+                let k = count_leading_backslashes_at(s, i, n)
+                if i + k < n && s.byte(i + k) == q {
+                    if bs == 0 {
+                        if k % 2 == 0 {
+                            return (true, true, 0, q, i + k + 1)
+                        }
+                        i = i + k + 1
+                    } else if bs == 1 {
+                        if k % 4 == 1 {
+                            return (true, true, 1, q, i + k + 1)
+                        } else if k % 2 == 0 {
+                            return (true, false, 1, q, i + k)
+                        }
+                        i = i + k + 1
+                    } else if bs == 3 {
+                        if k % 8 == 3 {
+                            return (true, true, 3, q, i + k + 1)
+                        } else if k < 3 || k % 2 == 0 {
+                            return (true, false, 3, q, i + k)
+                        }
+                        i = i + k + 1
+                    } else {
+                        if k == bs {
+                            return (true, true, bs, q, i + k + 1)
+                        } else if k < bs {
+                            return (true, false, bs, q, i + k)
+                        }
+                        i = i + k + 1
+                    }
+                } else {
+                    i += k
+                }
             } else if b == q {
-                return (true, q, i + 1)
+                if bs == 0 {
+                    return (true, true, 0, q, i + 1)
+                }
+                return (true, false, bs, q, i)
             } else {
                 i += 1
             }
         }
-        return (true, q, n)
+        return (true, false, bs, q, n)
     }
+    let cur = start
     while cur < n && is_token_byte(s.byte(cur)) {
         cur += 1
     }
-    (false, 0, cur)
+    (false, false, 0, 0, cur)
 }
 
-priv fn redact_prefix(s: str, prefix_lower: str) -> (str, bool) {
+priv fn emit_redacted_value(
+    mut out: std.bytes.Bytes,
+    quoted: bool,
+    closed: bool,
+    bs: u64,
+    qchar: u8,
+) {
+    if quoted {
+        push_backslashes(mut out, bs)
+        out.push_byte(qchar)
+        out.push_str("[REDACTED]")
+        if closed {
+            push_backslashes(mut out, bs)
+            out.push_byte(qchar)
+        }
+    } else {
+        out.push_str("[REDACTED]")
+    }
+}
+
+priv fn redact_pem_blocks(move s: str) -> (str, bool) {
+    if find_ci_from(s, "-----begin ", 0).is_none() {
+        return (move s, false)
+    }
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let n = s.len()
+    let changed = false
+    while pos < n {
+        match find_ci_from(s, "-----begin ", pos) {
+            .Some(idx) => {
+                let hdr_start = idx + 11
+                let hdr_limit = if hdr_start + 80 < n { hdr_start + 80 } else { n }
+                let line_end = hdr_start
+                while line_end < hdr_limit && s.byte(line_end) != '\n' && s.byte(line_end) != '\r' {
+                    line_end += 1
+                }
+                let is_priv_hdr: Option<u64> = match find_ci_in_range(s, "-----", hdr_start, line_end) {
+                    .Some(dash_idx) => {
+                        if find_ci_in_range(s, "private key", hdr_start, dash_idx).is_some() {
+                            .Some(dash_idx + 5)
+                        } else {
+                            .None
+                        }
+                    }
+                    .None => .None
+                }
+                match is_priv_hdr {
+                    .Some(body_start) => {
+                        out.push_str(s[pos..idx])
+                        out.push_str("[REDACTED]")
+                        changed = true
+                        let search = body_start
+                        let block_end = n
+                        while search < n {
+                            match find_ci_from(s, "-----end ", search) {
+                                .Some(eidx) => {
+                                    let ehdr_start = eidx + 9
+                                    let ehdr_limit = if ehdr_start + 80 < n { ehdr_start + 80 } else { n }
+                                    let eline_end = ehdr_start
+                                    while eline_end < ehdr_limit && s.byte(eline_end) != '\n' && s.byte(eline_end) != '\r' {
+                                        eline_end += 1
+                                    }
+                                    match find_ci_in_range(s, "-----", ehdr_start, eline_end) {
+                                        .Some(edash) => {
+                                            if find_ci_in_range(s, "private key", ehdr_start, edash).is_some() {
+                                                block_end = edash + 5
+                                                break
+                                            }
+                                            search = edash + 5
+                                        }
+                                        .None => {
+                                            search = ehdr_start
+                                        }
+                                    }
+                                }
+                                .None => break
+                            }
+                        }
+                        pos = block_end
+                    }
+                    .None => {
+                        out.push_str(s[pos..hdr_start])
+                        pos = hdr_start
+                    }
+                }
+            }
+            .None => {
+                out.push_str(s[pos..n])
+                pos = n
+            }
+        }
+    }
+    if !changed { return (move s, false) }
+    let text = out.to_str() ?? ""
+    (move text, true)
+}
+
+priv fn redact_auth_scheme(move s: str, scheme_lower: str) -> (str, bool) {
+    if find_ci_from(s, scheme_lower, 0).is_none() {
+        return (move s, false)
+    }
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let n = s.len()
+    let slen = scheme_lower.len()
+    let changed = false
+    while pos < n {
+        match find_ci_from(s, scheme_lower, pos) {
+            .Some(idx) => {
+                let boundary_ok = idx == 0 || (!is_ascii_alnum(s.byte(idx - 1)) && s.byte(idx - 1) != '_')
+                let after = idx + slen
+                if !boundary_ok || after >= n || (s.byte(after) != ' ' && s.byte(after) != '\t') {
+                    out.push_str(s[pos..after])
+                    pos = after
+                    continue
+                }
+                let cur = after
+                while cur < n && (s.byte(cur) == ' ' || s.byte(cur) == '\t') {
+                    cur += 1
+                }
+                if is_already_redacted(s, cur, n) {
+                    out.push_str(s[pos..cur])
+                    pos = cur
+                    continue
+                }
+                let (quoted, closed, bs, qchar, end_pos) = consume_quoted_or_token(s, cur, n)
+                if !quoted && end_pos == cur {
+                    out.push_str(s[pos..cur])
+                    pos = cur
+                    continue
+                }
+                out.push_str(s[pos..cur])
+                emit_redacted_value(mut out, quoted, closed, bs, qchar)
+                changed = true
+                pos = end_pos
+            }
+            .None => {
+                out.push_str(s[pos..n])
+                pos = n
+            }
+        }
+    }
+    if !changed { return (move s, false) }
+    let text = out.to_str() ?? ""
+    (move text, true)
+}
+
+priv fn redact_prefix(move s: str, prefix_lower: str) -> (str, bool) {
+    if find_ci_from(s, prefix_lower, 0).is_none() {
+        return (move s, false)
+    }
     let out = std.bytes.Bytes.new()
     let pos: u64 = 0
     let n = s.len()
@@ -151,26 +417,18 @@ priv fn redact_prefix(s: str, prefix_lower: str) -> (str, bool) {
     while pos < n {
         match find_ci_from(s, prefix_lower, pos) {
             .Some(idx) => {
-                out.push_str(s[pos..idx])
-                out.push_str(s[idx..(idx + plen)])
                 let cur = idx + plen
-                while cur < n && s.byte(cur) == ' ' {
-                    out.push_byte(' ')
+                while cur < n && (s.byte(cur) == ' ' || s.byte(cur) == '\t') {
                     cur += 1
                 }
-                let (quoted, qchar, end_pos) = consume_quoted_or_token(s, cur, n)
-                if quoted {
-                    let is_esc = s.byte(cur) == '\\'
-                    if is_esc { out.push_byte('\\') }
-                    out.push_byte(qchar)
-                    out.push_str("[REDACTED]")
-                    if end_pos > cur + (if is_esc { 2 } else { 1 }) {
-                        if is_esc { out.push_byte('\\') }
-                        out.push_byte(qchar)
-                    }
-                } else {
-                    out.push_str("[REDACTED]")
+                if is_already_redacted(s, cur, n) {
+                    out.push_str(s[pos..cur])
+                    pos = cur
+                    continue
                 }
+                let (quoted, closed, bs, qchar, end_pos) = consume_quoted_or_token(s, cur, n)
+                out.push_str(s[pos..cur])
+                emit_redacted_value(mut out, quoted, closed, bs, qchar)
                 changed = true
                 pos = end_pos
             }
@@ -180,11 +438,82 @@ priv fn redact_prefix(s: str, prefix_lower: str) -> (str, bool) {
             }
         }
     }
+    if !changed { return (move s, false) }
     let text = out.to_str() ?? ""
-    (move text, changed)
+    (move text, true)
 }
 
-priv fn redact_json_key(s: str, key_lower: str) -> (str, bool) {
+priv fn redact_header_line(move s: str, header_lower: str) -> (str, bool) {
+    if find_ci_from(s, header_lower, 0).is_none() {
+        return (move s, false)
+    }
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let n = s.len()
+    let hlen = header_lower.len()
+    let changed = false
+    while pos < n {
+        match find_ci_from(s, header_lower, pos) {
+            .Some(idx) => {
+                let boundary_ok = idx == 0
+                    || (!is_ascii_alnum(s.byte(idx - 1)) && s.byte(idx - 1) != '_' && s.byte(idx - 1) != '-')
+                let after = idx + hlen
+                if !boundary_ok {
+                    out.push_str(s[pos..after])
+                    pos = after
+                    continue
+                }
+                let cur = after
+                while cur < n && (s.byte(cur) == ' ' || s.byte(cur) == '\t') {
+                    cur += 1
+                }
+                if is_already_redacted(s, cur, n) {
+                    out.push_str(s[pos..cur])
+                    pos = cur
+                    continue
+                }
+                let bs = count_leading_backslashes_at(s, cur, n)
+                if cur + bs < n && (s.byte(cur + bs) == '"' || s.byte(cur + bs) == '\'') {
+                    let (quoted, closed, vbs, qchar, end_pos) = consume_quoted_or_token(s, cur, n)
+                    out.push_str(s[pos..cur])
+                    emit_redacted_value(mut out, quoted, closed, vbs, qchar)
+                    changed = true
+                    pos = end_pos
+                    continue
+                }
+                let end_pos = cur
+                while end_pos < n {
+                    let b = s.byte(end_pos)
+                    if b == '\r' || b == '\n' || b == '"' || b == '\'' || b == '}' {
+                        break
+                    }
+                    end_pos += 1
+                }
+                if end_pos == cur {
+                    out.push_str(s[pos..cur])
+                    pos = cur
+                    continue
+                }
+                out.push_str(s[pos..cur])
+                out.push_str("[REDACTED]")
+                changed = true
+                pos = end_pos
+            }
+            .None => {
+                out.push_str(s[pos..n])
+                pos = n
+            }
+        }
+    }
+    if !changed { return (move s, false) }
+    let text = out.to_str() ?? ""
+    (move text, true)
+}
+
+priv fn redact_json_key(move s: str, key_lower: str) -> (str, bool) {
+    if find_ci_from(s, key_lower, 0).is_none() {
+        return (move s, false)
+    }
     let out = std.bytes.Bytes.new()
     let pos: u64 = 0
     let n = s.len()
@@ -193,34 +522,23 @@ priv fn redact_json_key(s: str, key_lower: str) -> (str, bool) {
     while pos < n {
         match find_ci_from(s, key_lower, pos) {
             .Some(idx) => {
-                // Require an opening quote (optionally backslash-escaped) right before the key.
                 let open_ok = idx >= 1 && s.byte(idx - 1) == '"'
-                let is_esc = idx >= 2 && s.byte(idx - 2) == '\\' && s.byte(idx - 1) == '"'
                 let close_idx = idx + klen
-                let cur = close_idx
-                let close_ok = if is_esc {
-                    if cur + 1 < n && s.byte(cur) == '\\' && s.byte(cur + 1) == '"' {
-                        cur += 2
-                        true
-                    } else {
-                        false
-                    }
-                } else if open_ok {
-                    if cur < n && s.byte(cur) == '"' {
-                        cur += 1
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-                if !close_ok {
+                if !open_ok {
                     out.push_str(s[pos..close_idx])
                     pos = close_idx
                     continue
                 }
-                while cur < n && (s.byte(cur) == ' ' || s.byte(cur) == '\t') {
+                let bs_count = count_preceding_backslashes(s, idx - 1)
+                let cur = close_idx
+                let close_bs = count_leading_backslashes_at(s, cur, n)
+                if close_bs != bs_count || cur + close_bs >= n || s.byte(cur + close_bs) != '"' {
+                    out.push_str(s[pos..close_idx])
+                    pos = close_idx
+                    continue
+                }
+                cur = cur + close_bs + 1
+                while cur < n && is_json_ws(s.byte(cur)) {
                     cur += 1
                 }
                 if cur >= n || s.byte(cur) != ':' {
@@ -229,21 +547,17 @@ priv fn redact_json_key(s: str, key_lower: str) -> (str, bool) {
                     continue
                 }
                 cur += 1
-                while cur < n && (s.byte(cur) == ' ' || s.byte(cur) == '\t') {
+                while cur < n && is_json_ws(s.byte(cur)) {
                     cur += 1
                 }
-                out.push_str(s[pos..cur])
-                let (quoted, qchar, end_pos) = consume_quoted_or_token(s, cur, n)
-                if quoted {
-                    let val_esc = s.byte(cur) == '\\'
-                    if val_esc { out.push_byte('\\') }
-                    out.push_byte(qchar)
-                    out.push_str("[REDACTED]")
-                    if val_esc { out.push_byte('\\') }
-                    out.push_byte(qchar)
-                } else {
-                    out.push_str("[REDACTED]")
+                if is_already_redacted(s, cur, n) {
+                    out.push_str(s[pos..cur])
+                    pos = cur
+                    continue
                 }
+                out.push_str(s[pos..cur])
+                let (quoted, closed, val_bs, qchar, end_pos) = consume_quoted_or_token(s, cur, n)
+                emit_redacted_value(mut out, quoted, closed, val_bs, qchar)
                 changed = true
                 pos = end_pos
             }
@@ -253,24 +567,167 @@ priv fn redact_json_key(s: str, key_lower: str) -> (str, bool) {
             }
         }
     }
+    if !changed { return (move s, false) }
     let text = out.to_str() ?? ""
-    (move text, changed)
+    (move text, true)
+}
+
+priv fn redact_jwts(move s: str) -> (str, bool) {
+    if find_exact_from(s, "eyJ", 0).is_none() {
+        return (move s, false)
+    }
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let n = s.len()
+    let changed = false
+    while pos < n {
+        match find_exact_from(s, "eyJ", pos) {
+            .Some(idx) => {
+                let boundary_ok = idx == 0
+                    || (!is_ascii_alnum(s.byte(idx - 1)) && s.byte(idx - 1) != '_' && s.byte(idx - 1) != '-')
+                if !boundary_ok {
+                    out.push_str(s[pos..(idx + 3)])
+                    pos = idx + 3
+                    continue
+                }
+                let cur = idx
+                while cur < n && is_b64url_byte(s.byte(cur)) {
+                    cur += 1
+                }
+                let seg1_len = cur - idx
+                if seg1_len < 6 || cur >= n || s.byte(cur) != '.' {
+                    out.push_str(s[pos..(idx + 3)])
+                    pos = idx + 3
+                    continue
+                }
+                cur += 1
+                let seg2_start = cur
+                while cur < n && is_b64url_byte(s.byte(cur)) {
+                    cur += 1
+                }
+                let seg2_len = cur - seg2_start
+                if seg2_len < 4 || cur >= n || s.byte(cur) != '.' {
+                    out.push_str(s[pos..(idx + 3)])
+                    pos = idx + 3
+                    continue
+                }
+                cur += 1
+                let seg3_start = cur
+                while cur < n && is_b64url_byte(s.byte(cur)) {
+                    cur += 1
+                }
+                let seg3_len = cur - seg3_start
+                if seg3_len < 3 {
+                    out.push_str(s[pos..(idx + 3)])
+                    pos = idx + 3
+                    continue
+                }
+                while cur + 1 < n && s.byte(cur) == '.' && is_b64url_byte(s.byte(cur + 1)) {
+                    cur += 1
+                    while cur < n && is_b64url_byte(s.byte(cur)) {
+                        cur += 1
+                    }
+                }
+                out.push_str(s[pos..idx])
+                out.push_str("[REDACTED]")
+                changed = true
+                pos = cur
+            }
+            .None => {
+                out.push_str(s[pos..n])
+                pos = n
+            }
+        }
+    }
+    if !changed { return (move s, false) }
+    let text = out.to_str() ?? ""
+    (move text, true)
 }
 
 pub fn sanitize_output(raw: str, max_bytes: u64) -> SanitizedOutput {
-    let (s1, r1) = redact_prefix(raw, "bearer ")
-    let (s2, r2) = redact_prefix(s1, "pveapitoken=")
-    let (s3, r3) = redact_prefix(s2, "basic ")
-    let (s4, r4) = redact_prefix(s3, "token=")
-    let (s5, r5) = redact_json_key(s4, "token")
-    let (s6, r6) = redact_json_key(s5, "access_token")
-    let (s7, r7) = redact_json_key(s6, "refresh_token")
-    let redacted = r1 || r2 || r3 || r4 || r5 || r6 || r7
-    if s7.len() <= max_bytes {
-        SanitizedOutput { text: move s7, truncated: false, redacted }
+    let pre_cap: u64 = if max_bytes >= MAX_SANITIZE_INPUT_BYTES / 2 {
+        MAX_SANITIZE_INPUT_BYTES
     } else {
-        let cut = s7.floor_char_boundary(max_bytes)
-        let clipped = s7[0..cut].clone()
+        let doubled = max_bytes * 2
+        let with_headroom = max_bytes + 4096
+        let desired = if doubled > with_headroom { doubled } else { with_headroom }
+        if desired > MAX_SANITIZE_INPUT_BYTES { MAX_SANITIZE_INPUT_BYTES } else { desired }
+    }
+    let pre_truncated = raw.len() > pre_cap
+    let s = if pre_truncated {
+        let pre_cut = raw.floor_char_boundary(pre_cap)
+        raw[0..pre_cut].clone()
+    } else {
+        raw.clone()
+    }
+    let redacted = false
+
+    let (s, r) = redact_pem_blocks(move s)
+    redacted = redacted || r
+
+    let (s, r) = redact_auth_scheme(move s, "bearer")
+    redacted = redacted || r
+    let (s, r) = redact_auth_scheme(move s, "basic")
+    redacted = redacted || r
+
+    let kv_prefixes: [str] = [
+        "pveapitoken=",
+        "access_token=",
+        "refresh_token=",
+        "id_token=",
+        "client_secret=",
+        "api_key=",
+        "password=",
+        "authorization=",
+        "cookie=",
+        "x-csrf-token=",
+        "token=",
+    ]
+    for p in kv_prefixes {
+        let (next, r) = redact_prefix(move s, p)
+        s = move next
+        redacted = redacted || r
+    }
+
+    let hdr_prefixes: [str] = [
+        "authorization:",
+        "set-cookie:",
+        "cookie:",
+        "x-csrf-token:",
+    ]
+    for h in hdr_prefixes {
+        let (next, r) = redact_header_line(move s, h)
+        s = move next
+        redacted = redacted || r
+    }
+
+    let json_keys: [str] = [
+        "token",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "password",
+        "client_secret",
+        "api_key",
+        "authorization",
+        "cookie",
+        "x-csrf-token",
+        "pveapitoken",
+    ]
+    for k in json_keys {
+        let (next, r) = redact_json_key(move s, k)
+        s = move next
+        redacted = redacted || r
+    }
+
+    let (s, r) = redact_jwts(move s)
+    redacted = redacted || r
+
+    if s.len() <= max_bytes {
+        SanitizedOutput { text: move s, truncated: pre_truncated, redacted }
+    } else {
+        let cut = s.floor_char_boundary(max_bytes)
+        let clipped = s[0..cut].clone()
         SanitizedOutput { text: move clipped, truncated: true, redacted }
     }
 }
