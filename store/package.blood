@@ -1,6 +1,6 @@
 Package {
     name: "homelab_obs_store"
-    caps: [.Clock, .Fs, .Stdio, .Random]
+    caps: [.Clock, .Fs, .Stdio]
     deps: [
         Dep { name: "homelab_obs_core", source: .Path { path: "../core" }, caps: [] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }

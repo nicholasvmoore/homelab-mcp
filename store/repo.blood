@@ -87,11 +87,93 @@ priv fn scalar_u64(q: sql.Query) -> u64 needs { sql.Db } fails { StoreError } {
     }
 }
 
+priv fn tx_scalar_u64(tx: sql.Tx, q: sql.Query) -> u64 needs { sql.Db } fails { sql.Error } {
+    let n: i64 = tx.scalar<i64>(q)?
+    if n < 0 { 0u64 } else { n.to_u64() }
+}
+
 priv fn contains_nul(s: str) -> bool {
     for i in 0..s.len() {
         if s.byte(i) == 0u8 { return true }
     }
     false
+}
+
+priv fn has_control_char(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7F { return true }
+    }
+    false
+}
+
+priv fn has_whitespace_or_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20 || b == 0x7F { return true }
+    }
+    false
+}
+
+priv fn has_dotdot_segment(path: str) -> bool {
+    let n = path.len()
+    let seg_start: u64 = 0
+    for i in 0..=n {
+        let at_sep = i == n || path.byte(i) == '/' || path.byte(i) == '\\'
+        if at_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2 && path.byte(seg_start) == '.' && path.byte(seg_start + 1) == '.' {
+                return true
+            }
+            seg_start = i + 1
+        }
+    }
+    false
+}
+
+priv fn validate_policy_action(action: str) fails { StoreError } {
+    if action.is_empty() || action.len() > 128 || has_whitespace_or_control(action) {
+        fail .InvalidInput
+    }
+    if action.starts_with("admin:") {
+        if action.len() <= 6 { fail .InvalidInput }
+        return ()
+    }
+    if action.starts_with("tool:") {
+        if action.len() <= 5 { fail .InvalidInput }
+        return ()
+    }
+    fail .InvalidInput
+}
+
+priv fn strip_control_chars(s: str) -> str {
+    if !has_control_char(s) { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7F {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn scrub_audit_str(raw: str, max_bytes: u64) -> (str, bool, bool) {
+    let cleaned = strip_control_chars(raw)
+    let out = homelab_obs_core.sanitize_output(cleaned, max_bytes)
+    (out.text, out.truncated, out.redacted)
+}
+
+priv fn scrub_audit_opt(raw: Option<str>, max_bytes: u64) -> (Option<str>, bool, bool) {
+    match raw {
+        .Some(s) => {
+            let (t, tr, rd) = scrub_audit_str(s, max_bytes)
+            (.Some(move t), tr, rd)
+        }
+        .None => (.None, false, false)
+    }
 }
 
 /// Apply all pending forward-only schema migrations idempotently.
@@ -118,6 +200,10 @@ pub fn get_gateway_settings() -> GatewaySettings needs { sql.Db, sql.sqlite.Sqli
 }
 
 pub fn upsert_gateway_settings(s: GatewaySettings) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    match try homelab_obs_core.validate_ident(s.server_name) {
+        .Ok(_) => ()
+        .Err(e) => fail .Config(e)
+    }
     try {
         sql.tx_write(|mut tx: sql.Tx| -> () {
             let _ = tx.exec(sql"""
@@ -253,87 +339,96 @@ pub fn import_obs_config(cfg: homelab_obs_core.ObsConfig, now_ts: str) needs { s
 }
 
 pub fn export_obs_config() -> homelab_obs_core.ObsConfig needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
-    let settings = get_gateway_settings()?
+    try {
+        sql.tx_with(sql.TxMode.ReadOnly, |mut tx: sql.Tx| -> homelab_obs_core.ObsConfig {
+            let settings = tx.query_one<GatewaySettings>(sql"""
+                SELECT id, server_name, max_output_bytes, tailscale_enabled,
+                       allow_command_mutations, audit_max_rows, audit_next_seq
+                FROM gateway_settings
+                WHERE id = 1
+            """)?
 
-    let res_rows = query_all_q<ResolverRow>(sql"SELECT name, ip FROM resolvers ORDER BY rowid ASC")?
-    let resolvers: Vec<homelab_obs_core.ResolverConfig> = []
-    for r in res_rows {
-        resolvers.push(homelab_obs_core.ResolverConfig { name: r.name.clone(), ip: r.ip.clone() })
-    }
+            let res_rows = tx.query_as<ResolverRow>(sql"SELECT name, ip FROM resolvers ORDER BY rowid ASC")?
+            let resolvers: Vec<homelab_obs_core.ResolverConfig> = []
+            for r in res_rows {
+                resolvers.push(homelab_obs_core.ResolverConfig { name: r.name.clone(), ip: r.ip.clone() })
+            }
 
-    let prom_rows = query_all_q<PrometheusRow>(sql"SELECT name, ssh_target, url FROM prometheus_instances ORDER BY rowid ASC")?
-    let prometheus: Vec<homelab_obs_core.PrometheusConfig> = []
-    for p in prom_rows {
-        prometheus.push(homelab_obs_core.PrometheusConfig {
-            name: p.name.clone(),
-            ssh_target: p.ssh_target.clone(),
-            url: p.url.clone(),
-        })
-    }
+            let prom_rows = tx.query_as<PrometheusRow>(sql"SELECT name, ssh_target, url FROM prometheus_instances ORDER BY rowid ASC")?
+            let prometheus: Vec<homelab_obs_core.PrometheusConfig> = []
+            for p in prom_rows {
+                prometheus.push(homelab_obs_core.PrometheusConfig {
+                    name: p.name.clone(),
+                    ssh_target: p.ssh_target.clone(),
+                    url: p.url.clone(),
+                })
+            }
 
-    let pve_rows = query_all_q<ProxmoxRow>(sql"SELECT name, ssh_target FROM proxmox_nodes ORDER BY rowid ASC")?
-    let proxmox: Vec<homelab_obs_core.ProxmoxConfig> = []
-    for p in pve_rows {
-        proxmox.push(homelab_obs_core.ProxmoxConfig {
-            name: p.name.clone(),
-            ssh_target: p.ssh_target.clone(),
-        })
-    }
+            let pve_rows = tx.query_as<ProxmoxRow>(sql"SELECT name, ssh_target FROM proxmox_nodes ORDER BY rowid ASC")?
+            let proxmox: Vec<homelab_obs_core.ProxmoxConfig> = []
+            for p in pve_rows {
+                proxmox.push(homelab_obs_core.ProxmoxConfig {
+                    name: p.name.clone(),
+                    ssh_target: p.ssh_target.clone(),
+                })
+            }
 
-    let probe_rows = query_all_q<NamedProbeRow>(sql"SELECT name, description, ssh_target, command, expect_contains FROM named_probes ORDER BY rowid ASC")?
-    let probes: Vec<homelab_obs_core.NamedProbeConfig> = []
-    for pr in probe_rows {
-        probes.push(homelab_obs_core.NamedProbeConfig {
-            name: pr.name.clone(),
-            description: pr.description.clone(),
-            ssh_target: pr.ssh_target.clone(),
-            command: pr.command.clone(),
-            expect_contains: pr.expect_contains.clone(),
-        })
-    }
+            let probe_rows = tx.query_as<NamedProbeRow>(sql"SELECT name, description, ssh_target, command, expect_contains FROM named_probes ORDER BY rowid ASC")?
+            let probes: Vec<homelab_obs_core.NamedProbeConfig> = []
+            for pr in probe_rows {
+                probes.push(homelab_obs_core.NamedProbeConfig {
+                    name: pr.name.clone(),
+                    description: pr.description.clone(),
+                    ssh_target: pr.ssh_target.clone(),
+                    command: pr.command.clone(),
+                    expect_contains: pr.expect_contains.clone(),
+                })
+            }
 
-    let up_rows = query_all_q<UpstreamRecord>(sql"""
-        SELECT id, description, transport, command_or_url, args_json,
-               timeout_s, idle_timeout_s, max_output_bytes, enabled, updated_at
-        FROM upstreams
-        WHERE enabled = 1 AND transport = 'stdio'
-        ORDER BY rowid ASC
-    """)?
-    let upstreams: Vec<homelab_obs_core.UpstreamConfig> = []
-    for u in up_rows {
-        let args = match try std.json.decode<Vec<str>>(u.args_json) {
-            .Ok(v) => move v
-            .Err(_) => fail .InvalidJson
-        }
-        let tool_rows = query_all_q<SingleStrRow>(sql"""
-            SELECT tool_name AS val
-            FROM tools
-            WHERE upstream_id = ${u.id} AND allowlisted = 1
-            ORDER BY rowid ASC
-        """)?
-        let allowed_tools: Vec<str> = []
-        for t in tool_rows {
-            allowed_tools.push(t.val.clone())
-        }
-        upstreams.push(homelab_obs_core.UpstreamConfig {
-            name: u.id.clone(),
-            description: u.description.clone(),
-            command: u.command_or_url.clone(),
-            args: move args,
-            allowed_tools: move allowed_tools,
-            timeout_s: u.timeout_s,
-        })
-    }
+            let up_rows = tx.query_as<UpstreamRecord>(sql"""
+                SELECT id, description, transport, command_or_url, args_json,
+                       timeout_s, idle_timeout_s, max_output_bytes, enabled, updated_at
+                FROM upstreams
+                WHERE enabled = 1 AND transport = 'stdio'
+                ORDER BY rowid ASC
+            """)?
+            let upstreams: Vec<homelab_obs_core.UpstreamConfig> = []
+            for u in up_rows {
+                let args = std.json.decode<Vec<str>>(u.args_json)?
+                let tool_rows = tx.query_as<SingleStrRow>(sql"""
+                    SELECT tool_name AS val
+                    FROM tools
+                    WHERE upstream_id = ${u.id} AND allowlisted = 1
+                    ORDER BY rowid ASC
+                """)?
+                let allowed_tools: Vec<str> = []
+                for t in tool_rows {
+                    allowed_tools.push(t.val.clone())
+                }
+                upstreams.push(homelab_obs_core.UpstreamConfig {
+                    name: u.id.clone(),
+                    description: u.description.clone(),
+                    command: u.command_or_url.clone(),
+                    args: move args,
+                    allowed_tools: move allowed_tools,
+                    timeout_s: u.timeout_s,
+                })
+            }
 
-    homelab_obs_core.ObsConfig {
-        server_name: settings.server_name,
-        max_output_bytes: settings.max_output_bytes,
-        resolvers: move resolvers,
-        prometheus: move prometheus,
-        proxmox: move proxmox,
-        probes: move probes,
-        upstreams: move upstreams,
-        tailscale_enabled: settings.tailscale_enabled,
+            homelab_obs_core.ObsConfig {
+                server_name: settings.server_name,
+                max_output_bytes: settings.max_output_bytes,
+                resolvers: move resolvers,
+                prometheus: move prometheus,
+                proxmox: move proxmox,
+                probes: move probes,
+                upstreams: move upstreams,
+                tailscale_enabled: settings.tailscale_enabled,
+            }
+        })?
+    } catch {
+        std.json.Bad { .. } => fail StoreError.InvalidJson
+        e => fail map_sql_error(e)
     }
 }
 
@@ -524,8 +619,11 @@ pub fn upsert_probe(p: homelab_obs_core.NamedProbeConfig) needs { sql.Db, sql.sq
         .Ok(_) => ()
         .Err(e) => fail .Config(e)
     }
-    if p.command.is_empty() || p.command.len() > 512 {
+    if p.command.is_empty() || p.command.len() > 512 || has_control_char(p.command) {
         fail .Config(.EmptyCommand)
+    }
+    if p.description.len() > 256 || has_control_char(p.description) {
+        fail .Config(.InvalidName)
     }
     let _ = exec_q(sql"""
         INSERT INTO named_probes (name, description, ssh_target, command, expect_contains)
@@ -564,6 +662,37 @@ pub fn list_probes() -> Vec<homelab_obs_core.NamedProbeConfig> needs { sql.Db, s
 // --- Upstreams ---
 
 pub fn upsert_upstream(u: UpstreamRecord) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    match try homelab_obs_core.validate_ident(u.id) {
+        .Ok(_) => ()
+        .Err(e) => fail .Config(e)
+    }
+    if u.id.contains("__") {
+        fail .Config(.InvalidName)
+    }
+    if u.command_or_url.is_empty()
+        || u.command_or_url.len() > 512
+        || has_control_char(u.command_or_url)
+    {
+        fail .Config(.EmptyCommand)
+    }
+    if u.transport == "streamable_http" {
+        match try homelab_obs_core.validate_http_url(u.command_or_url) {
+            .Ok(_) => ()
+            .Err(e) => fail .Config(e)
+        }
+    }
+    if u.description.len() > 256 || has_control_char(u.description) {
+        fail .Config(.InvalidName)
+    }
+    let args = match try std.json.decode<Vec<str>>(u.args_json) {
+        .Ok(v) => move v
+        .Err(_) => fail .InvalidJson
+    }
+    for i in 0..args.len() {
+        if args[i].len() > 512 || has_control_char(args[i]) {
+            fail .Config(.InvalidName)
+        }
+    }
     let _ = exec_q(sql"""
         INSERT INTO upstreams (
             id, description, transport, command_or_url, args_json,
@@ -841,6 +970,7 @@ pub fn list_roles() -> Vec<RoleRecord> needs { sql.Db, sql.sqlite.Sqlite } fails
 }
 
 pub fn add_role_policy(p: RolePolicyRecord) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    validate_policy_action(p.action)?
     let _ = exec_q(sql"""
         INSERT INTO role_policies (id, role_id, effect, action, allowed_targets_json)
         VALUES (${p.id}, ${p.role_id}, ${p.effect}, ${p.action}, ${p.allowed_targets_json})
@@ -918,30 +1048,51 @@ pub fn list_effective_role_ids(principal_id: str) -> Vec<str> needs { sql.Db, sq
 // --- Admin Auth ---
 
 pub fn has_admin_iam_principal() -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
-    let enabled = query_all_q<SingleStrRow>(sql"""
-        SELECT id AS val FROM principals WHERE enabled = 1 ORDER BY id ASC
-    """)?
-    for row in enabled {
-        let role_ids = list_effective_role_ids(row.val)?
-        let has_allow = false
-        let has_deny = false
-        for rid in role_ids {
-            let policies = list_role_policies(rid)?
-            for pol in policies {
-                let matches = pol.action == "admin.iam"
-                    || pol.action == "admin.*"
-                    || pol.action == "*"
-                if matches {
-                    if pol.effect == "deny" { has_deny = true }
-                    if pol.effect == "allow" { has_allow = true }
+    try {
+        sql.tx_with(sql.TxMode.ReadOnly, |mut tx: sql.Tx| -> bool {
+            let enabled = tx.query_as<SingleStrRow>(sql"""
+                SELECT id AS val FROM principals WHERE enabled = 1 ORDER BY id ASC
+            """)?
+            for row in enabled {
+                let role_rows = tx.query_as<SingleStrRow>(sql"""
+                    SELECT role_id AS val FROM principal_roles WHERE principal_id = ${row.val}
+                    UNION
+                    SELECT gr.role_id AS val
+                    FROM group_roles gr
+                    INNER JOIN principal_groups pg ON pg.group_id = gr.group_id
+                    WHERE pg.principal_id = ${row.val}
+                    ORDER BY val ASC
+                """)?
+                let has_allow = false
+                let has_deny = false
+                for rrow in role_rows {
+                    let policies = tx.query_as<RolePolicyRecord>(sql"""
+                        SELECT id, role_id, effect, action, allowed_targets_json
+                        FROM role_policies
+                        WHERE role_id = ${rrow.val}
+                        ORDER BY id ASC
+                    """)?
+                    for pol in policies {
+                        // Match core/iam.blood colon-delimited, plane-isolated admin IAM actions.
+                        // Bare "*" and legacy dot-delimited names are intentionally excluded.
+                        let matches = pol.action == "admin:iam:manage"
+                            || pol.action == "admin:iam:*"
+                            || pol.action == "admin:*"
+                        if matches {
+                            if pol.effect == "deny" { has_deny = true }
+                            if pol.effect == "allow" { has_allow = true }
+                        }
+                    }
+                }
+                if has_allow && !has_deny {
+                    return true
                 }
             }
-        }
-        if has_allow && !has_deny {
-            return true
-        }
+            false
+        })?
+    } catch {
+        e => fail map_sql_error(e)
     }
-    false
 }
 
 pub fn upsert_admin_credential(c: AdminCredentialRecord) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
@@ -993,6 +1144,22 @@ pub fn prune_expired_sessions(now_s: i64) -> i64 needs { sql.Db, sql.sqlite.Sqli
 // --- Fixed-Slot Audit Ring ---
 
 pub fn append_audit_event(ev: AuditEventInput) -> AuditRecord needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let (ts, t1, r1) = scrub_audit_str(ev.ts, 64)
+    let (event_id, t2, r2) = scrub_audit_str(ev.event_id, 128)
+    let (plane, t3, r3) = scrub_audit_str(ev.plane, 32)
+    let (event_type, t4, r4) = scrub_audit_str(ev.event_type, 64)
+    let (principal_id, t5, r5) = scrub_audit_opt(ev.principal_id, 128)
+    let (auth_method, t6, r6) = scrub_audit_opt(ev.auth_method, 32)
+    let (cred_id, t7, r7) = scrub_audit_opt(ev.cred_id, 32)
+    let (action, t8, r8) = scrub_audit_str(ev.action, 128)
+    let (target, t9, r9) = scrub_audit_opt(ev.target, 256)
+    let (decision, t10, r10) = scrub_audit_str(ev.decision, 32)
+    let (deny_reason, t11, r11) = scrub_audit_opt(ev.deny_reason, 128)
+    let (rule_id, t12, r12) = scrub_audit_opt(ev.rule_id, 128)
+    let (outcome, t13, r13) = scrub_audit_str(ev.outcome, 64)
+    let truncated = ev.truncated || t1 || t2 || t3 || t4 || t5 || t6 || t7 || t8 || t9 || t10 || t11 || t12 || t13
+    let redacted = ev.redacted || r1 || r2 || r3 || r4 || r5 || r6 || r7 || r8 || r9 || r10 || r11 || r12 || r13
+
     try {
         sql.tx_write(|mut tx: sql.Tx| -> AuditRecord {
             let st = tx.query_one<AuditCursorState>(sql"""
@@ -1015,32 +1182,32 @@ pub fn append_audit_event(ev: AuditEventInput) -> AuditRecord needs { sql.Db, sq
                     decision, deny_reason, rule_id, outcome,
                     duration_ms, output_bytes, truncated, redacted
                 ) VALUES (
-                    $slot, $seq, ${ev.ts}, ${ev.event_id}, ${ev.plane}, ${ev.event_type},
-                    ${ev.principal_id}, ${ev.auth_method}, ${ev.cred_id}, ${ev.action}, ${ev.target},
-                    ${ev.decision}, ${ev.deny_reason}, ${ev.rule_id}, ${ev.outcome},
-                    ${ev.duration_ms}, ${ev.output_bytes}, ${ev.truncated}, ${ev.redacted}
+                    $slot, $seq, $ts, $event_id, $plane, $event_type,
+                    $principal_id, $auth_method, $cred_id, $action, $target,
+                    $decision, $deny_reason, $rule_id, $outcome,
+                    ${ev.duration_ms}, ${ev.output_bytes}, $truncated, $redacted
                 )
             """)?
             AuditRecord {
                 slot: slot,
                 seq: seq,
-                ts: ev.ts.clone(),
-                event_id: ev.event_id.clone(),
-                plane: ev.plane.clone(),
-                event_type: ev.event_type.clone(),
-                principal_id: ev.principal_id.clone(),
-                auth_method: ev.auth_method.clone(),
-                cred_id: ev.cred_id.clone(),
-                action: ev.action.clone(),
-                target: ev.target.clone(),
-                decision: ev.decision.clone(),
-                deny_reason: ev.deny_reason.clone(),
-                rule_id: ev.rule_id.clone(),
-                outcome: ev.outcome.clone(),
+                ts: ts.clone(),
+                event_id: event_id.clone(),
+                plane: plane.clone(),
+                event_type: event_type.clone(),
+                principal_id: principal_id.clone(),
+                auth_method: auth_method.clone(),
+                cred_id: cred_id.clone(),
+                action: action.clone(),
+                target: target.clone(),
+                decision: decision.clone(),
+                deny_reason: deny_reason.clone(),
+                rule_id: rule_id.clone(),
+                outcome: outcome.clone(),
                 duration_ms: ev.duration_ms,
                 output_bytes: ev.output_bytes,
-                truncated: ev.truncated,
-                redacted: ev.redacted,
+                truncated: truncated,
+                redacted: redacted,
             }
         })?
     } catch {
@@ -1082,32 +1249,56 @@ pub fn list_audit_events(filter: AuditFilter) -> Vec<AuditRecord> needs { sql.Db
 // --- Overview Counts & Backup ---
 
 pub fn get_overview_counts() -> OverviewCounts needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
-    OverviewCounts {
-        resolvers: scalar_u64(sql"SELECT COUNT(*) FROM resolvers")?,
-        prometheus_instances: scalar_u64(sql"SELECT COUNT(*) FROM prometheus_instances")?,
-        proxmox_nodes: scalar_u64(sql"SELECT COUNT(*) FROM proxmox_nodes")?,
-        named_probes: scalar_u64(sql"SELECT COUNT(*) FROM named_probes")?,
-        upstreams: scalar_u64(sql"SELECT COUNT(*) FROM upstreams")?,
-        enabled_upstreams: scalar_u64(sql"SELECT COUNT(*) FROM upstreams WHERE enabled = 1")?,
-        tools: scalar_u64(sql"SELECT COUNT(*) FROM tools")?,
-        allowlisted_tools: scalar_u64(sql"SELECT COUNT(*) FROM tools WHERE allowlisted = 1")?,
-        principals: scalar_u64(sql"SELECT COUNT(*) FROM principals")?,
-        enabled_principals: scalar_u64(sql"SELECT COUNT(*) FROM principals WHERE enabled = 1")?,
-        groups: scalar_u64(sql"SELECT COUNT(*) FROM groups")?,
-        active_certs: scalar_u64(sql"SELECT COUNT(*) FROM principal_credentials WHERE status = 'active'")?,
-        revoked_certs: scalar_u64(sql"SELECT COUNT(*) FROM principal_credentials WHERE status = 'revoked'")?,
-        trusted_cas: scalar_u64(sql"SELECT COUNT(*) FROM trusted_cas WHERE active = 1")?,
-        roles: scalar_u64(sql"SELECT COUNT(*) FROM roles")?,
-        audit_events: scalar_u64(sql"SELECT COUNT(*) FROM audit_events")?,
+    try {
+        sql.tx_with(sql.TxMode.ReadOnly, |mut tx: sql.Tx| -> OverviewCounts {
+            OverviewCounts {
+                resolvers: tx_scalar_u64(tx, sql"SELECT COUNT(*) FROM resolvers")?,
+                prometheus_instances: tx_scalar_u64(tx, sql"SELECT COUNT(*) FROM prometheus_instances")?,
+                proxmox_nodes: tx_scalar_u64(tx, sql"SELECT COUNT(*) FROM proxmox_nodes")?,
+                named_probes: tx_scalar_u64(tx, sql"SELECT COUNT(*) FROM named_probes")?,
+                upstreams: tx_scalar_u64(tx, sql"SELECT COUNT(*) FROM upstreams")?,
+                enabled_upstreams: tx_scalar_u64(tx, sql"SELECT COUNT(*) FROM upstreams WHERE enabled = 1")?,
+                tools: tx_scalar_u64(tx, sql"SELECT COUNT(*) FROM tools")?,
+                allowlisted_tools: tx_scalar_u64(tx, sql"SELECT COUNT(*) FROM tools WHERE allowlisted = 1")?,
+                principals: tx_scalar_u64(tx, sql"SELECT COUNT(*) FROM principals")?,
+                enabled_principals: tx_scalar_u64(tx, sql"SELECT COUNT(*) FROM principals WHERE enabled = 1")?,
+                groups: tx_scalar_u64(tx, sql"SELECT COUNT(*) FROM groups")?,
+                active_certs: tx_scalar_u64(tx, sql"SELECT COUNT(*) FROM principal_credentials WHERE status = 'active'")?,
+                revoked_certs: tx_scalar_u64(tx, sql"SELECT COUNT(*) FROM principal_credentials WHERE status = 'revoked'")?,
+                trusted_cas: tx_scalar_u64(tx, sql"SELECT COUNT(*) FROM trusted_cas WHERE active = 1")?,
+                roles: tx_scalar_u64(tx, sql"SELECT COUNT(*) FROM roles")?,
+                audit_events: tx_scalar_u64(tx, sql"SELECT COUNT(*) FROM audit_events")?,
+            }
+        })?
+    } catch {
+        e => fail map_sql_error(e)
     }
 }
 
 /// Checkpoint the WAL (`TRUNCATE`) and atomically copy the consistent main
-/// database file to `out_path` under an immediate write-lock guard.
+/// database file to `out_path` with mode `0600` under an immediate write-lock guard.
 pub fn checkpoint_and_backup(out_path: str) -> sql.sqlite.CheckpointStatus needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { StoreError } {
-    if out_path.is_empty() || contains_nul(out_path) {
+    if out_path.is_empty()
+        || contains_nul(out_path)
+        || has_control_char(out_path)
+        || has_dotdot_segment(out_path)
+    {
         fail .InvalidInput
     }
+    let out_is_symlink = try {
+        if std.sys.Fs.exists(out_path)? {
+            let st = std.sys.Fs.lstat(out_path)?
+            st.kind is .Symlink
+        } else {
+            false
+        }
+    } catch {
+        std.sys.IoError { .. } => fail StoreError.InvalidInput
+    }
+    if out_is_symlink {
+        fail .InvalidInput
+    }
+
     let status = try {
         sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?
     } catch {
@@ -1134,20 +1325,53 @@ pub fn checkpoint_and_backup(out_path: str) -> sql.sqlite.CheckpointStatus needs
         }
         .None => fail .InvalidInput
     }
-    if src_path == out_path {
+
+    let src_resolved = try {
+        std.sys.Fs.resolve(src_path)?
+    } catch {
+        std.sys.IoError { .. } => fail StoreError.Io
+    }
+    let out_resolved = try {
+        std.sys.Fs.resolve(out_path)?
+    } catch {
+        std.sys.IoError { .. } => fail StoreError.InvalidInput
+    }
+    let wal_path = "${src_resolved}-wal"
+    let shm_path = "${src_resolved}-shm"
+    if out_resolved == src_resolved || out_resolved == wal_path || out_resolved == shm_path {
         fail .InvalidInput
     }
 
     // Hold an IMMEDIATE write transaction during the file copy so no concurrent
-    // SQL writer appends WAL frames between checkpoint and read.
+    // SQL writer appends WAL frames between checkpoint and read. Also verify the
+    // WAL file is absent or empty inside the write lock to catch any commit that
+    // raced between wal_checkpoint_mode(.Truncate) and BEGIN IMMEDIATE.
+    let wal_dirty = false
     try {
         sql.tx_write(|mut _tx: sql.Tx| -> () {
-            let bytes = std.sys.Fs.read(src_path)?
-            std.sys.Fs.write(out_path, bytes)?
+            if std.sys.Fs.exists(wal_path)? {
+                let wal_st = std.sys.Fs.stat(wal_path)?
+                if wal_st.len > 0 {
+                    wal_dirty = true
+                    return ()
+                }
+            }
+            let bytes = std.sys.Fs.read(src_resolved)?
+            let staged = std.sys.AtomicFile.create(out_resolved, 0o600u32)?
+            match try staged.write_all(bytes.view_of()) {
+                .Ok(_) => std.sys.AtomicFile.commit_durable(move staged, .Stable)?
+                .Err(e) => {
+                    std.sys.AtomicFile.abort(move staged)
+                    fail e
+                }
+            }
         })?
     } catch {
         std.sys.IoError { .. } => fail StoreError.Io
         e => fail map_sql_error(e)
+    }
+    if wal_dirty {
+        fail .Busy
     }
     status
 }

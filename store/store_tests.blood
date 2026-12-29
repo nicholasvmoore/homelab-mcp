@@ -425,25 +425,51 @@ test "store: principal, cert revocation, roles, policies, admin sessions, and CR
         let eff_roles = list_effective_role_ids("pr-admin")?
         assert eff_roles == ["role-iam-admin", "role-observer"]
 
-        // Before adding admin.iam allow policy, has_admin_iam_principal is false.
+        // Before adding admin IAM allow policy, has_admin_iam_principal is false.
         assert !has_admin_iam_principal()?
 
+        // Reject bare "*", legacy dot-delimited actions, missing suffix, and whitespace/control chars.
+        let bad_actions: [str] = ["*", "admin.iam", "admin.*", "admin:", "tool:", "admin:iam manage", "admin:iam\n"]
+        for i in 0..bad_actions.len() {
+            match try add_role_policy(RolePolicyRecord {
+                id: "pol-bad-$i",
+                role_id: "role-iam-admin",
+                effect: "allow",
+                action: bad_actions[i].clone(),
+                allowed_targets_json: .None,
+            }) {
+                .Err(.InvalidInput) => ()
+                _ => assert false
+            }
+        }
+
+        // Tool-plane allow does not grant admin IAM.
+        add_role_policy(RolePolicyRecord {
+            id: "pol-allow-tool",
+            role_id: "role-observer",
+            effect: "allow",
+            action: "tool:dns_lookup",
+            allowed_targets_json: .None,
+        })?
+        assert !has_admin_iam_principal()?
+
+        // Colon-delimited admin:iam:manage grants admin IAM.
         add_role_policy(RolePolicyRecord {
             id: "pol-allow-iam",
             role_id: "role-iam-admin",
             effect: "allow",
-            action: "admin.iam",
+            action: "admin:iam:manage",
             allowed_targets_json: .None,
         })?
         assert list_role_policies("role-iam-admin")?.len() == 1
         assert has_admin_iam_principal()?
 
-        // Explicit deny overrides allow.
+        // Explicit deny on admin:iam:* overrides allow.
         add_role_policy(RolePolicyRecord {
             id: "pol-deny-iam",
             role_id: "role-observer",
             effect: "deny",
-            action: "admin.iam",
+            action: "admin:iam:*",
             allowed_targets_json: .None,
         })?
         assert !has_admin_iam_principal()?
@@ -674,8 +700,16 @@ test "store: real file WAL DB has zero idle disk writes and checkpoint_and_backu
             assert wal_after == wal_before
             assert shm_after == shm_before
 
-            // Reject invalid backup targets.
+            // Reject invalid backup targets (empty, control char, dotdot traversal, live DB/WAL/SHM).
             match try checkpoint_and_backup("") {
+                .Err(.InvalidInput) => ()
+                _ => assert false
+            }
+            match try checkpoint_and_backup("${tmp.path()}/bad\nname.db") {
+                .Err(.InvalidInput) => ()
+                _ => assert false
+            }
+            match try checkpoint_and_backup("${tmp.path()}/../escape.db") {
                 .Err(.InvalidInput) => ()
                 _ => assert false
             }
@@ -683,14 +717,29 @@ test "store: real file WAL DB has zero idle disk writes and checkpoint_and_backu
                 .Err(.InvalidInput) => ()
                 _ => assert false
             }
+            match try checkpoint_and_backup(wal_path) {
+                .Err(.InvalidInput) => ()
+                _ => assert false
+            }
+            match try checkpoint_and_backup(shm_path) {
+                .Err(.InvalidInput) => ()
+                _ => assert false
+            }
+
+            // Pre-create backup_path with default 0644 permissions so we prove atomic replacement
+            // strictly enforces 0600 even when overwriting an existing file.
+            let pre_fd = std.sys.Fs.open(backup_path, .Truncate)?
+            std.sys.Fs.close_quiet(move pre_fd)
 
             // Checkpoint and create standalone backup.
             let ckpt = checkpoint_and_backup(backup_path)?
             assert ckpt.busy == 0
         }
 
-        // Open the backup file independently (without any -wal/-shm sidecars) and verify contents.
+        // Open the backup file independently (without any -wal/-shm sidecars), verify 0600 mode & contents.
         assert std.sys.Fs.exists(backup_path)?
+        let backup_st = std.sys.Fs.stat(backup_path)?
+        assert (backup_st.mode & 0o777u16) == 0o600u16
         provide { sql.sqlite.Open(backup_path, readers: 0, busy_ms: 2_000) } {
             assert init_schema()? == 0
             let restored = export_obs_config()?
@@ -700,5 +749,138 @@ test "store: real file WAL DB has zero idle disk writes and checkpoint_and_backu
             assert events[0].seq == 1
             assert events[0].event_id == "evt-1"
         }
+    }
+}
+
+test "store: input validation, role CHECK bounds, and audit scrubbing" {
+    let migs = migrations()
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: move migs) } {
+        // Reject invalid server_name in upsert_gateway_settings.
+        match try upsert_gateway_settings(GatewaySettings {
+            id: 1,
+            server_name: "-bad server!",
+            max_output_bytes: 65_536,
+            tailscale_enabled: false,
+            allow_command_mutations: true,
+            audit_max_rows: 10_000,
+            audit_next_seq: 1,
+        }) {
+            .Err(.Config(.InvalidName)) => ()
+            _ => assert false
+        }
+
+        // Reject control chars in probe command/description and oversized description.
+        match try upsert_probe(homelab_obs_core.NamedProbeConfig {
+            name: "p_ctrl",
+            description: "ok",
+            ssh_target: "ops@192.0.2.1",
+            command: "uptime\nwhoami",
+            expect_contains: .None,
+        }) {
+            .Err(.Config(.EmptyCommand)) => ()
+            _ => assert false
+        }
+        match try upsert_probe(homelab_obs_core.NamedProbeConfig {
+            name: "p_desc_ctrl",
+            description: "line1\r\nline2",
+            ssh_target: "ops@192.0.2.1",
+            command: "uptime",
+            expect_contains: .None,
+        }) {
+            .Err(.Config(.InvalidName)) => ()
+            _ => assert false
+        }
+        let long_desc = std.bytes.Bytes.new()
+        for _ in 0..300 { long_desc.push_byte('a') }
+        match try upsert_probe(homelab_obs_core.NamedProbeConfig {
+            name: "p_desc_long",
+            description: long_desc.to_str() ?? "",
+            ssh_target: "ops@192.0.2.1",
+            command: "uptime",
+            expect_contains: .None,
+        }) {
+            .Err(.Config(.InvalidName)) => ()
+            _ => assert false
+        }
+
+        // Reject invalid upstream id ("__"), invalid args_json, control char in args, bad HTTP URL.
+        match try upsert_upstream(UpstreamRecord {
+            id: "bad__name",
+            command_or_url: "/usr/local/bin/mcp",
+            updated_at: "2026-01-01T00:00:00Z",
+        }) {
+            .Err(.Config(.InvalidName)) => ()
+            _ => assert false
+        }
+        match try upsert_upstream(UpstreamRecord {
+            id: "bad-json",
+            command_or_url: "/usr/local/bin/mcp",
+            args_json: "{not_an_array}",
+            updated_at: "2026-01-01T00:00:00Z",
+        }) {
+            .Err(.InvalidJson) => ()
+            _ => assert false
+        }
+        match try upsert_upstream(UpstreamRecord {
+            id: "bad-arg-ctrl",
+            command_or_url: "/usr/local/bin/mcp",
+            args_json: "[\"ok\",\"bad\\narg\"]",
+            updated_at: "2026-01-01T00:00:00Z",
+        }) {
+            .Err(.Config(.InvalidName)) => ()
+            _ => assert false
+        }
+        match try upsert_upstream(UpstreamRecord {
+            id: "bad-http",
+            transport: "streamable_http",
+            command_or_url: "ftp://192.0.2.10/mcp",
+            updated_at: "2026-01-01T00:00:00Z",
+        }) {
+            .Err(.Config(.InvalidUrl)) => ()
+            _ => assert false
+        }
+
+        // Role CHECK constraints: max_output_bytes in 1024..262144, max_timeout_s in 1..20.
+        match try upsert_role(RoleRecord {
+            id: "role-bad-bytes",
+            max_output_bytes: .Some(512),
+        }) {
+            .Err(.Constraint) => ()
+            _ => assert false
+        }
+        match try upsert_role(RoleRecord {
+            id: "role-bad-timeout",
+            max_timeout_s: .Some(21),
+        }) {
+            .Err(.Constraint) => ()
+            _ => assert false
+        }
+
+        // Audit scrubbing: redact secrets, strip control chars, and cap field lengths.
+        let long_cred = std.bytes.Bytes.new()
+        for _ in 0..80 { long_cred.push_byte('x') }
+        let scrubbed = append_audit_event(AuditEventInput {
+            ts: "2026-01-01T00:00:00Z",
+            event_id: "evt-scrub",
+            plane: "mcp",
+            event_type: "tool_call",
+            principal_id: .Some("pr-1"),
+            auth_method: .Some("mtls"),
+            cred_id: .Some(long_cred.to_str() ?? ""),
+            action: "tool:prom\nBearer super_secret_token_999",
+            target: .Some("Authorization: Bearer another_secret_888"),
+            decision: "deny",
+            deny_reason: .Some("password=topsecretvalue123\r\nforged_line"),
+            rule_id: .Some("rule-1"),
+            outcome: "denied",
+        })?
+        assert scrubbed.redacted
+        assert scrubbed.truncated
+        assert scrubbed.action.len() <= 128
+        assert !scrubbed.action.contains("super_secret_token_999")
+        assert !scrubbed.action.contains("\n")
+        assert scrubbed.cred_id is .Some(cid) && cid.len() <= 32
+        assert scrubbed.target is .Some(tgt) && !tgt.contains("another_secret_888") && tgt.len() <= 256
+        assert scrubbed.deny_reason is .Some(dr) && !dr.contains("topsecretvalue123") && !dr.contains("\r") && !dr.contains("\n")
     }
 }
