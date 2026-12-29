@@ -78,7 +78,8 @@ priv fn deny_rule_matches_target(allowed_targets: Option<Vec<str>>, req_target: 
         .None => true
         .Some(targets) => match req_target {
             .Some(t) => vec_contains_str(targets, t)
-            .None => false
+            // Fail closed: an untargeted request cannot bypass a target-scoped deny rule.
+            .None => !targets.is_empty()
         }
     }
 }
@@ -255,7 +256,8 @@ pub fn resolve_default_target(
     }
 }
 
-/// Filter tool names for `tools/list` using the same policy engine as `tools/call`.
+/// Filter tool names for `tools/list` using the same policy engine as `tools/call`
+/// (evaluated with `target: .None`, preserving fail-closed explicit-deny dominance).
 /// Fails closed (returns empty list) if `tool_names` and `access_classes` lengths differ.
 pub fn filter_allowed_tool_names(
     principal: Principal,

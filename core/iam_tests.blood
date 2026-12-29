@@ -287,6 +287,80 @@ test "proof: explicit deny always dominates allow grants" (seed: u64, mut random
     assert denied_wild == .Deny { reason: .ExplicitDeny, rule_id: .Some("deny_any_target") }
 }
 
+test "proof: targetless request cannot bypass target-scoped explicit deny" {
+    let p = test_principal(true)
+    let roles: Vec<Role> = [
+        Role {
+            id: "allow_prom",
+            allows: [
+                GrantRule {
+                    id: "a_prom",
+                    action: "tool:prom_query",
+                    allowed_targets: .Some(["primary", "secondary"]),
+                },
+            ],
+        },
+        Role {
+            id: "deny_prom_primary",
+            denies: [
+                GrantRule {
+                    id: "d_prom_primary",
+                    action: "tool:prom_query",
+                    allowed_targets: .Some(["primary"]),
+                },
+            ],
+        },
+    ]
+
+    // Untargeted request MUST fail closed against the target-scoped deny rule.
+    let d_none = evaluate_policy(
+        p,
+        roles,
+        AuthzRequest {
+            plane: .Mcp,
+            action: "tool:prom_query",
+            access_class: .ReadOnly,
+            target: .None,
+        },
+        65_536,
+        20,
+    )
+    assert d_none == .Deny { reason: .ExplicitDeny, rule_id: .Some("d_prom_primary") }
+
+    // Explicit denied target is denied.
+    let d_primary = evaluate_policy(
+        p,
+        roles,
+        AuthzRequest {
+            plane: .Mcp,
+            action: "tool:prom_query",
+            access_class: .ReadOnly,
+            target: .Some("primary"),
+        },
+        65_536,
+        20,
+    )
+    assert d_primary == .Deny { reason: .ExplicitDeny, rule_id: .Some("d_prom_primary") }
+
+    // Explicit non-denied target remains allowed.
+    let d_secondary = evaluate_policy(
+        p,
+        roles,
+        AuthzRequest {
+            plane: .Mcp,
+            action: "tool:prom_query",
+            access_class: .ReadOnly,
+            target: .Some("secondary"),
+        },
+        65_536,
+        20,
+    )
+    assert d_secondary == .Allow { max_output_bytes: 65_536, max_timeout_s: 20 }
+
+    // filter_allowed_tool_names stays consistent with evaluate_policy (fail closed on target: .None).
+    assert filter_allowed_tool_names(p, roles, ["prom_query"], [.ReadOnly], 65_536, 20).is_empty()
+}
+
 test "proof: plane isolation prevents tool:* from granting admin:* and vice versa" (seed: u64, mut random: std.Tape) {
     let p = test_principal(true)
     let tool_only: Vec<Role> = [
@@ -551,6 +625,11 @@ test "proof: parse_rfc9440_client_cert accepts valid SF byte sequences and rejec
     assert parse_rfc9440_client_cert(":YWJjZA==:")? == "YWJjZA=="
     assert parse_rfc9440_client_cert(":YWJjZGU=:")? == "YWJjZGU="
     assert parse_rfc9440_client_cert(":+/09AZaz:")? == "+/09AZaz"
+    // RFC 8941 Section 4.2.7: unpadded base64 (len % 4 in {0, 2, 3}) is valid.
+    assert parse_rfc9440_client_cert(":YWJjZA:")? == "YWJjZA"
+    assert parse_rfc9440_client_cert(":YWJjZGU:")? == "YWJjZGU"
+    assert parse_rfc9440_client_cert(":ab:")? == "ab"
+    assert parse_rfc9440_client_cert(":abc:")? == "abc"
 
     // Framing and empty edge cases.
     assert (try parse_rfc9440_client_cert("")).is_err()
@@ -563,7 +642,7 @@ test "proof: parse_rfc9440_client_cert accepts valid SF byte sequences and rejec
     assert (try parse_rfc9440_client_cert(" :MIIBIjAN:")).is_err()
     assert (try parse_rfc9440_client_cert(":MIIBIjAN: ")).is_err()
 
-    // Multi-item, parameter, comma, whitespace, and padding smuggling.
+    // Multi-item, parameter, comma, whitespace, invalid length (len % 4 == 1), and padding smuggling.
     assert (try parse_rfc9440_client_cert(":YWJj:,:YWJj:")).is_err()
     assert (try parse_rfc9440_client_cert(":YWJj:, :YWJj:")).is_err()
     assert (try parse_rfc9440_client_cert(":YWJj:;param=1")).is_err()
@@ -571,12 +650,17 @@ test "proof: parse_rfc9440_client_cert accepts valid SF byte sequences and rejec
     assert (try parse_rfc9440_client_cert(":YW=j:")).is_err()
     assert (try parse_rfc9440_client_cert(":====:")).is_err()
     assert (try parse_rfc9440_client_cert(":A===:")).is_err()
-    assert (try parse_rfc9440_client_cert(":abc:")).is_err()
+    assert (try parse_rfc9440_client_cert(":a:")).is_err()
+    assert (try parse_rfc9440_client_cert(":abcde:")).is_err()
+    assert (try parse_rfc9440_client_cert(":AA=:")).is_err()
+    assert (try parse_rfc9440_client_cert(":YWJj=:")).is_err()
 
-    // Oversize header (> 16_384 bytes) rejected; valid large header accepted.
-    let ok_big = ":${make_repeat_ascii('A', 16_380)}:"
-    assert parse_rfc9440_client_cert(ok_big)?.len() == 16_380
-    let too_big = ":${make_repeat_ascii('A', 16_384)}:"
+    // Oversize header (> 24_576 bytes) rejected; 16 KiB DER (21_848 base64 chars) and max frame accepted.
+    let ok_16k_der = ":${make_repeat_ascii('A', 21_848)}:"
+    assert parse_rfc9440_client_cert(ok_16k_der)?.len() == 21_848
+    let ok_max = ":${make_repeat_ascii('A', 24_574)}:"
+    assert parse_rfc9440_client_cert(ok_max)?.len() == 24_574
+    let too_big = ":${make_repeat_ascii('A', 24_576)}:"
     assert (try parse_rfc9440_client_cert(too_big)).is_err()
 
     // Randomized forbidden byte injection inside a length-valid frame.

@@ -1,6 +1,7 @@
 namespace homelab_obs_core
 
-pub const MAX_RFC9440_CLIENT_CERT_BYTES: u64 = 16_384
+// Covers 16,384 decoded DER octets (21,848 base64 chars + 2 colons) with headroom per RFC 8941 Section 3.3.5.
+pub const MAX_RFC9440_CLIENT_CERT_BYTES: u64 = 24_576
 
 priv fn is_std_base64_data_byte(b: u8) -> bool {
     (b >= 'A' && b <= 'Z')
@@ -45,17 +46,22 @@ pub fn parse_rfc9440_client_cert(header_value: str) -> str fails { ValidationErr
     if b64_len == 0 {
         fail .Empty
     }
-    if b64_len % 4 != 0 {
-        fail .InvalidBounds
-    }
 
+    // RFC 8941 Section 4.2.7 permits both padded (len % 4 == 0) and unpadded
+    // (len % 4 != 1) standard base64 byte sequences.
     let pad_count: u64 = 0
     if header_value.byte(n - 2) == '=' {
+        if b64_len % 4 != 0 {
+            fail .InvalidBounds
+        }
         pad_count = 1
         if b64_len >= 2 && header_value.byte(n - 3) == '=' {
             pad_count = 2
         }
+    } else if b64_len % 4 == 1 {
+        fail .InvalidBounds
     }
+
     let data_end = (n - 1) - pad_count
     if data_end <= 1 {
         fail .InvalidBounds
