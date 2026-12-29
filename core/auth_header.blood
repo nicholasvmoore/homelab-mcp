@@ -1,0 +1,112 @@
+namespace homelab_obs_core
+
+pub const MAX_RFC9440_CLIENT_CERT_BYTES: u64 = 16_384
+
+priv fn is_std_base64_data_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '+'
+        || b == '/'
+}
+
+priv fn is_base64url_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+}
+
+/// Parse and validate an RFC 9440 `Client-Cert` Structured Field Byte Sequence
+/// (`:<base64-der>:`) and return the raw base64 DER string without framing colons.
+pub fn parse_rfc9440_client_cert(header_value: str) -> str fails { ValidationError } {
+    let n = header_value.len()
+    if n == 0 {
+        fail .Empty
+    }
+    if n > MAX_RFC9440_CLIENT_CERT_BYTES {
+        fail .TooLong
+    }
+    for i in 0..n {
+        let b = header_value.byte(i)
+        if b < 0x20 || b == 0x7F {
+            fail .ControlChar
+        }
+    }
+    if n == 2 && header_value.byte(0) == ':' && header_value.byte(1) == ':' {
+        fail .Empty
+    }
+    if n < 3 || header_value.byte(0) != ':' || header_value.byte(n - 1) != ':' {
+        fail .InvalidBounds
+    }
+
+    let b64_len = n - 2
+    if b64_len == 0 {
+        fail .Empty
+    }
+    if b64_len % 4 != 0 {
+        fail .InvalidBounds
+    }
+
+    let pad_count: u64 = 0
+    if header_value.byte(n - 2) == '=' {
+        pad_count = 1
+        if b64_len >= 2 && header_value.byte(n - 3) == '=' {
+            pad_count = 2
+        }
+    }
+    let data_end = (n - 1) - pad_count
+    if data_end <= 1 {
+        fail .InvalidBounds
+    }
+    for i in 1..data_end {
+        if !is_std_base64_data_byte(header_value.byte(i)) {
+            fail .InvalidBounds
+        }
+    }
+
+    header_value[1..(n - 1)].clone()
+}
+
+/// Constant-time byte-wise XOR string comparison for proxy shared secrets,
+/// CSRF tokens, and certificate thumbprint bindings.
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    let len_a = a.len()
+    let len_b = b.len()
+    let max_len = if len_a >= len_b { len_a } else { len_b }
+    let diff: u8 = if len_a == len_b { 0 } else { 1 }
+    for i in 0..max_len {
+        let ba: u8 = if i < len_a { a.byte(i) } else { 0 }
+        let bb: u8 = if i < len_b { b.byte(i) } else { 0 }
+        diff = diff | (ba ^ bb)
+    }
+    diff == 0
+}
+
+priv fn is_valid_s256_thumbprint(s: str) -> bool {
+    let n = s.len()
+    if n == 43 {
+        // RFC 8705 Section 3.1: unpadded base64url-encoded SHA-256 (32 bytes -> 43 chars).
+        for i in 0..43 {
+            if !is_base64url_byte(s.byte(i)) {
+                return false
+            }
+        }
+        true
+    } else if n == 64 {
+        (try validate_sha256_hex(s)).is_ok()
+    } else {
+        false
+    }
+}
+
+/// Constant-time RFC 8705 `cnf.x5t#S256` certificate thumbprint binding check.
+/// Accepts valid 43-char unpadded base64url or 64-char lowercase hex SHA-256 digests
+/// and fails closed on empty or malformed inputs.
+pub fn verify_cert_thumbprint_binding(presented_s256: str, expected_s256: str) -> bool {
+    let eq = constant_time_eq(presented_s256, expected_s256)
+    let valid_p = is_valid_s256_thumbprint(presented_s256)
+    let valid_e = is_valid_s256_thumbprint(expected_s256)
+    eq && valid_p && valid_e
+}
