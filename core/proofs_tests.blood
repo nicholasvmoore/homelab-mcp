@@ -655,3 +655,21 @@ test "proof: aggregator returns uniform error without leaking upstream existence
         assert result_text(r_bad_name) == "tool not available: no_separator_tool"
     }
 }
+
+test "proof: sanitize_output redacts wire-escaped authorization header without breaking adjacent JSON token" {
+    let wire = "Authorization: Bearer secret_e2e_bearer_1 PVEAPIToken=monitor@pam!ro=secret_e2e_pve_2 Basic secret_e2e_basic_3 token=secret_e2e_tok_4 {\\\"token\\\":\\\"secret_e2e_wire_8\\\",\\\"access_token\\\":\\\"secret_e2e_wire_acc_9\\\"}"
+    let out = sanitize_output(wire, 4096)
+    assert out.redacted
+    assert !out.text.contains("secret_e2e_bearer_1")
+    assert !out.text.contains("secret_e2e_pve_2")
+    assert !out.text.contains("secret_e2e_basic_3")
+    assert !out.text.contains("secret_e2e_tok_4")
+    assert !out.text.contains("secret_e2e_wire_8")
+    assert !out.text.contains("secret_e2e_wire_acc_9")
+
+    let wire_auth_key = "{\\\"authorization\\\":\\\"Bearer secret_e2e_wire_auth_10\\\",\\\"token\\\":\\\"secret_e2e_wire_8\\\"}"
+    let out2 = sanitize_output(wire_auth_key, 4096)
+    assert out2.redacted
+    assert !out2.text.contains("secret_e2e_wire_auth_10")
+    assert !out2.text.contains("secret_e2e_wire_8")
+}
