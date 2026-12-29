@@ -1,0 +1,10 @@
+Package {
+    name: "homelab_obs_ui"
+    caps: []
+    deps: [
+        Dep { name: "html", source: .Blood, caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}
