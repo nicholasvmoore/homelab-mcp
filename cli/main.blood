@@ -37,7 +37,7 @@ priv fn run_cmd_bounded(
         detached: false,
     }
 
-    let (status, captured) = try {
+    let (ok_exit, captured) = try {
         let c = std.sys.spawn_io(cmd, opts)?
         match stdin_data {
             .Some(data) => {
@@ -54,9 +54,13 @@ priv fn run_cmd_bounded(
         }
         let buf = std.bytes.Bytes.new()
         let read_err: Option<std.sys.IoKind> = .None
+        let saw_eof = false
         while buf.len() < max_bytes {
             match try c.read_stdout_some(mut buf) {
-                .Ok(0) => break
+                .Ok(0) => {
+                    saw_eof = true
+                    break
+                }
                 .Ok(_) => ()
                 .Err(std.sys.IoError { kind, .. }) => {
                     read_err = .Some(kind)
@@ -71,23 +75,32 @@ priv fn run_cmd_bounded(
         if buf.len() > max_bytes {
             buf.truncate(max_bytes)
         }
-        let exit = std.sys.IoChild.wait(move c)?
-        (exit, move buf)
+        let ok = if saw_eof {
+            match std.sys.IoChild.wait(move c)? {
+                .Code { code: 0 } => true
+                _ => false
+            }
+        } else {
+            // Child exceeded output cap before EOF; abort immediately so it cannot
+            // hang on a full pipe or wait for timeout_ns, and return the bounded prefix.
+            std.sys.IoChild.abort(move c)
+            true
+        }
+        (ok, move buf)
     } catch {
         std.sys.IoError { kind, .. } => fail homelab_obs_core.ProbeError { message: "subprocess io error: $kind" }
     }
 
-    match status {
-        .Code { code: 0 } => {
-            let text = captured.into_str_lossy()
-            if text.len() > max_bytes {
-                let cut = text.floor_char_boundary(max_bytes)
-                text[0..cut].clone()
-            } else {
-                move text
-            }
+    if ok_exit {
+        let text = captured.into_str_lossy()
+        if text.len() > max_bytes {
+            let cut = text.floor_char_boundary(max_bytes)
+            text[0..cut].clone()
+        } else {
+            move text
         }
-        _ => fail homelab_obs_core.ProbeError { message: "subprocess exited non-zero" }
+    } else {
+        fail homelab_obs_core.ProbeError { message: "subprocess exited non-zero" }
     }
 }
 
