@@ -11,7 +11,9 @@ mcp.example.internal {
 	tls {
 		client_auth {
 			mode require_and_verify
-			trust_pool file /etc/caddy/ca.crt
+			trust_pool file {
+				pem_file /etc/caddy/ca.crt
+			}
 		}
 	}
 
@@ -20,6 +22,7 @@ mcp.example.internal {
 		reverse_proxy 127.0.0.1:8080 {
 			# Strip any client-supplied trust headers before injecting verified values.
 			header_up -Client-Cert
+			header_up -Client-Cert-Chain
 			header_up -X-Proxy-Secret
 			header_up Client-Cert ":{http.request.tls.client.certificate_der_base64}:"
 			header_up X-Proxy-Secret "{$PROXY_SECRET}"
@@ -40,7 +43,7 @@ admin-mcp.example.internal {
 		Referrer-Policy "no-referrer"
 	}
 
-	@mcp path /mcp
+	@mcp path /mcp /mcp/*
 	handle @mcp {
 		respond "Not Found" 404
 	}
@@ -48,6 +51,7 @@ admin-mcp.example.internal {
 	handle {
 		reverse_proxy 127.0.0.1:8080 {
 			header_up -Client-Cert
+			header_up -Client-Cert-Chain
 			header_up -X-Proxy-Secret
 			header_up X-Proxy-Secret "{$PROXY_SECRET}"
 		}

@@ -716,6 +716,16 @@ priv fn ensure_parent_dir(path: str) -> () needs { std.sys.Fs } fails { CliError
     }
 }
 
+priv fn validate_output_path(path: str, label: str) -> () fails { CliError } {
+    validate_path_arg(path, label)?
+    if has_dotdot_segment(path) {
+        fail cli_err("$label path must not contain '..' segments")
+    }
+    if path.ends_with("/") || path == "." || path == ".." {
+        fail cli_err("$label path must name a file, not a directory")
+    }
+}
+
 /// Read a secret/password file after verifying it is a non-symlink regular file
 /// with strict POSIX permissions (no group or world bits set, e.g. 0600/0400).
 pub fn read_secret_file_0600(path: str, label: str) -> str needs { std.sys.Fs } fails { CliError } {
@@ -733,6 +743,9 @@ pub fn read_secret_file_0600(path: str, label: str) -> str needs { std.sys.Fs } 
     }
     if (st.mode & 63u16) != 0u16 {
         fail cli_err("$label file $path has insecure permissions (group/world bits set; chmod 0600 required)")
+    }
+    if st.len == 0 || st.len > MAX_PASS_BYTES + 2 {
+        fail cli_err("$label file $path size must be 1..=${MAX_PASS_BYTES + 2} bytes")
     }
     let raw = try {
         std.sys.Fs.read_text(path)?
@@ -761,10 +774,7 @@ pub fn read_secret_file_0600(path: str, label: str) -> str needs { std.sys.Fs } 
 }
 
 priv fn write_file_atomic_mode(path: str, data: [u8], mode: u32, verify_0600: bool) -> () needs { std.sys.Fs } fails { CliError } {
-    validate_path_arg(path, "output")?
-    if has_dotdot_segment(path) {
-        fail cli_err("output path must not contain '..' segments")
-    }
+    validate_output_path(path, "output")?
     let bad_existing = match try std.sys.Fs.lstat(path) {
         .Ok(st) => (st.kind is .Symlink) || (st.kind is .Dir)
         .Err(std.sys.IoError { kind: .NotFound, .. }) => false
@@ -817,6 +827,12 @@ priv fn random_id(prefix: str, num_bytes: u64) -> str needs { std.sys.Random } f
 pub fn hash_password_openssl(password: str) -> str needs { std.sys.Process, std.sys.Random } fails { CliError } {
     if password.is_empty() || password.len() > MAX_PASS_BYTES {
         fail cli_err("password length must be 1..=${MAX_PASS_BYTES} bytes")
+    }
+    for i in 0..password.len() {
+        let b = password.byte(i)
+        if b == 0 || b == '\r' || b == '\n' {
+            fail cli_err("password must not contain NUL or newline characters")
+        }
     }
     let salt_raw = try {
         std.sys.Random.bytes(16)?
@@ -989,136 +1005,147 @@ pub fn bootstrap_in_db(
     if (try homelab_obs_core.validate_ident(admin_user)).is_err() {
         fail usage_err("invalid --admin-user '$admin_user': must be 1..=64 ASCII [A-Za-z0-9_-] and not start with '-'")
     }
-    if check_has_admin_iam()? {
-        fail cli_err("bootstrap refused: an enabled admin:iam:manage principal already exists; use 'break-glass' for recovery")
-    }
-
-    let ts = now_rfc3339()
-    let settings = match try homelab_obs_store.get_gateway_settings() {
-        .Ok(s) => move s
-        .Err(e) => fail map_store_err("get gateway settings", e)
-    }
-    let final_server_name = match server_name_opt {
-        .Some(sn) => {
-            if (try homelab_obs_core.validate_ident(sn)).is_err() {
-                fail usage_err("invalid --server-name '$sn'")
-            }
-            let updated = homelab_obs_store.GatewaySettings {
-                id: settings.id,
-                server_name: sn.clone(),
-                max_output_bytes: settings.max_output_bytes,
-                tailscale_enabled: settings.tailscale_enabled,
-                allow_command_mutations: settings.allow_command_mutations,
-                audit_max_rows: settings.audit_max_rows,
-                audit_next_seq: settings.audit_next_seq,
-            }
-            match try homelab_obs_store.upsert_gateway_settings(updated) {
-                .Ok(_) => ()
-                .Err(e) => fail map_store_err("update server_name", e)
-            }
-            sn.clone()
-        }
-        .None => settings.server_name
-    }
-
-    match try homelab_obs_store.upsert_role(homelab_obs_store.RoleRecord {
-        id: "admin",
-        description: "Bootstrap administrator role",
-        max_output_bytes: .None,
-        max_timeout_s: .None,
-        require_read_only: false,
-    }) {
-        .Ok(_) => ()
-        .Err(e) => fail map_store_err("create admin role", e)
-    }
-
-    // Ensure admin:* allow policy exists on role "admin".
-    let existing_pols = match try homelab_obs_store.list_role_policies("admin") {
-        .Ok(v) => move v
-        .Err(e) => fail map_store_err("list admin role policies", e)
-    }
-    let has_admin_star = false
-    for pol in existing_pols {
-        if pol.effect == "allow" && pol.action == "admin:*" {
-            has_admin_star = true
-            break
+    if server_name_opt is .Some(sn) {
+        if (try homelab_obs_core.validate_ident(sn)).is_err() {
+            fail usage_err("invalid --server-name '$sn'")
         }
     }
-    if !has_admin_star {
-        let pol_id = "pol-admin-all"
-        match try homelab_obs_store.add_role_policy(homelab_obs_store.RolePolicyRecord {
-            id: pol_id,
-            role_id: "admin",
-            effect: "allow",
-            action: "admin:*",
-            allowed_targets_json: .None,
-        }) {
-            .Ok(_) => ()
-            .Err(e) => fail map_store_err("add admin:* policy", e)
-        }
-    }
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> BootstrapOutput {
+            provide { sql.InTx(tx.id()) } {
+                if check_has_admin_iam()? {
+                    fail cli_err("bootstrap refused: an enabled admin:iam:manage principal already exists; use 'break-glass' for recovery")
+                }
 
-    let principal_id = admin_user.clone()
-    let existing_p = match try homelab_obs_store.get_principal(principal_id) {
-        .Ok(opt) => move opt
-        .Err(e) => fail map_store_err("lookup principal", e)
-    }
-    match existing_p {
-        .None => {
-            match try homelab_obs_store.create_principal(homelab_obs_store.PrincipalRecord {
-                id: principal_id.clone(),
-                kind: "human",
-                auth_method: "oidc",
-                issuer: "local-admin",
-                subject: admin_user.clone(),
-                display_name: admin_user.clone(),
-                enabled: true,
-                created_at: ts.clone(),
-            }) {
-                .Ok(_) => ()
-                .Err(e) => fail map_store_err("create admin principal", e)
+                let ts = now_rfc3339()
+                let settings = match try homelab_obs_store.get_gateway_settings() {
+                    .Ok(s) => move s
+                    .Err(e) => fail map_store_err("get gateway settings", e)
+                }
+                let final_server_name = match server_name_opt {
+                    .Some(sn) => {
+                        let updated = homelab_obs_store.GatewaySettings {
+                            id: settings.id,
+                            server_name: sn.clone(),
+                            max_output_bytes: settings.max_output_bytes,
+                            tailscale_enabled: settings.tailscale_enabled,
+                            allow_command_mutations: settings.allow_command_mutations,
+                            audit_max_rows: settings.audit_max_rows,
+                            audit_next_seq: settings.audit_next_seq,
+                        }
+                        match try homelab_obs_store.upsert_gateway_settings(updated) {
+                            .Ok(_) => ()
+                            .Err(e) => fail map_store_err("update server_name", e)
+                        }
+                        sn.clone()
+                    }
+                    .None => settings.server_name
+                }
+
+                match try homelab_obs_store.upsert_role(homelab_obs_store.RoleRecord {
+                    id: "admin",
+                    description: "Bootstrap administrator role",
+                    max_output_bytes: .None,
+                    max_timeout_s: .None,
+                    require_read_only: false,
+                }) {
+                    .Ok(_) => ()
+                    .Err(e) => fail map_store_err("create admin role", e)
+                }
+
+                // Ensure admin:* allow policy exists on role "admin".
+                let existing_pols = match try homelab_obs_store.list_role_policies("admin") {
+                    .Ok(v) => move v
+                    .Err(e) => fail map_store_err("list admin role policies", e)
+                }
+                let has_admin_star = false
+                for pol in existing_pols {
+                    if pol.effect == "allow" && pol.action == "admin:*" {
+                        has_admin_star = true
+                        break
+                    }
+                }
+                if !has_admin_star {
+                    let pol_id = "pol-admin-all"
+                    match try homelab_obs_store.add_role_policy(homelab_obs_store.RolePolicyRecord {
+                        id: pol_id,
+                        role_id: "admin",
+                        effect: "allow",
+                        action: "admin:*",
+                        allowed_targets_json: .None,
+                    }) {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("add admin:* policy", e)
+                    }
+                }
+
+                let principal_id = admin_user.clone()
+                let existing_p = match try homelab_obs_store.get_principal(principal_id) {
+                    .Ok(opt) => move opt
+                    .Err(e) => fail map_store_err("lookup principal", e)
+                }
+                match existing_p {
+                    .None => {
+                        match try homelab_obs_store.create_principal(homelab_obs_store.PrincipalRecord {
+                            id: principal_id.clone(),
+                            kind: "human",
+                            auth_method: "oidc",
+                            issuer: "local-admin",
+                            subject: admin_user.clone(),
+                            display_name: admin_user.clone(),
+                            enabled: true,
+                            created_at: ts.clone(),
+                        }) {
+                            .Ok(_) => ()
+                            .Err(e) => fail map_store_err("create admin principal", e)
+                        }
+                    }
+                    .Some(_) => {
+                        let _ = match try homelab_obs_store.set_principal_enabled(principal_id, true) {
+                            .Ok(b) => b
+                            .Err(e) => fail map_store_err("enable admin principal", e)
+                        }
+                    }
+                }
+
+                match try homelab_obs_store.assign_principal_role(principal_id, "admin") {
+                    .Ok(_) => ()
+                    .Err(e) => fail map_store_err("assign admin role", e)
+                }
+
+                match try homelab_obs_store.upsert_admin_credential(homelab_obs_store.AdminCredentialRecord {
+                    username: admin_user.clone(),
+                    principal_id: principal_id.clone(),
+                    password_hash: password_hash.clone(),
+                    updated_at: ts,
+                }) {
+                    .Ok(_) => ()
+                    .Err(e) => fail map_store_err("store admin credential", e)
+                }
+
+                emit_cli_audit(
+                    "admin_mutation",
+                    .Some(principal_id.clone()),
+                    .None,
+                    "admin:bootstrap",
+                    .Some(principal_id.clone()),
+                    "allow",
+                    "ok",
+                )?
+
+                BootstrapOutput {
+                    ok: true,
+                    admin_user: admin_user.clone(),
+                    principal_id,
+                    role_id: "admin",
+                    server_name: final_server_name,
+                    db_path: db_path_label.clone(),
+                }
             }
-        }
-        .Some(_) => {
-            let _ = match try homelab_obs_store.set_principal_enabled(principal_id, true) {
-                .Ok(b) => b
-                .Err(e) => fail map_store_err("enable admin principal", e)
-            }
-        }
-    }
-
-    match try homelab_obs_store.assign_principal_role(principal_id, "admin") {
-        .Ok(_) => ()
-        .Err(e) => fail map_store_err("assign admin role", e)
-    }
-
-    match try homelab_obs_store.upsert_admin_credential(homelab_obs_store.AdminCredentialRecord {
-        username: admin_user.clone(),
-        principal_id: principal_id.clone(),
-        password_hash: password_hash.clone(),
-        updated_at: ts,
-    }) {
-        .Ok(_) => ()
-        .Err(e) => fail map_store_err("store admin credential", e)
-    }
-
-    emit_cli_audit(
-        "admin_mutation",
-        .Some(principal_id.clone()),
-        .None,
-        "admin:bootstrap",
-        .Some(principal_id.clone()),
-        "allow",
-        "ok",
-    )?
-
-    BootstrapOutput {
-        ok: true,
-        admin_user: admin_user.clone(),
-        principal_id,
-        role_id: "admin",
-        server_name: final_server_name,
-        db_path: db_path_label.clone(),
+        })?
+    } catch {
+        CliError { message, exit_code } => fail CliError { message, exit_code }
+        e => fail map_store_err("bootstrap transaction", homelab_obs_store.map_sql_error(e))
     }
 }
 
@@ -1130,130 +1157,140 @@ pub fn break_glass_in_db(
     if (try homelab_obs_core.validate_ident(admin_user)).is_err() {
         fail usage_err("invalid --admin-user '$admin_user'")
     }
-    let ts = now_rfc3339()
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> BreakGlassOutput {
+            provide { sql.InTx(tx.id()) } {
+                let ts = now_rfc3339()
 
-    let existing_cred = match try homelab_obs_store.get_admin_credential(admin_user) {
-        .Ok(opt) => move opt
-        .Err(e) => fail map_store_err("lookup admin credential", e)
-    }
-    let principal_id = match existing_cred {
-        .Some(c) => c.principal_id.clone()
-        .None => admin_user.clone()
-    }
+                let existing_cred = match try homelab_obs_store.get_admin_credential(admin_user) {
+                    .Ok(opt) => move opt
+                    .Err(e) => fail map_store_err("lookup admin credential", e)
+                }
+                let principal_id = match existing_cred {
+                    .Some(c) => c.principal_id.clone()
+                    .None => admin_user.clone()
+                }
 
-    let existing_p = match try homelab_obs_store.get_principal(principal_id) {
-        .Ok(opt) => move opt
-        .Err(e) => fail map_store_err("lookup principal", e)
-    }
-    match existing_p {
-        .Some(_) => {
-            let _ = match try homelab_obs_store.set_principal_enabled(principal_id, true) {
-                .Ok(b) => b
-                .Err(e) => fail map_store_err("enable admin principal", e)
+                let existing_p = match try homelab_obs_store.get_principal(principal_id) {
+                    .Ok(opt) => move opt
+                    .Err(e) => fail map_store_err("lookup principal", e)
+                }
+                match existing_p {
+                    .Some(_) => {
+                        let _ = match try homelab_obs_store.set_principal_enabled(principal_id, true) {
+                            .Ok(b) => b
+                            .Err(e) => fail map_store_err("enable admin principal", e)
+                        }
+                    }
+                    .None => {
+                        match try homelab_obs_store.create_principal(homelab_obs_store.PrincipalRecord {
+                            id: principal_id.clone(),
+                            kind: "human",
+                            auth_method: "oidc",
+                            issuer: "local-admin",
+                            subject: admin_user.clone(),
+                            display_name: admin_user.clone(),
+                            enabled: true,
+                            created_at: ts.clone(),
+                        }) {
+                            .Ok(_) => ()
+                            .Err(e) => fail map_store_err("create recovery principal", e)
+                        }
+                    }
+                }
+
+                match try homelab_obs_store.upsert_role(homelab_obs_store.RoleRecord {
+                    id: "admin",
+                    description: "Bootstrap administrator role",
+                    max_output_bytes: .None,
+                    max_timeout_s: .None,
+                    require_read_only: false,
+                }) {
+                    .Ok(_) => ()
+                    .Err(e) => fail map_store_err("ensure admin role", e)
+                }
+
+                let pols = match try homelab_obs_store.list_role_policies("admin") {
+                    .Ok(v) => move v
+                    .Err(e) => fail map_store_err("list admin role policies", e)
+                }
+                let has_allow = false
+                for pol in pols {
+                    if pol.effect == "allow" && action_matches_admin_iam(pol.action) {
+                        has_allow = true
+                        break
+                    }
+                }
+                if !has_allow {
+                    let pol_id = random_id("pol-bg", 6)?
+                    match try homelab_obs_store.add_role_policy(homelab_obs_store.RolePolicyRecord {
+                        id: pol_id,
+                        role_id: "admin",
+                        effect: "allow",
+                        action: "admin:*",
+                        allowed_targets_json: .None,
+                    }) {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("add recovery admin:* policy", e)
+                    }
+                }
+
+                match try homelab_obs_store.assign_principal_role(principal_id, "admin") {
+                    .Ok(_) => ()
+                    .Err(e) => fail map_store_err("assign admin role", e)
+                }
+
+                match try homelab_obs_store.upsert_admin_credential(homelab_obs_store.AdminCredentialRecord {
+                    username: admin_user.clone(),
+                    principal_id: principal_id.clone(),
+                    password_hash: password_hash.clone(),
+                    updated_at: ts,
+                }) {
+                    .Ok(_) => ()
+                    .Err(e) => fail map_store_err("update admin credential", e)
+                }
+
+                // Revoke all existing sessions for this user or principal.
+                let revoked_sessions = try {
+                    sql"""
+                        DELETE FROM admin_sessions
+                        WHERE username = $admin_user OR principal_id = $principal_id
+                    """.exec()?
+                } catch {
+                    e => fail map_store_err("revoke admin sessions", homelab_obs_store.map_sql_error(e))
+                }
+
+                // Verify recovery principal actually evaluates to Allow for admin:iam:manage.
+                // Failing here rolls back the entire transaction atomically.
+                let eval = evaluate_iam_in_db(principal_id, "admin:iam:manage", .Some("admin"), .None, false)?
+                if eval.decision != "allow" {
+                    let why = eval.deny_reason ?? "denied"
+                    let rid = eval.rule_id ?? "none"
+                    fail cli_err("break-glass rolled back: principal '$principal_id' is still denied admin:iam:manage ($why, rule=$rid)")
+                }
+
+                emit_cli_audit(
+                    "break_glass",
+                    .Some(principal_id.clone()),
+                    .None,
+                    "admin:break_glass",
+                    .Some(admin_user.clone()),
+                    "allow",
+                    "ok",
+                )?
+
+                BreakGlassOutput {
+                    ok: true,
+                    admin_user: admin_user.clone(),
+                    principal_id,
+                    sessions_revoked: revoked_sessions,
+                    db_path: db_path_label.clone(),
+                }
             }
-        }
-        .None => {
-            match try homelab_obs_store.create_principal(homelab_obs_store.PrincipalRecord {
-                id: principal_id.clone(),
-                kind: "human",
-                auth_method: "oidc",
-                issuer: "local-admin",
-                subject: admin_user.clone(),
-                display_name: admin_user.clone(),
-                enabled: true,
-                created_at: ts.clone(),
-            }) {
-                .Ok(_) => ()
-                .Err(e) => fail map_store_err("create recovery principal", e)
-            }
-        }
-    }
-
-    match try homelab_obs_store.upsert_role(homelab_obs_store.RoleRecord {
-        id: "admin",
-        description: "Bootstrap administrator role",
-        max_output_bytes: .None,
-        max_timeout_s: .None,
-        require_read_only: false,
-    }) {
-        .Ok(_) => ()
-        .Err(e) => fail map_store_err("ensure admin role", e)
-    }
-
-    let pols = match try homelab_obs_store.list_role_policies("admin") {
-        .Ok(v) => move v
-        .Err(e) => fail map_store_err("list admin role policies", e)
-    }
-    let has_allow = false
-    for pol in pols {
-        if pol.effect == "allow" && action_matches_admin_iam(pol.action) {
-            has_allow = true
-            break
-        }
-    }
-    if !has_allow {
-        let pol_id = random_id("pol-bg", 6)?
-        match try homelab_obs_store.add_role_policy(homelab_obs_store.RolePolicyRecord {
-            id: pol_id,
-            role_id: "admin",
-            effect: "allow",
-            action: "admin:*",
-            allowed_targets_json: .None,
-        }) {
-            .Ok(_) => ()
-            .Err(e) => fail map_store_err("add recovery admin:* policy", e)
-        }
-    }
-
-    match try homelab_obs_store.assign_principal_role(principal_id, "admin") {
-        .Ok(_) => ()
-        .Err(e) => fail map_store_err("assign admin role", e)
-    }
-
-    match try homelab_obs_store.upsert_admin_credential(homelab_obs_store.AdminCredentialRecord {
-        username: admin_user.clone(),
-        principal_id: principal_id.clone(),
-        password_hash: password_hash.clone(),
-        updated_at: ts,
-    }) {
-        .Ok(_) => ()
-        .Err(e) => fail map_store_err("update admin credential", e)
-    }
-
-    // Revoke all existing sessions for this user or principal.
-    let revoked_sessions = try {
-        sql"""
-            DELETE FROM admin_sessions
-            WHERE username = $admin_user OR principal_id = $principal_id
-        """.exec()?
+        })?
     } catch {
-        e => fail map_store_err("revoke admin sessions", homelab_obs_store.map_sql_error(e))
-    }
-
-    // Verify recovery principal actually evaluates to Allow for admin:iam:manage.
-    let eval = evaluate_iam_in_db(principal_id, "admin:iam:manage", .Some("admin"), .None, false)?
-    if eval.decision != "allow" {
-        let why = eval.deny_reason ?? "denied"
-        let rid = eval.rule_id ?? "none"
-        fail cli_err("break-glass password updated, but principal '$principal_id' is still denied admin:iam:manage ($why, rule=$rid)")
-    }
-
-    emit_cli_audit(
-        "break_glass",
-        .Some(principal_id.clone()),
-        .None,
-        "admin:break_glass",
-        .Some(admin_user.clone()),
-        "allow",
-        "ok",
-    )?
-
-    BreakGlassOutput {
-        ok: true,
-        admin_user: admin_user.clone(),
-        principal_id,
-        sessions_revoked: revoked_sessions,
-        db_path: db_path_label.clone(),
+        CliError { message, exit_code } => fail CliError { message, exit_code }
+        e => fail map_store_err("break-glass transaction", homelab_obs_store.map_sql_error(e))
     }
 }
 
@@ -1432,55 +1469,89 @@ pub fn evaluate_iam_in_db(
 }
 
 pub fn set_client_enabled_in_db(id: str, enabled: bool) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { CliError } {
-    let had_admin = check_has_admin_iam()?
-    let updated = match try homelab_obs_store.set_principal_enabled(id, enabled) {
-        .Ok(b) => b
-        .Err(e) => fail map_store_err("update principal enabled", e)
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                let had_admin = check_has_admin_iam()?
+                let updated = match try homelab_obs_store.set_principal_enabled(id, enabled) {
+                    .Ok(b) => b
+                    .Err(e) => fail map_store_err("update principal enabled", e)
+                }
+                if !updated {
+                    fail cli_err("principal not found: $id")
+                }
+                if !enabled && had_admin && !check_has_admin_iam()? {
+                    fail cli_err("refusing to disable '$id': would remove the last enabled admin:iam:manage principal")
+                }
+                let act = if enabled { "admin:principals:enable" } else { "admin:principals:disable" }
+                emit_cli_audit("admin_mutation", .None, .None, act, .Some(id.clone()), "allow", "ok")?
+            }
+        })?
+    } catch {
+        CliError { message, exit_code } => fail CliError { message, exit_code }
+        e => fail map_store_err("update principal enabled transaction", homelab_obs_store.map_sql_error(e))
     }
-    if !updated {
-        fail cli_err("principal not found: $id")
-    }
-    if !enabled && had_admin && !check_has_admin_iam()? {
-        let _ = try homelab_obs_store.set_principal_enabled(id, true)
-        fail cli_err("refusing to disable '$id': would remove the last enabled admin:iam:manage principal")
-    }
-    let act = if enabled { "admin:principals:enable" } else { "admin:principals:disable" }
-    emit_cli_audit("admin_mutation", .None, .None, act, .Some(id.clone()), "allow", "ok")?
 }
 
 pub fn delete_client_in_db(id: str) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { CliError } {
-    let exists = match try homelab_obs_store.get_principal(id) {
-        .Ok(opt) => opt.is_some()
-        .Err(e) => fail map_store_err("get principal", e)
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                let had_admin = check_has_admin_iam()?
+                let exists = match try homelab_obs_store.get_principal(id) {
+                    .Ok(opt) => opt.is_some()
+                    .Err(e) => fail map_store_err("get principal", e)
+                }
+                if !exists {
+                    fail cli_err("principal not found: $id")
+                }
+                if had_admin && !has_admin_iam_excluding(.Some(id.clone()), .None)? {
+                    fail cli_err("refusing to delete '$id': would remove the last enabled admin:iam:manage principal")
+                }
+                let deleted = match try homelab_obs_store.delete_principal(id) {
+                    .Ok(b) => b
+                    .Err(e) => fail map_store_err("delete principal", e)
+                }
+                if !deleted {
+                    fail cli_err("principal not found: $id")
+                }
+                if had_admin && !check_has_admin_iam()? {
+                    fail cli_err("refusing to delete '$id': would remove the last enabled admin:iam:manage principal")
+                }
+                emit_cli_audit("admin_mutation", .None, .None, "admin:principals:delete", .Some(id.clone()), "allow", "ok")?
+            }
+        })?
+    } catch {
+        CliError { message, exit_code } => fail CliError { message, exit_code }
+        e => fail map_store_err("delete principal transaction", homelab_obs_store.map_sql_error(e))
     }
-    if !exists {
-        fail cli_err("principal not found: $id")
-    }
-    if check_has_admin_iam()? && !has_admin_iam_excluding(.Some(id.clone()), .None)? {
-        fail cli_err("refusing to delete '$id': would remove the last enabled admin:iam:manage principal")
-    }
-    let deleted = match try homelab_obs_store.delete_principal(id) {
-        .Ok(b) => b
-        .Err(e) => fail map_store_err("delete principal", e)
-    }
-    if !deleted {
-        fail cli_err("principal not found: $id")
-    }
-    emit_cli_audit("admin_mutation", .None, .None, "admin:principals:delete", .Some(id.clone()), "allow", "ok")?
 }
 
 pub fn delete_role_in_db(id: str) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { CliError } {
-    if check_has_admin_iam()? && !has_admin_iam_excluding(.None, .Some(id.clone()))? {
-        fail cli_err("refusing to delete role '$id': would remove the last enabled admin:iam:manage principal")
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                let had_admin = check_has_admin_iam()?
+                if had_admin && !has_admin_iam_excluding(.None, .Some(id.clone()))? {
+                    fail cli_err("refusing to delete role '$id': would remove the last enabled admin:iam:manage principal")
+                }
+                let deleted = match try homelab_obs_store.delete_role(id) {
+                    .Ok(b) => b
+                    .Err(e) => fail map_store_err("delete role", e)
+                }
+                if !deleted {
+                    fail cli_err("role not found: $id")
+                }
+                if had_admin && !check_has_admin_iam()? {
+                    fail cli_err("refusing to delete role '$id': would remove the last enabled admin:iam:manage principal")
+                }
+                emit_cli_audit("admin_mutation", .None, .None, "admin:roles:delete", .Some(id.clone()), "allow", "ok")?
+            }
+        })?
+    } catch {
+        CliError { message, exit_code } => fail CliError { message, exit_code }
+        e => fail map_store_err("delete role transaction", homelab_obs_store.map_sql_error(e))
     }
-    let deleted = match try homelab_obs_store.delete_role(id) {
-        .Ok(b) => b
-        .Err(e) => fail map_store_err("delete role", e)
-    }
-    if !deleted {
-        fail cli_err("role not found: $id")
-    }
-    emit_cli_audit("admin_mutation", .None, .None, "admin:roles:delete", .Some(id.clone()), "allow", "ok")?
 }
 
 pub fn add_role_policy_in_db(
@@ -1509,54 +1580,78 @@ pub fn add_role_policy_in_db(
             .Some(std.json.encode(tv))
         }
     }
-    let had_admin = check_has_admin_iam()?
-    let rec = homelab_obs_store.RolePolicyRecord {
-        id: rule_id.clone(),
-        role_id: role_id.clone(),
-        effect: effect.clone(),
-        action: action.clone(),
-        allowed_targets_json,
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> homelab_obs_store.RolePolicyRecord {
+            provide { sql.InTx(tx.id()) } {
+                let had_admin = check_has_admin_iam()?
+                let rec = homelab_obs_store.RolePolicyRecord {
+                    id: rule_id.clone(),
+                    role_id: role_id.clone(),
+                    effect: effect.clone(),
+                    action: action.clone(),
+                    allowed_targets_json: allowed_targets_json.clone(),
+                }
+                match try homelab_obs_store.add_role_policy(rec.clone()) {
+                    .Ok(_) => ()
+                    .Err(e) => fail map_store_err("add role policy", e)
+                }
+                if effect == "deny" && had_admin && !check_has_admin_iam()? {
+                    fail cli_err("refusing deny rule '$action' on role '$role_id': would remove the last enabled admin:iam:manage principal")
+                }
+                let audit_act = if effect == "deny" { "admin:roles:deny" } else { "admin:roles:grant" }
+                emit_cli_audit("admin_mutation", .None, .None, audit_act, .Some("$role_id/$rule_id"), "allow", "ok")?
+                move rec
+            }
+        })?
+    } catch {
+        CliError { message, exit_code } => fail CliError { message, exit_code }
+        e => fail map_store_err("add role policy transaction", homelab_obs_store.map_sql_error(e))
     }
-    match try homelab_obs_store.add_role_policy(rec.clone()) {
-        .Ok(_) => ()
-        .Err(e) => fail map_store_err("add role policy", e)
-    }
-    if effect == "deny" && had_admin && !check_has_admin_iam()? {
-        let _ = try homelab_obs_store.delete_role_policy(rule_id)
-        fail cli_err("refusing deny rule '$action' on role '$role_id': would remove the last enabled admin:iam:manage principal")
-    }
-    let audit_act = if effect == "deny" { "admin:roles:deny" } else { "admin:roles:grant" }
-    emit_cli_audit("admin_mutation", .None, .None, audit_act, .Some("$role_id/$rule_id"), "allow", "ok")?
-    move rec
 }
 
 pub fn assign_role_in_db(principal_id: str, role_id: str) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { CliError } {
-    let had_admin = check_has_admin_iam()?
-    match try homelab_obs_store.assign_principal_role(principal_id, role_id) {
-        .Ok(_) => ()
-        .Err(e) => fail map_store_err("assign role", e)
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                let had_admin = check_has_admin_iam()?
+                match try homelab_obs_store.assign_principal_role(principal_id, role_id) {
+                    .Ok(_) => ()
+                    .Err(e) => fail map_store_err("assign role", e)
+                }
+                if had_admin && !check_has_admin_iam()? {
+                    fail cli_err("refusing to assign role '$role_id' to '$principal_id': role deny rule would remove the last enabled admin:iam:manage principal")
+                }
+                emit_cli_audit("admin_mutation", .None, .None, "admin:roles:assign", .Some("$principal_id:$role_id"), "allow", "ok")?
+            }
+        })?
+    } catch {
+        CliError { message, exit_code } => fail CliError { message, exit_code }
+        e => fail map_store_err("assign role transaction", homelab_obs_store.map_sql_error(e))
     }
-    if had_admin && !check_has_admin_iam()? {
-        let _ = try homelab_obs_store.unassign_principal_role(principal_id, role_id)
-        fail cli_err("refusing to assign role '$role_id' to '$principal_id': role deny rule would remove the last enabled admin:iam:manage principal")
-    }
-    emit_cli_audit("admin_mutation", .None, .None, "admin:roles:assign", .Some("$principal_id:$role_id"), "allow", "ok")?
 }
 
 pub fn unassign_role_in_db(principal_id: str, role_id: str) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { CliError } {
-    let had_admin = check_has_admin_iam()?
-    let removed = match try homelab_obs_store.unassign_principal_role(principal_id, role_id) {
-        .Ok(b) => b
-        .Err(e) => fail map_store_err("unassign role", e)
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                let had_admin = check_has_admin_iam()?
+                let removed = match try homelab_obs_store.unassign_principal_role(principal_id, role_id) {
+                    .Ok(b) => b
+                    .Err(e) => fail map_store_err("unassign role", e)
+                }
+                if !removed {
+                    fail cli_err("role '$role_id' is not directly assigned to principal '$principal_id'")
+                }
+                if had_admin && !check_has_admin_iam()? {
+                    fail cli_err("refusing to unassign role '$role_id' from '$principal_id': would remove the last enabled admin:iam:manage principal")
+                }
+                emit_cli_audit("admin_mutation", .None, .None, "admin:roles:unassign", .Some("$principal_id:$role_id"), "allow", "ok")?
+            }
+        })?
+    } catch {
+        CliError { message, exit_code } => fail CliError { message, exit_code }
+        e => fail map_store_err("unassign role transaction", homelab_obs_store.map_sql_error(e))
     }
-    if !removed {
-        fail cli_err("role '$role_id' is not directly assigned to principal '$principal_id'")
-    }
-    if had_admin && !check_has_admin_iam()? {
-        let _ = try homelab_obs_store.assign_principal_role(principal_id, role_id)
-        fail cli_err("refusing to unassign role '$role_id' from '$principal_id': would remove the last enabled admin:iam:manage principal")
-    }
-    emit_cli_audit("admin_mutation", .None, .None, "admin:roles:unassign", .Some("$principal_id:$role_id"), "allow", "ok")?
 }
 
 // --- Command Handlers ---
@@ -1867,6 +1962,8 @@ priv fn cmd_ca(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process, s
             let key_out = flag_req(args, "key-out")?
             let days = flag_u64_default(args, "days", 3650)?
 
+            validate_output_path(cert_out, "CA certificate output")?
+            validate_output_path(key_out, "CA key output")?
             ensure_parent_dir(cert_out)?
             ensure_parent_dir(key_out)?
 
@@ -2399,6 +2496,7 @@ priv fn cmd_cert(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process,
             let out_path = flag_req(args, "out")?
             let days = flag_u64_default(args, "days", 90)?
 
+            validate_output_path(out_path, "PKCS#12 output")?
             let export_pass = read_secret_file_0600(pass_file, "PKCS#12 export password")?
 
             try {
@@ -2424,8 +2522,6 @@ priv fn cmd_cert(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process,
             }
 
             let bytes_written = p12_bytes.len()
-            write_file_atomic_mode(out_path, p12_bytes.view_of(), 0o600u32, true)?
-
             let cert_id = random_id("cert", 8)?
             let rec = homelab_obs_store.CertRecord {
                 cert_id: cert_id.clone(),
@@ -2441,30 +2537,38 @@ priv fn cmd_cert(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process,
                 revoked_reason: .None,
                 created_at: now_rfc3339(),
             }
+            // Persist CertRecord + audit atomically BEFORE writing .p12 to disk
+            // so a DB failure can never leave an untracked CA-signed cert on disk.
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
                     }
-                    match try homelab_obs_store.insert_cert(rec) {
-                        .Ok(_) => ()
-                        .Err(e) => fail map_store_err("insert cert record", e)
-                    }
-                    emit_cli_audit(
-                        "admin_mutation",
-                        .Some(principal_id.clone()),
-                        .Some(cert_id.clone()),
-                        "admin:certs:issue_p12",
-                        .Some(meta.serial_hex.clone()),
-                        "allow",
-                        "ok",
-                    )?
+                    sql.tx_write(|mut tx: sql.Tx| -> () {
+                        provide { sql.InTx(tx.id()) } {
+                            match try homelab_obs_store.insert_cert(rec.clone()) {
+                                .Ok(_) => ()
+                                .Err(e) => fail map_store_err("insert cert record", e)
+                            }
+                            emit_cli_audit(
+                                "admin_mutation",
+                                .Some(principal_id.clone()),
+                                .Some(cert_id.clone()),
+                                "admin:certs:issue_p12",
+                                .Some(meta.serial_hex.clone()),
+                                "allow",
+                                "ok",
+                            )?
+                        }
+                    })?
                 }
             } catch {
                 CliError { message, exit_code } => fail CliError { message, exit_code }
                 e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
             }
+
+            write_file_atomic_mode(out_path, p12_bytes.view_of(), 0o600u32, true)?
 
             let res = IssuedP12Output {
                 cert_id: cert_id.clone(),
@@ -2708,6 +2812,9 @@ priv fn cmd_upstream(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env,
             check_allowed_flags(args, ["upstream", "tool"])?
             let upstream_id = flag_req(args, "upstream")?
             let tool_name = flag_req(args, "tool")?
+            if (try homelab_obs_core.validate_ident(tool_name)).is_err() || tool_name.contains("__") {
+                fail usage_err("invalid --tool '$tool_name'")
+            }
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
                     match try homelab_obs_store.init_schema() {
@@ -3355,6 +3462,7 @@ priv fn cmd_audit(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, st
 priv fn cmd_backup(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CliError } {
     check_allowed_flags(args, ["out"])?
     let out_path = flag_req(args, "out")?
+    validate_output_path(out_path, "backup output")?
     let db_path = resolve_db_path(args.db_path)?
     ensure_parent_dir(db_path)?
     ensure_parent_dir(out_path)?

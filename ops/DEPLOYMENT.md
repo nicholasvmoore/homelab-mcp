@@ -64,30 +64,35 @@ sudo -u homelab-mcp homelab-mcp ca show --db /var/lib/homelab-mcp/gateway.db
 
 ## Bootstrap the local administrator
 
-`bootstrap` is local-CLI-only and one-way. It refuses to run if an enabled principal with `admin:iam:manage` already exists. Write the initial password to a `0600` file, run `bootstrap`, and shred the file afterwards:
+`bootstrap` is local-CLI-only and one-way. It refuses to run if an enabled principal with `admin:iam:manage` already exists. Create the temporary password file with `mktemp` inside the `0700` state directory `/var/lib/homelab-mcp`, run `bootstrap`, and shred the file afterwards:
 
 ```sh
-umask 077
-printf '%s\n' 'replace-with-strong-passphrase' > /tmp/admin-init.pass
-sudo chown homelab-mcp:homelab-mcp /tmp/admin-init.pass
-sudo chmod 0600 /tmp/admin-init.pass
+PASS_FILE=$(sudo -u homelab-mcp mktemp /var/lib/homelab-mcp/admin-init.XXXXXX)
+sudo -u homelab-mcp chmod 0600 "$PASS_FILE"
+printf '%s\n' 'replace-with-strong-passphrase' | sudo -u homelab-mcp tee "$PASS_FILE" >/dev/null
 
 sudo -u homelab-mcp homelab-mcp bootstrap \
   --db /var/lib/homelab-mcp/gateway.db \
   --admin-user admin \
-  --admin-pass-file /tmp/admin-init.pass \
+  --admin-pass-file "$PASS_FILE" \
   --server-name homelab-mcp-gateway
 
-sudo shred -u /tmp/admin-init.pass
+sudo -u homelab-mcp shred -u "$PASS_FILE"
 ```
 
 `bootstrap` hashes the password through `/usr/bin/openssl passwd -6 -stdin` so the passphrase never appears in `argv`. If you lock out the admin account later, recover locally from the host with `break-glass`:
 
 ```sh
+RESET_FILE=$(sudo -u homelab-mcp mktemp /var/lib/homelab-mcp/admin-reset.XXXXXX)
+sudo -u homelab-mcp chmod 0600 "$RESET_FILE"
+printf '%s\n' 'replace-with-new-passphrase' | sudo -u homelab-mcp tee "$RESET_FILE" >/dev/null
+
 sudo -u homelab-mcp homelab-mcp break-glass \
   --db /var/lib/homelab-mcp/gateway.db \
   --admin-user admin \
-  --reset-pass-file /tmp/admin-reset.pass
+  --reset-pass-file "$RESET_FILE"
+
+sudo -u homelab-mcp shred -u "$RESET_FILE"
 ```
 
 ## Import configuration and modules

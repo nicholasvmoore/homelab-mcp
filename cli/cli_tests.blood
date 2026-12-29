@@ -144,7 +144,7 @@ test "cli: read_secret_file_0600 enforces 0600 regular file and rejects loose pe
             .Ok(_) => assert false
         }
 
-        // Empty and multiline secrets must be refused.
+        // Empty, multiline, and oversized secrets must be refused.
         write_file_atomic_mode(empty_path, std.bytes.of_str("\n").view_of(), 0o600u32, true)?
         match try read_secret_file_0600(empty_path, "test password") {
             .Err(_) => ()
@@ -155,16 +155,42 @@ test "cli: read_secret_file_0600 enforces 0600 regular file and rejects loose pe
             .Err(_) => ()
             .Ok(_) => assert false
         }
+        let oversize_path = "${tmp.path()}/pass-oversize.txt"
+        let big = std.bytes.Bytes.new()
+        for _ in 0..300 { big.push_byte('A') }
+        write_file_atomic_mode(oversize_path, big.view_of(), 0o600u32, true)?
+        match try read_secret_file_0600(oversize_path, "test password") {
+            .Err(CliError { message, .. }) => assert message.contains("size")
+            .Ok(_) => assert false
+        }
     }
 }
 
-test "cli: hash_password_openssl hashes via stdin with random 16-char salt" {
+test "cli: hash_password_openssl hashes via stdin with random 16-char salt and rejects control chars" {
     provide { std.sys.SystemProcess, std.sys.Random.Live } {
         let h1 = hash_password_openssl("S3cretPassphrase!")?
         let h2 = hash_password_openssl("S3cretPassphrase!")?
         assert h1.starts_with("$$6$$")
         assert h2.starts_with("$$6$$")
         assert h1 != h2
+
+        match try hash_password_openssl("bad\npass") {
+            .Err(CliError { message, .. }) => assert message.contains("newline")
+            .Ok(_) => assert false
+        }
+        match try hash_password_openssl("bad\rpass") {
+            .Err(CliError { message, .. }) => assert message.contains("newline")
+            .Ok(_) => assert false
+        }
+        let nul_buf = std.bytes.Bytes.new()
+        nul_buf.push_str("bad")
+        nul_buf.push_byte(0u8)
+        nul_buf.push_str("pass")
+        let nul_str = nul_buf.to_str() ?? ""
+        match try hash_password_openssl(nul_str) {
+            .Err(CliError { message, .. }) => assert message.contains("NUL")
+            .Ok(_) => assert false
+        }
     }
 }
 
@@ -279,6 +305,38 @@ test "cli: bootstrap, break-glass, last-admin protection, and iam evaluate end-t
         assert ev_deny.decision == "deny"
         assert ev_deny.deny_reason == .Some("ExplicitDeny")
         assert ev_deny.rule_id == .Some("pol-prom-deny")
+
+        // 7. Atomic rollback proof: if break-glass fails post-check due to an explicit deny rule,
+        //    password hash and active sessions remain untouched (zero partial commit).
+        homelab_obs_store.upsert_role(homelab_obs_store.RoleRecord {
+            id: "role-block-iam",
+            description: "Blocks IAM",
+            require_read_only: true,
+        })?
+        homelab_obs_store.add_role_policy(homelab_obs_store.RolePolicyRecord {
+            id: "pol-block-iam",
+            role_id: "role-block-iam",
+            effect: "deny",
+            action: "admin:iam:manage",
+            allowed_targets_json: .None,
+        })?
+        homelab_obs_store.assign_principal_role("admin", "role-block-iam")?
+        homelab_obs_store.create_admin_session(homelab_obs_store.AdminSessionRecord {
+            token_hash: "tok-keep-on-rollback",
+            username: "admin",
+            principal_id: "admin",
+            csrf_token: "csrf-keep",
+            created_at_s: 100,
+            expires_at_s: 9999,
+        })?
+        match try break_glass_in_db("admin", "$$6$$shouldrollback12$$hashshouldnotcommit00000000000000000000", ":memory:") {
+            .Err(CliError { message, .. }) => assert message.contains("rolled back")
+            .Ok(_) => assert false
+        }
+        // Verify credential was NOT updated and session was NOT deleted.
+        let cred_after = homelab_obs_store.get_admin_credential("admin")?
+        assert cred_after is .Some(c) && c.password_hash == "$$6$$newsalt123456789$$newhashvalue00000000000000000000000000"
+        assert homelab_obs_store.get_admin_session("tok-keep-on-rollback")?.is_some()
     }
 }
 
