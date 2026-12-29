@@ -1,0 +1,337 @@
+namespace homelab_obs_pki
+
+priv fn run_test_openssl(args: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/usr/bin/openssl")
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    cmd.timeout_ns = 30_000_000_000
+    let o = std.sys.Process.run(cmd)?
+    move o.stdout
+}
+
+test "init local CA and inspect metadata and permissions" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.new_in("/tmp", "homelab-pki-ca-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let ca_cert = td.join("ca.crt")?
+        let ca_key = td.join("ca.key")?
+
+        let ca_info = init_local_ca("Example Homelab CA", ca_cert, ca_key, 30)?
+        assert ca_info.subject_dn.contains("Example Homelab CA")
+        assert ca_info.sha256_hex.len() == 64
+        assert ca_info.cert_pem.contains("-----BEGIN CERTIFICATE-----")
+
+        let meta = inspect_cert_pem(ca_info.cert_pem)?
+        assert meta.is_ca
+        assert meta.sha256_hex == ca_info.sha256_hex
+        assert meta.sha256_b64url.len() == 43
+
+        // CA key file must not have group or world permission bits set (0600).
+        let st = std.sys.Fs.stat(ca_key)?
+        assert st.kind == .File
+        assert (st.mode & 63u16) == 0u16
+
+        // Re-inspecting external CA file matches.
+        let ca_info2 = inspect_ca_cert_file(ca_cert)?
+        assert ca_info2.sha256_hex == ca_info.sha256_hex
+
+    }
+}
+
+test "sign adversarial client CSR strips CA:TRUE, serverAuth, subject, and SAN" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.new_in("/tmp", "homelab-pki-csr-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let ca_cert = td.join("ca.crt")?
+        let ca_key = td.join("ca.key")?
+        let other_ca_cert = td.join("other-ca.crt")?
+        let other_ca_key = td.join("other-ca.key")?
+        let client_key = td.join("client.key")?
+        let client_csr = td.join("client.csr")?
+
+        let _ = init_local_ca("Primary Test CA", ca_cert, ca_key, 30)?
+        let _ = init_local_ca("Unrelated Test CA", other_ca_cert, other_ca_key, 30)?
+
+        let _ = run_test_openssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", client_key.clone()])?
+        let _ = run_test_openssl([
+            "req",
+            "-new",
+            "-key",
+            client_key,
+            "-subj",
+            "/CN=evil-admin",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "extendedKeyUsage=serverAuth",
+            "-addext",
+            "subjectAltName=URI:spiffe://evil.example.internal/root",
+            "-out",
+            client_csr.clone(),
+        ])?
+
+        let csr_pem = std.sys.Fs.read_text(client_csr)?
+        let assigned_cn = "alice-workstation"
+        let assigned_san = "urn:homelab-mcp:client:alice.example.internal"
+        let signed = sign_client_csr(csr_pem, ca_cert, ca_key, assigned_cn, assigned_san, 14)?
+
+        assert !signed.metadata.is_ca
+        assert signed.metadata.has_client_auth_eku
+        assert signed.metadata.subject_dn.contains(assigned_cn)
+        assert !signed.metadata.subject_dn.contains("evil-admin")
+        assert signed.metadata.san_uri == .Some(assigned_san)
+        assert signed.metadata.sha256_hex.len() == 64
+        assert signed.metadata.sha256_b64url.len() == 43
+        assert signed.chain_pem.contains(signed.cert_pem)
+
+        assert verify_cert_against_ca(signed.cert_pem, ca_cert)?
+        assert !verify_cert_against_ca(signed.cert_pem, other_ca_cert)?
+
+        // Reject leaf cert when passed to inspect_ca_cert_file.
+        let leaf_path = td.join("leaf.crt")?
+        std.sys.write_text(leaf_path, signed.cert_pem)?
+        assert (try inspect_ca_cert_file(leaf_path)) is .Err(_)
+
+    }
+}
+
+test "sign_client_csr accepts Ed25519 and rejects weak RSA-1024 CSR" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.new_in("/tmp", "homelab-pki-strength-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let ca_cert = td.join("ca.crt")?
+        let ca_key = td.join("ca.key")?
+        let ed_key = td.join("ed.key")?
+        let ed_csr_path = td.join("ed.csr")?
+        let weak_key = td.join("rsa1024.key")?
+        let weak_csr_path = td.join("rsa1024.csr")?
+
+        let _ = init_local_ca("Strength Test CA", ca_cert, ca_key, 30)?
+
+        let _ = run_test_openssl(["genpkey", "-algorithm", "ED25519", "-out", ed_key.clone()])?
+        let _ = run_test_openssl(["req", "-new", "-key", ed_key, "-subj", "/CN=ed-client", "-out", ed_csr_path.clone()])?
+        let ed_csr = std.sys.Fs.read_text(ed_csr_path)?
+        let ed_signed = sign_client_csr(ed_csr, ca_cert, ca_key, "ed-client", "urn:homelab-mcp:client:ed", 7)?
+        assert !ed_signed.metadata.is_ca
+        assert ed_signed.metadata.has_client_auth_eku
+        assert verify_cert_against_ca(ed_signed.cert_pem, ca_cert)?
+
+        let _ = run_test_openssl(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:1024", "-out", weak_key.clone()])?
+        let _ = run_test_openssl(["req", "-new", "-key", weak_key, "-subj", "/CN=weak", "-out", weak_csr_path.clone()])?
+        let weak_csr = std.sys.Fs.read_text(weak_csr_path)?
+        assert (try sign_client_csr(weak_csr, ca_cert, ca_key, "weak", "urn:homelab-mcp:client:weak", 7)) is .Err(_)
+
+    }
+}
+
+test "issue_client_p12 produces encrypted PKCS12 bytes and valid metadata" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.new_in("/tmp", "homelab-pki-p12-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let ca_cert = td.join("ca.crt")?
+        let ca_key = td.join("ca.key")?
+        let _ = init_local_ca("P12 Test CA", ca_cert, ca_key, 30)?
+
+        let (p12_bytes, meta) = issue_client_p12(
+            ca_cert,
+            ca_key,
+            "bob-laptop",
+            "urn:homelab-mcp:client:bob.example.internal",
+            30,
+            "test-export-passphrase-123",
+        )?
+        assert p12_bytes.len() > 256
+        assert !meta.is_ca
+        assert meta.has_client_auth_eku
+        assert meta.subject_dn.contains("bob-laptop")
+        assert meta.san_uri == .Some("urn:homelab-mcp:client:bob.example.internal")
+        assert meta.sha256_hex.len() == 64
+        assert meta.sha256_b64url.len() == 43
+
+        // Verify PKCS#12 archive decrypts with export passphrase and embeds the signed leaf cert.
+        let p12_file = td.join("client.p12")?
+        let pass_file = td.join("pass.txt")?
+        std.sys.Fs.write(p12_file, p12_bytes)?
+        std.sys.write_text(pass_file, "test-export-passphrase-123\n")?
+        let exported_pem = run_test_openssl([
+            "pkcs12",
+            "-in",
+            p12_file,
+            "-passin",
+            "file:$pass_file",
+            "-nokeys",
+            "-clcerts",
+        ])?
+        let extracted = inspect_cert_pem(exported_pem)?
+        assert extracted.sha256_hex == meta.sha256_hex
+        assert extracted.serial_hex == meta.serial_hex
+    }
+}
+
+test "inspect_cert_der_b64 matches inspect_cert_pem SHA-256 fingerprint" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.new_in("/tmp", "homelab-pki-der-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let ca_cert = td.join("ca.crt")?
+        let ca_key = td.join("ca.key")?
+        let ca_der = td.join("ca.der")?
+        let ca_info = init_local_ca("DER Match CA", ca_cert, ca_key, 30)?
+
+        let _ = run_test_openssl(["x509", "-in", ca_cert, "-outform", "DER", "-out", ca_der.clone()])?
+        let der_bytes = std.sys.Fs.read(ca_der)?
+        let der_b64 = std.enc.base64_str(der_bytes, .Standard)
+
+        let pem_meta = inspect_cert_pem(ca_info.cert_pem)?
+        let der_meta = inspect_cert_der_b64(der_b64)?
+
+        assert der_meta.sha256_hex == pem_meta.sha256_hex
+        assert der_meta.sha256_b64url == pem_meta.sha256_b64url
+        assert der_meta.serial_hex == pem_meta.serial_hex
+        assert der_meta.is_ca == pem_meta.is_ca
+
+    }
+}
+
+test "generate_crl_pem emits valid X509 CRL with revoked serials" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.new_in("/tmp", "homelab-pki-crl-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let ca_cert = td.join("ca.crt")?
+        let ca_key = td.join("ca.key")?
+        let crl_file = td.join("out.crl.pem")?
+        let _ = init_local_ca("CRL Test CA", ca_cert, ca_key, 30)?
+
+        let empty_crl = generate_crl_pem(ca_cert, ca_key, [], 1)?
+        assert empty_crl.contains("-----BEGIN X509 CRL-----")
+        assert empty_crl.contains("-----END X509 CRL-----")
+
+        // crl_number == 0 must be rejected.
+        assert (try generate_crl_pem(ca_cert, ca_key, [], 0)) is .Err(_)
+
+        let serials: Vec<str> = ["0123456789abcdef", "deadbeef"]
+        let crl_pem = generate_crl_pem(ca_cert, ca_key, serials, 42)?
+        assert crl_pem.contains("-----BEGIN X509 CRL-----")
+        assert crl_pem.contains("-----END X509 CRL-----")
+
+        std.sys.write_text(crl_file, crl_pem)?
+        let crl_text = run_test_openssl(["crl", "-in", crl_file, "-text", "-noout"])?
+        assert crl_text.contains("0123456789ABCDEF")
+        assert crl_text.contains("DEADBEEF")
+        assert crl_text.contains("42")
+
+        // Duplicate serials (including case and 0x-prefix variants) are deduplicated cleanly,
+        // and multi-byte even-length hex CRL numbers (256 = 0x0100) work properly.
+        let dup_serials: Vec<str> = [
+            "0123456789abcdef",
+            "0x0123456789ABCDEF",
+            "deadbeef",
+            "DEADBEEF",
+            "0x00deadbeef",
+        ]
+        let dup_crl = generate_crl_pem(ca_cert, ca_key, dup_serials, 256)?
+        assert dup_crl.contains("-----BEGIN X509 CRL-----")
+        assert dup_crl.contains("-----END X509 CRL-----")
+        let dup_file = td.join("dup.crl.pem")?
+        std.sys.write_text(dup_file, dup_crl)?
+        let dup_text = run_test_openssl(["crl", "-in", dup_file, "-text", "-noout"])?
+        assert dup_text.contains("0123456789ABCDEF")
+        assert dup_text.contains("DEADBEEF")
+        assert dup_text.contains("256")
+
+        // Reject excessive CRL entry counts (> 4096).
+        let huge: Vec<str> = []
+        for _ in 0..4097 {
+            huge.push("01")
+        }
+        assert (try generate_crl_pem(ca_cert, ca_key, huge, 257)) is .Err(_)
+    }
+}
+
+test "inspect_cert_pem cannot be spoofed by crafted SAN with embedded newlines" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.new_in("/tmp", "homelab-pki-san-spoof-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let key_path = td.join("spoof.key")?
+        let cnf_path = td.join("spoof.cnf")?
+        let cert_path = td.join("spoof.crt")?
+
+        let _ = run_test_openssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key_path.clone()])?
+        let cnf = "[req]\ndistinguished_name = dn\nx509_extensions = ext\nprompt = no\n[dn]\nCN = alice\n[ext]\nbasicConstraints = critical,CA:FALSE\nextendedKeyUsage = clientAuth\nsubjectAltName = @san\n[san]\nURI.1 = ASN1:FORMAT:UTF8,IA5STRING:urn:evil\\nserial=DEADBEEF\\nX509v3 Basic Constraints:\\n    CA:TRUE\n"
+        std.sys.write_text(cnf_path, cnf)?
+        let _ = run_test_openssl([
+            "req",
+            "-new",
+            "-x509",
+            "-key",
+            key_path,
+            "-sha256",
+            "-days",
+            "10",
+            "-config",
+            cnf_path,
+            "-out",
+            cert_path.clone(),
+        ])?
+
+        let crafted_pem = std.sys.Fs.read_text(cert_path)?
+        // inspect_cert_pem must reject the cert with embedded newlines in SAN rather than returning spoofed metadata.
+        assert (try inspect_cert_pem(crafted_pem)) is .Err(_)
+
+        // Verify the isolated identity and BC/EKU parsers are completely unaffected by the crafted SAN.
+        let id_out = run_test_openssl([
+            "x509", "-noout", "-serial", "-fingerprint", "-sha256", "-dates", "-in", cert_path.clone(),
+        ])?
+        let (serial_hex, _, _, _, _) = parse_x509_identity_output(id_out)?
+        assert serial_hex != "deadbeef"
+
+        let bc_out = run_test_openssl([
+            "x509", "-noout", "-ext", "basicConstraints,extendedKeyUsage", "-in", cert_path,
+        ])?
+        let (is_ca, has_client_auth) = parse_x509_bc_eku_output(bc_out)?
+        assert !is_ca
+        assert has_client_auth
+
+        // Duplicate fields in identity output and control characters in SAN output are rejected.
+        let dup_id = "serial=01\nserial=DEADBEEF\nsha256 Fingerprint=00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00\nnotBefore=Jan 1 00:00:00 2026 GMT\nnotAfter=Jan 1 00:00:00 2027 GMT\n"
+        assert (try parse_x509_identity_output(dup_id)) is .Err(_)
+        assert (try parse_x509_san_output("X509v3 Subject Alternative Name:\n    URI:urn:evil\tctrl\n")) is .Err(_)
+        assert (try parse_x509_san_output("X509v3 Subject Alternative Name:\n    URI:urn:evil\nserial=DEADBEEF\n")) is .Err(_)
+    }
+}
+
+test "validate_cn and validate_san_uri reject injection characters" {
+    assert (try validate_cn("alice/O=evil")) is .Err(_)
+    assert (try validate_cn("alice\nO=evil")) is .Err(_)
+    assert (try validate_cn("alice=bob")) is .Err(_)
+    assert (try validate_cn("")) is .Err(_)
+    assert (try validate_cn(" leading")) is .Err(_)
+    assert (try validate_cn("alice-workstation.01")) is .Ok(_)
+
+    assert (try validate_san_uri("urn:homelab-mcp:client:alice,DNS:evil.example.internal")) is .Err(_)
+    assert (try validate_san_uri("urn:homelab-mcp:client:alice\nkeyUsage=keyCertSign")) is .Err(_)
+    assert (try validate_san_uri("no-scheme")) is .Err(_)
+    assert (try validate_san_uri("urn:homelab-mcp:client:alice")) is .Ok(_)
+    assert (try validate_san_uri("spiffe://example.internal/client/alice")) is .Ok(_)
+}
+
+test "property: validate_cn never accepts slash or control chars" {
+    verify.property(seed: 101, trials: 200) { mut t =>
+        let len = t.uint_span(1, 32)
+        let buf = std.bytes.Bytes.with_capacity(len)
+        let has_bad = false
+        for _ in 0..len {
+            let b = t.uint_span(0, 127).to_u8()
+            if b == '/' || b < 0x20 || b == 0x7F || b == ',' || b == '=' {
+                has_bad = true
+            }
+            buf.push_byte(b)
+        }
+        let s = buf.to_str() ?? ""
+        if has_bad {
+            (try validate_cn(s)) is .Err(_)
+        } else {
+            true
+        }
+    }
+}

@@ -1,0 +1,350 @@
+namespace homelab_obs_core
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AuthMethod {
+    Mtls
+    Oidc
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PrincipalKind {
+    Human
+    Agent
+    Service
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ToolAccessClass {
+    ReadOnly
+    Mutating
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AuthzPlane {
+    Admin
+    Mcp
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Principal {
+    pub id: str
+    pub kind: PrincipalKind
+    pub auth_method: AuthMethod
+    pub issuer: str
+    pub subject: str
+    pub display_name: str
+    pub enabled: bool
+    pub group_ids: Vec<str> = []
+    pub role_ids: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Group {
+    pub id: str
+    pub display_name: str
+    pub role_ids: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GrantRule {
+    pub id: str
+    pub action: str
+    pub allowed_targets: Option<Vec<str>> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RoleLimits {
+    pub max_output_bytes: Option<u64> = .None
+    pub max_timeout_s: Option<u64> = .None
+    pub require_read_only: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Role {
+    pub id: str
+    pub description: str = ""
+    pub allows: Vec<GrantRule> = []
+    pub denies: Vec<GrantRule> = []
+    pub limits: RoleLimits = RoleLimits {}
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct IdentityBinding {
+    pub auth_method: AuthMethod
+    pub issuer: str
+    pub subject: str
+    pub principal_id: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum IamError {
+    InvalidId
+    InvalidDisplayName
+    InvalidIssuer
+    InvalidSubject
+    InvalidActionPattern
+    InvalidTarget
+    InvalidSha256
+    DuplicateId
+    InvalidBounds
+}
+
+pub const MAX_ACTION_PATTERN_BYTES: u64 = 128
+pub const MAX_IAM_LIST_LEN: u64 = 256
+
+priv fn has_iam_control_char(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7F {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_ident_or_iam_err(s: str, err: IamError) -> () fails { IamError } {
+    if (try validate_ident(s)).is_err() {
+        fail err
+    }
+}
+
+pub fn is_reserved_builtin_tool(name: str) -> bool {
+    match name {
+        "dns_probe"
+        | "prom_query"
+        | "run_probe"
+        | "proxmox_inventory"
+        | "tailnet_status" => true
+        _ => false
+    }
+}
+
+/// Validate a 64-character lowercase hexadecimal SHA-256 digest.
+pub fn validate_sha256_hex(s: str) -> () fails { IamError } {
+    if s.len() != 64 {
+        fail .InvalidSha256
+    }
+    for i in 0..64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok {
+            fail .InvalidSha256
+        }
+    }
+}
+
+priv fn validate_admin_rest(rest: str) -> () fails { IamError } {
+    if rest.is_empty() {
+        fail .InvalidActionPattern
+    }
+    if rest == "*" {
+        return ()
+    }
+    let n = rest.len()
+    let seg_start: u64 = 0
+    for i in 0..=n {
+        let at_end = i == n
+        let is_sep = if at_end { true } else { rest.byte(i) == ':' }
+        if is_sep {
+            if i == seg_start {
+                fail .InvalidActionPattern
+            }
+            let seg = rest[seg_start..i]
+            if seg == "*" {
+                // Wildcard is only valid as the final segment (e.g. `admin:principals:*`).
+                if !at_end {
+                    fail .InvalidActionPattern
+                }
+            } else if (try validate_ident(seg)).is_err() {
+                fail .InvalidActionPattern
+            }
+            seg_start = i + 1
+        }
+    }
+}
+
+priv fn validate_tool_rest(rest: str) -> () fails { IamError } {
+    if rest.is_empty() {
+        fail .InvalidActionPattern
+    }
+    if rest == "*" {
+        return ()
+    }
+    if rest.ends_with(":*") {
+        if rest.len() <= 2 {
+            fail .InvalidActionPattern
+        }
+        let upstream = rest[0..(rest.len() - 2)]
+        if (try validate_ident(upstream)).is_err() || upstream.contains("__") {
+            fail .InvalidActionPattern
+        }
+        return ()
+    }
+    if rest.contains(":") || rest.contains("*") {
+        fail .InvalidActionPattern
+    }
+    if rest.contains("__") {
+        match split_upstream_tool(rest) {
+            .Some((up, tl)) => {
+                if up.contains("__") || tl.contains("__") {
+                    fail .InvalidActionPattern
+                }
+                return ()
+            }
+            .None => fail .InvalidActionPattern
+        }
+    }
+    if (try validate_ident(rest)).is_err() {
+        fail .InvalidActionPattern
+    }
+}
+
+/// Validate an IAM action or action pattern.
+/// Must begin with `admin:` or `tool:`, stay strictly within that plane,
+/// and contain only valid identifier segments or terminal wildcards.
+pub fn validate_action_pattern(pattern: str) -> () fails { IamError } {
+    if pattern.is_empty() || pattern.len() > MAX_ACTION_PATTERN_BYTES || has_iam_control_char(pattern) {
+        fail .InvalidActionPattern
+    }
+    if pattern.starts_with("admin:") {
+        let rest = pattern[6..pattern.len()]
+        validate_admin_rest(rest)?
+    } else if pattern.starts_with("tool:") {
+        let rest = pattern[5..pattern.len()]
+        validate_tool_rest(rest)?
+    } else {
+        fail .InvalidActionPattern
+    }
+}
+
+priv fn validate_grant_rule(rule: GrantRule) -> () fails { IamError } {
+    check_ident_or_iam_err(rule.id, .InvalidId)?
+    validate_action_pattern(rule.action)?
+    match rule.allowed_targets {
+        .None => ()
+        .Some(targets) => {
+            if targets.len() > MAX_IAM_LIST_LEN {
+                fail .InvalidBounds
+            }
+            for i in 0..targets.len() {
+                check_ident_or_iam_err(targets[i], .InvalidTarget)?
+                for j in 0..i {
+                    if targets[j] == targets[i] {
+                        fail .DuplicateId
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn validate_iam_role(role: Role) -> () fails { IamError } {
+    check_ident_or_iam_err(role.id, .InvalidId)?
+    if role.description.len() > 256 || has_iam_control_char(role.description) {
+        fail .InvalidDisplayName
+    }
+    match role.limits.max_output_bytes {
+        .Some(bytes) => {
+            if bytes < 1024 || bytes > 262_144 {
+                fail .InvalidBounds
+            }
+        }
+        .None => ()
+    }
+    match role.limits.max_timeout_s {
+        .Some(t) => {
+            if t < 1 || t > 20 {
+                fail .InvalidBounds
+            }
+        }
+        .None => ()
+    }
+    if role.allows.len() > MAX_IAM_LIST_LEN || role.denies.len() > MAX_IAM_LIST_LEN {
+        fail .InvalidBounds
+    }
+    let seen_ids: Vec<str> = []
+    for i in 0..role.allows.len() {
+        validate_grant_rule(role.allows[i])?
+        for j in 0..seen_ids.len() {
+            if seen_ids[j] == role.allows[i].id {
+                fail .DuplicateId
+            }
+        }
+        seen_ids.push(role.allows[i].id.clone())
+    }
+    for i in 0..role.denies.len() {
+        validate_grant_rule(role.denies[i])?
+        for j in 0..seen_ids.len() {
+            if seen_ids[j] == role.denies[i].id {
+                fail .DuplicateId
+            }
+        }
+        seen_ids.push(role.denies[i].id.clone())
+    }
+}
+
+pub fn validate_principal(p: Principal) -> () fails { IamError } {
+    check_ident_or_iam_err(p.id, .InvalidId)?
+    if p.display_name.trim().is_empty() || p.display_name.len() > 128 || has_iam_control_char(p.display_name) {
+        fail .InvalidDisplayName
+    }
+    if p.issuer.is_empty() || p.issuer.len() > 256 || has_iam_control_char(p.issuer) || p.issuer.trim() != p.issuer {
+        fail .InvalidIssuer
+    }
+    if p.subject.is_empty() || p.subject.len() > 256 || has_iam_control_char(p.subject) || p.subject.trim() != p.subject {
+        fail .InvalidSubject
+    }
+    if p.group_ids.len() > MAX_IAM_LIST_LEN || p.role_ids.len() > MAX_IAM_LIST_LEN {
+        fail .InvalidBounds
+    }
+    for i in 0..p.group_ids.len() {
+        check_ident_or_iam_err(p.group_ids[i], .InvalidId)?
+        for j in 0..i {
+            if p.group_ids[j] == p.group_ids[i] {
+                fail .DuplicateId
+            }
+        }
+    }
+    for i in 0..p.role_ids.len() {
+        check_ident_or_iam_err(p.role_ids[i], .InvalidId)?
+        for j in 0..i {
+            if p.role_ids[j] == p.role_ids[i] {
+                fail .DuplicateId
+            }
+        }
+    }
+}
+
+pub fn validate_group(g: Group) -> () fails { IamError } {
+    check_ident_or_iam_err(g.id, .InvalidId)?
+    if g.display_name.trim().is_empty() || g.display_name.len() > 128 || has_iam_control_char(g.display_name) {
+        fail .InvalidDisplayName
+    }
+    if g.role_ids.len() > MAX_IAM_LIST_LEN {
+        fail .InvalidBounds
+    }
+    for i in 0..g.role_ids.len() {
+        check_ident_or_iam_err(g.role_ids[i], .InvalidId)?
+        for j in 0..i {
+            if g.role_ids[j] == g.role_ids[i] {
+                fail .DuplicateId
+            }
+        }
+    }
+}
+
+pub fn validate_identity_binding(b: IdentityBinding) -> () fails { IamError } {
+    if b.issuer.is_empty() || b.issuer.len() > 256 || has_iam_control_char(b.issuer) || b.issuer.trim() != b.issuer {
+        fail .InvalidIssuer
+    }
+    if b.subject.is_empty() || b.subject.len() > 256 || has_iam_control_char(b.subject) || b.subject.trim() != b.subject {
+        fail .InvalidSubject
+    }
+    check_ident_or_iam_err(b.principal_id, .InvalidId)?
+}

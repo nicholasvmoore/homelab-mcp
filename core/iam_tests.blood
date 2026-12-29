@@ -1,0 +1,883 @@
+namespace homelab_obs_core
+
+priv fn test_principal(enabled: bool) -> Principal {
+    Principal {
+        id: "ops_alice",
+        kind: .Human,
+        auth_method: .Mtls,
+        issuer: "ca.example.internal",
+        subject: "alice@example.internal",
+        display_name: "Alice Ops",
+        enabled,
+        group_ids: ["sre"],
+        role_ids: ["observer"],
+    }
+}
+
+priv fn make_repeat_ascii(ch: u8, count: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(count)
+    for _ in 0..count {
+        b.push_byte(ch)
+    }
+    b.to_str() ?? ""
+}
+
+priv fn base_audit_event() -> AuditEvent {
+    AuditEvent {
+        seq: 1,
+        ts: "2026-01-01T00:00:00Z",
+        event_id: "evt_0001",
+        plane: .Mcp,
+        event_type: .ToolCall,
+        principal_id: .Some("ops_alice"),
+        auth_method: .Some("mtls"),
+        cred_id: .Some("sha256:0123456789abcdef"),
+        action: "tool:dns_probe",
+        target: .Some("lan_dns"),
+        decision: .Allow,
+        deny_reason: .None,
+        rule_id: .Some("allow_dns"),
+        outcome: "ok",
+        duration_ms: 12,
+        output_bytes: 256,
+        truncated: false,
+        redacted: false,
+    }
+}
+
+// --- IAM validation & JSON schema proofs ---
+
+test "proof: is_reserved_builtin_tool matches exactly the five built-in tools" {
+    assert is_reserved_builtin_tool("dns_probe")
+    assert is_reserved_builtin_tool("prom_query")
+    assert is_reserved_builtin_tool("run_probe")
+    assert is_reserved_builtin_tool("proxmox_inventory")
+    assert is_reserved_builtin_tool("tailnet_status")
+    assert !is_reserved_builtin_tool("forgejo__list_prs")
+    assert !is_reserved_builtin_tool("dns_probe_v2")
+    assert !is_reserved_builtin_tool("")
+}
+
+test "proof: validate_sha256_hex accepts 64 lowercase hex chars and rejects malformed inputs" (seed: u64, mut random: std.Tape) {
+    let hex_chars: [u8] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    let b = std.bytes.Bytes.with_capacity(64)
+    for _ in 0..64 {
+        b.push_byte(hex_chars[random.pick(hex_chars.len())])
+    }
+    let good = b.to_str() ?? ""
+    validate_sha256_hex(good)?
+
+    // Reject uppercase, wrong lengths, prefixes, and non-hex bytes.
+    assert (try validate_sha256_hex(make_repeat_ascii('A', 64))).is_err()
+    assert (try validate_sha256_hex(make_repeat_ascii('a', 63))).is_err()
+    assert (try validate_sha256_hex(make_repeat_ascii('a', 65))).is_err()
+    assert (try validate_sha256_hex("0x${make_repeat_ascii('a', 62)}")).is_err()
+    assert (try validate_sha256_hex("${make_repeat_ascii('a', 63)}g")).is_err()
+    assert (try validate_sha256_hex("")).is_err()
+}
+
+test "proof: validate_action_pattern enforces strict plane prefixes and rejects invalid forms" {
+    validate_action_pattern("tool:*")?
+    validate_action_pattern("tool:dns_probe")?
+    validate_action_pattern("tool:forgejo:*")?
+    validate_action_pattern("tool:forgejo__list_prs")?
+    validate_action_pattern("admin:*")?
+    validate_action_pattern("admin:reload")?
+    validate_action_pattern("admin:principals:read")?
+    validate_action_pattern("admin:principals:*")?
+
+    assert (try validate_action_pattern("")).is_err()
+    assert (try validate_action_pattern("*")).is_err()
+    assert (try validate_action_pattern("*:*")).is_err()
+    assert (try validate_action_pattern("other:dns_probe")).is_err()
+    assert (try validate_action_pattern("tool:")).is_err()
+    assert (try validate_action_pattern("admin:")).is_err()
+    assert (try validate_action_pattern("tool:dns_probe*")).is_err()
+    assert (try validate_action_pattern("tool:forgejo:list_prs")).is_err()
+    assert (try validate_action_pattern("tool:a__b:*")).is_err()
+    assert (try validate_action_pattern("tool:*:foo")).is_err()
+    assert (try validate_action_pattern("tool:-bad:*")).is_err()
+    assert (try validate_action_pattern("tool:forgejo__a__b")).is_err()
+    assert (try validate_action_pattern("admin::read")).is_err()
+    assert (try validate_action_pattern("admin:read:")).is_err()
+    assert (try validate_action_pattern("admin:*:read")).is_err()
+    assert (try validate_action_pattern("admin:read write")).is_err()
+    assert (try validate_action_pattern("tool:dns_probe\n")).is_err()
+}
+
+test "proof: validate_iam_role and validate_principal enforce bounds, identifiers, and uniqueness" {
+    let good_role = Role {
+        id: "observer",
+        description: "Read-only homelab observability",
+        allows: [
+            GrantRule { id: "allow_dns", action: "tool:dns_probe", allowed_targets: .Some(["lan_dns"]) },
+            GrantRule { id: "allow_forgejo", action: "tool:forgejo:*", allowed_targets: .None },
+        ],
+        denies: [
+            GrantRule { id: "deny_delete", action: "tool:forgejo__delete_repo", allowed_targets: .None },
+        ],
+        limits: RoleLimits {
+            max_output_bytes: .Some(32_768),
+            max_timeout_s: .Some(10),
+            require_read_only: true,
+        },
+    }
+    validate_iam_role(good_role)?
+
+    // Duplicate rule ID across allows and denies must fail.
+    let dup_rule_role = Role {
+        id: "dup_role",
+        allows: [GrantRule { id: "r1", action: "tool:dns_probe" }],
+        denies: [GrantRule { id: "r1", action: "tool:prom_query" }],
+    }
+    assert (try validate_iam_role(dup_rule_role)).is_err()
+
+    // Out-of-bounds limits must fail.
+    let bad_bytes_role = Role {
+        id: "small_bytes",
+        limits: RoleLimits { max_output_bytes: .Some(512) },
+    }
+    assert (try validate_iam_role(bad_bytes_role)).is_err()
+
+    let bad_timeout_role = Role {
+        id: "big_timeout",
+        limits: RoleLimits { max_timeout_s: .Some(21) },
+    }
+    assert (try validate_iam_role(bad_timeout_role)).is_err()
+
+    // Principal validation.
+    let good_p = test_principal(true)
+    validate_principal(good_p)?
+
+    let bad_p_issuer = Principal { issuer: " ca.example.internal ", ..test_principal(true) }
+    assert (try validate_principal(bad_p_issuer)).is_err()
+
+    let bad_p_subj = Principal { subject: "", ..test_principal(true) }
+    assert (try validate_principal(bad_p_subj)).is_err()
+
+    let bad_p_dup_role = Principal { role_ids: ["r1", "r1"], ..test_principal(true) }
+    assert (try validate_principal(bad_p_dup_role)).is_err()
+
+    let bad_p_disp = Principal { display_name: "   ", ..test_principal(true) }
+    assert (try validate_principal(bad_p_disp)).is_err()
+
+    // Upper bounds on vector lengths prevent quadratic blowup.
+    let too_many_ids: Vec<str> = []
+    let too_many_rules: Vec<GrantRule> = []
+    for i in 0..(MAX_IAM_LIST_LEN + 1) {
+        too_many_ids.push("id_$i")
+        too_many_rules.push(GrantRule { id: "r_$i", action: "tool:dns_probe" })
+    }
+    let big_role_allows = Role { id: "big_allows", allows: too_many_rules }
+    assert (try validate_iam_role(big_role_allows)) == .Err(.InvalidBounds)
+
+    let big_rule_targets = Role {
+        id: "big_targets",
+        allows: [GrantRule { id: "r_big", action: "tool:prom_query", allowed_targets: .Some(too_many_ids.clone()) }],
+    }
+    assert (try validate_iam_role(big_rule_targets)) == .Err(.InvalidBounds)
+
+    let big_p_roles = Principal { role_ids: too_many_ids.clone(), ..test_principal(true) }
+    assert (try validate_principal(big_p_roles)) == .Err(.InvalidBounds)
+
+    let big_group = Group { id: "big_grp", display_name: "Big", role_ids: too_many_ids }
+    assert (try validate_group(big_group)) == .Err(.InvalidBounds)
+}
+
+test "proof: IAM and Audit JSON structs reject unknown fields" {
+    assert (try std.json.decode<RoleLimits>(r#"{"require_read_only":true,"extra":1}"#)).is_err()
+    assert (try std.json.decode<GrantRule>(r#"{"id":"r1","action":"tool:dns_probe","extra":true}"#)).is_err()
+    assert (try std.json.decode<Group>(r#"{"id":"g1","display_name":"Ops","role_ids":[],"bogus":1}"#)).is_err()
+    assert (try std.json.decode<AuthzRequest>(r#"{"plane":"Mcp","action":"tool:dns_probe","access_class":"ReadOnly","extra":1}"#)).is_err()
+
+    let p = test_principal(true)
+    let encoded_p = std.json.encode(p)
+    let decoded_p = std.json.decode<Principal>(encoded_p)?
+    assert decoded_p == p
+
+    let ev = base_audit_event()
+    let encoded_ev = std.json.encode(ev)
+    let decoded_ev = std.json.decode<AuditEvent>(encoded_ev)?
+    assert decoded_ev == ev
+}
+
+// --- Policy engine proofs ---
+
+test "proof: default-deny rejects principals with empty roles" {
+    let p = test_principal(true)
+    let req = AuthzRequest {
+        plane: .Mcp,
+        action: "tool:dns_probe",
+        access_class: .ReadOnly,
+        target: .Some("lan_dns"),
+    }
+    let d = evaluate_policy(p, [], req, 65_536, 20)
+    assert d == .Deny { reason: .NoMatchingGrant, rule_id: .None }
+}
+
+test "proof: disabled principal dominates all allow grants across both planes" (seed: u64, mut random: std.Tape) {
+    let p = test_principal(false)
+    let super_roles: Vec<Role> = [
+        Role {
+            id: "super_all",
+            allows: [
+                GrantRule { id: "all_tools", action: "tool:*" },
+                GrantRule { id: "all_admin", action: "admin:*" },
+            ],
+            limits: RoleLimits { require_read_only: false },
+        },
+    ]
+    let planes: [AuthzPlane] = [.Mcp, .Admin]
+    let actions = ["tool:dns_probe", "tool:forgejo__list_prs", "admin:reload", "admin:principals:write"]
+    let classes: [ToolAccessClass] = [.ReadOnly, .Mutating]
+    let plane = planes[random.pick(planes.len())]
+    let action = actions[random.pick(actions.len())]
+    let cls = classes[random.pick(classes.len())]
+
+    let d = evaluate_policy(
+        p,
+        super_roles,
+        AuthzRequest { plane, action: action.clone(), access_class: cls, target: .None },
+        65_536,
+        20,
+    )
+    assert d == .Deny { reason: .PrincipalDisabled, rule_id: .None }
+}
+
+test "proof: explicit deny always dominates allow grants" (seed: u64, mut random: std.Tape) {
+    let p = test_principal(true)
+    let tools = ["dns_probe", "prom_query", "proxmox_inventory", "forgejo__list_prs"]
+    let picked_tool = tools[random.pick(tools.len())]
+    let targets = ["primary", "secondary", "pve1"]
+    let picked_target = targets[random.pick(targets.len())]
+
+    let roles: Vec<Role> = [
+        Role {
+            id: "broad_allow",
+            allows: [GrantRule { id: "allow_all", action: "tool:*" }],
+            limits: RoleLimits { require_read_only: false },
+        },
+        Role {
+            id: "targeted_deny",
+            denies: [
+                GrantRule {
+                    id: "deny_specific",
+                    action: "tool:$picked_tool",
+                    allowed_targets: .Some([picked_target.clone()]),
+                },
+            ],
+        },
+    ]
+
+    let denied = evaluate_policy(
+        p,
+        roles,
+        AuthzRequest {
+            plane: .Mcp,
+            action: "tool:$picked_tool",
+            access_class: .ReadOnly,
+            target: .Some(picked_target.clone()),
+        },
+        65_536,
+        20,
+    )
+    assert denied == .Deny { reason: .ExplicitDeny, rule_id: .Some("deny_specific") }
+
+    // Wildcard target deny blocks any target (and targetless checks).
+    let wildcard_deny_roles: Vec<Role> = [
+        Role {
+            id: "broad_allow",
+            allows: [GrantRule { id: "allow_all", action: "tool:*" }],
+        },
+        Role {
+            id: "wild_deny",
+            denies: [GrantRule { id: "deny_any_target", action: "tool:$picked_tool", allowed_targets: .None }],
+        },
+    ]
+    let denied_wild = evaluate_policy(
+        p,
+        wildcard_deny_roles,
+        AuthzRequest {
+            plane: .Mcp,
+            action: "tool:$picked_tool",
+            access_class: .ReadOnly,
+            target: .Some("other_target"),
+        },
+        65_536,
+        20,
+    )
+    assert denied_wild == .Deny { reason: .ExplicitDeny, rule_id: .Some("deny_any_target") }
+}
+
+test "proof: targetless request cannot bypass target-scoped explicit deny" {
+    let p = test_principal(true)
+    let roles: Vec<Role> = [
+        Role {
+            id: "allow_prom",
+            allows: [
+                GrantRule {
+                    id: "a_prom",
+                    action: "tool:prom_query",
+                    allowed_targets: .Some(["primary", "secondary"]),
+                },
+            ],
+        },
+        Role {
+            id: "deny_prom_primary",
+            denies: [
+                GrantRule {
+                    id: "d_prom_primary",
+                    action: "tool:prom_query",
+                    allowed_targets: .Some(["primary"]),
+                },
+            ],
+        },
+    ]
+
+    // Untargeted request MUST fail closed against the target-scoped deny rule.
+    let d_none = evaluate_policy(
+        p,
+        roles,
+        AuthzRequest {
+            plane: .Mcp,
+            action: "tool:prom_query",
+            access_class: .ReadOnly,
+            target: .None,
+        },
+        65_536,
+        20,
+    )
+    assert d_none == .Deny { reason: .ExplicitDeny, rule_id: .Some("d_prom_primary") }
+
+    // Explicit denied target is denied.
+    let d_primary = evaluate_policy(
+        p,
+        roles,
+        AuthzRequest {
+            plane: .Mcp,
+            action: "tool:prom_query",
+            access_class: .ReadOnly,
+            target: .Some("primary"),
+        },
+        65_536,
+        20,
+    )
+    assert d_primary == .Deny { reason: .ExplicitDeny, rule_id: .Some("d_prom_primary") }
+
+    // Explicit non-denied target remains allowed.
+    let d_secondary = evaluate_policy(
+        p,
+        roles,
+        AuthzRequest {
+            plane: .Mcp,
+            action: "tool:prom_query",
+            access_class: .ReadOnly,
+            target: .Some("secondary"),
+        },
+        65_536,
+        20,
+    )
+    assert d_secondary == .Allow { max_output_bytes: 65_536, max_timeout_s: 20 }
+
+    // Discovery still exposes prom_query because "secondary" is non-denied,
+    // but hides it if every allowed target is denied.
+    assert filter_allowed_tool_names(p, roles, ["prom_query"], [.ReadOnly], 65_536, 20) == ["prom_query"]
+    let all_targets_denied: Vec<Role> = [
+        Role {
+            id: "allow_only_primary",
+            allows: [GrantRule { id: "a_p", action: "tool:prom_query", allowed_targets: .Some(["primary"]) }],
+        },
+        Role {
+            id: "deny_primary",
+            denies: [GrantRule { id: "d_p", action: "tool:prom_query", allowed_targets: .Some(["primary"]) }],
+        },
+    ]
+    assert filter_allowed_tool_names(p, all_targets_denied, ["prom_query"], [.ReadOnly], 65_536, 20).is_empty()
+}
+
+test "proof: targetless request fails closed against target-scoped allow rule while discovery stays visible" {
+    let p = test_principal(true)
+    let roles: Vec<Role> = [
+        Role {
+            id: "scoped_prom",
+            allows: [
+                GrantRule {
+                    id: "a_prom_sec",
+                    action: "tool:prom_query",
+                    allowed_targets: .Some(["secondary"]),
+                },
+            ],
+        },
+    ]
+
+    // Omitted target MUST fail closed with TargetOutOfScope on a target-scoped allow rule.
+    assert evaluate_policy(
+        p,
+        roles,
+        AuthzRequest {
+            plane: .Mcp,
+            action: "tool:prom_query",
+            access_class: .ReadOnly,
+            target: .None,
+        },
+        65_536,
+        20,
+    ) == .Deny { reason: .TargetOutOfScope, rule_id: .None }
+
+    // Explicit allowed target succeeds.
+    assert evaluate_policy(
+        p,
+        roles,
+        AuthzRequest {
+            plane: .Mcp,
+            action: "tool:prom_query",
+            access_class: .ReadOnly,
+            target: .Some("secondary"),
+        },
+        65_536,
+        20,
+    ) == .Allow { max_output_bytes: 65_536, max_timeout_s: 20 }
+
+    // Explicit disallowed target fails with TargetOutOfScope.
+    assert evaluate_policy(
+        p,
+        roles,
+        AuthzRequest {
+            plane: .Mcp,
+            action: "tool:prom_query",
+            access_class: .ReadOnly,
+            target: .Some("primary"),
+        },
+        65_536,
+        20,
+    ) == .Deny { reason: .TargetOutOfScope, rule_id: .None }
+
+    // tools/list discovery still exposes prom_query because "secondary" is callable.
+    assert filter_allowed_tool_names(p, roles, ["prom_query"], [.ReadOnly], 65_536, 20) == ["prom_query"]
+}
+
+test "proof: plane isolation prevents tool:* from granting admin:* and vice versa" (seed: u64, mut random: std.Tape) {
+    let p = test_principal(true)
+    let tool_only: Vec<Role> = [
+        Role {
+            id: "mcp_all",
+            allows: [GrantRule { id: "a_mcp", action: "tool:*" }],
+            limits: RoleLimits { require_read_only: false },
+        },
+    ]
+    let admin_only: Vec<Role> = [
+        Role {
+            id: "adm_all",
+            allows: [GrantRule { id: "a_adm", action: "admin:*" }],
+            limits: RoleLimits { require_read_only: false },
+        },
+    ]
+    let admin_actions = ["admin:reload", "admin:principals:read", "admin:roles:write", "admin:audit:read"]
+    let mcp_actions = ["tool:dns_probe", "tool:prom_query", "tool:forgejo__list_prs"]
+
+    let aa = admin_actions[random.pick(admin_actions.len())]
+    let ma = mcp_actions[random.pick(mcp_actions.len())]
+
+    // tool:* role cannot execute admin actions.
+    assert evaluate_policy(
+        p,
+        tool_only,
+        AuthzRequest { plane: .Admin, action: aa.clone(), access_class: .ReadOnly },
+        65_536,
+        20,
+    ) == .Deny { reason: .NoMatchingGrant, rule_id: .None }
+
+    // admin:* role cannot execute mcp actions.
+    assert evaluate_policy(
+        p,
+        admin_only,
+        AuthzRequest { plane: .Mcp, action: ma.clone(), access_class: .ReadOnly },
+        65_536,
+        20,
+    ) == .Deny { reason: .NoMatchingGrant, rule_id: .None }
+
+    // Cross-plane requests are rejected with PlaneMismatch even with both roles attached.
+    let both_roles: Vec<Role> = [tool_only[0].clone(), admin_only[0].clone()]
+    assert evaluate_policy(
+        p,
+        both_roles,
+        AuthzRequest { plane: .Mcp, action: aa.clone(), access_class: .ReadOnly },
+        65_536,
+        20,
+    ) == .Deny { reason: .PlaneMismatch, rule_id: .None }
+    assert evaluate_policy(
+        p,
+        both_roles,
+        AuthzRequest { plane: .Admin, action: ma.clone(), access_class: .ReadOnly },
+        65_536,
+        20,
+    ) == .Deny { reason: .PlaneMismatch, rule_id: .None }
+}
+
+test "proof: multi-role limits clamp with min and enforce require_read_only and target scoping" {
+    let p = test_principal(true)
+    let role_strict = Role {
+        id: "strict_obs",
+        allows: [
+            GrantRule { id: "r_prom", action: "tool:prom_query", allowed_targets: .Some(["primary"]) },
+            GrantRule { id: "r_forgejo", action: "tool:forgejo:*", allowed_targets: .None },
+        ],
+        limits: RoleLimits {
+            max_output_bytes: .Some(8_192),
+            max_timeout_s: .Some(12),
+            require_read_only: true,
+        },
+    }
+    let role_wide = Role {
+        id: "wide_obs",
+        allows: [
+            GrantRule { id: "r_prom_all", action: "tool:prom_query", allowed_targets: .None },
+            GrantRule { id: "r_forgejo_w", action: "tool:forgejo__create_issue", allowed_targets: .None },
+        ],
+        limits: RoleLimits {
+            max_output_bytes: .Some(32_768),
+            max_timeout_s: .Some(5),
+            require_read_only: false,
+        },
+    }
+
+    // Both roles match prom_query on "primary": min(8192, 32768, 65536)=8192, min(12, 5, 20)=5.
+    let d1 = evaluate_policy(
+        p,
+        [role_strict.clone(), role_wide.clone()],
+        AuthzRequest {
+            plane: .Mcp,
+            action: "tool:prom_query",
+            access_class: .ReadOnly,
+            target: .Some("primary"),
+        },
+        65_536,
+        20,
+    )
+    assert d1 == .Allow { max_output_bytes: 8_192, max_timeout_s: 5 }
+
+    // Global cap tighter than role limits still dominates.
+    let d_global = evaluate_policy(
+        p,
+        [role_strict.clone(), role_wide.clone()],
+        AuthzRequest {
+            plane: .Mcp,
+            action: "tool:prom_query",
+            access_class: .ReadOnly,
+            target: .Some("primary"),
+        },
+        4_096,
+        3,
+    )
+    assert d_global == .Allow { max_output_bytes: 4_096, max_timeout_s: 3 }
+
+    // Target out of scope when only strict role is present.
+    let d_oos = evaluate_policy(
+        p,
+        [role_strict.clone()],
+        AuthzRequest {
+            plane: .Mcp,
+            action: "tool:prom_query",
+            access_class: .ReadOnly,
+            target: .Some("secondary"),
+        },
+        65_536,
+        20,
+    )
+    assert d_oos == .Deny { reason: .TargetOutOfScope, rule_id: .None }
+
+    // Mutating tool denied when ANY matching allow role has require_read_only == true.
+    let d_mut_denied = evaluate_policy(
+        p,
+        [role_strict.clone(), role_wide.clone()],
+        AuthzRequest {
+            plane: .Mcp,
+            action: "tool:forgejo__create_issue",
+            access_class: .Mutating,
+            target: .None,
+        },
+        65_536,
+        20,
+    )
+    assert d_mut_denied == .Deny { reason: .MutatingToolDenied, rule_id: .None }
+
+    // Mutating tool allowed when ALL matching allow roles have require_read_only == false.
+    let d_mut_ok = evaluate_policy(
+        p,
+        [role_wide.clone()],
+        AuthzRequest {
+            plane: .Mcp,
+            action: "tool:forgejo__create_issue",
+            access_class: .Mutating,
+            target: .None,
+        },
+        65_536,
+        20,
+    )
+    assert d_mut_ok == .Allow { max_output_bytes: 32_768, max_timeout_s: 5 }
+
+    // tool:forgejo:* must not match another upstream prefix like forgejo2__list_prs.
+    let d_prefix = evaluate_policy(
+        p,
+        [role_strict.clone()],
+        AuthzRequest {
+            plane: .Mcp,
+            action: "tool:forgejo2__list_prs",
+            access_class: .ReadOnly,
+            target: .None,
+        },
+        65_536,
+        20,
+    )
+    assert d_prefix == .Deny { reason: .NoMatchingGrant, rule_id: .None }
+}
+
+test "proof: resolve_default_target prevents omitted-target bypass and fails closed on ambiguity" {
+    let single: Vec<str> = ["primary"]
+    let multi: Vec<str> = ["primary", "secondary"]
+
+    // Single configured target with unrestricted allowlist resolves unambiguously.
+    assert resolve_default_target(.None, single, .None) == .Some("primary")
+    assert resolve_default_target(.None, single, .Some(["primary"])) == .Some("primary")
+    assert resolve_default_target(.None, single, .Some(["other"])) == .None
+    assert resolve_default_target(.None, single, .Some([])) == .None
+
+    // Multiple configured targets: unrestricted or >=2 allowed is ambiguous -> fail closed.
+    assert resolve_default_target(.None, multi, .None) == .None
+    assert resolve_default_target(.None, multi, .Some(["primary", "secondary"])) == .None
+
+    // Multiple configured targets narrowed to exactly 1 allowed target -> resolves to that target.
+    assert resolve_default_target(.None, multi, .Some(["secondary"])) == .Some("secondary")
+
+    // Explicit target checks both configured list and allowlist.
+    assert resolve_default_target(.Some("secondary"), multi, .Some(["secondary"])) == .Some("secondary")
+    assert resolve_default_target(.Some("primary"), multi, .Some(["secondary"])) == .None
+    assert resolve_default_target(.Some("ghost"), multi, .None) == .None
+    assert resolve_default_target(.None, [], .None) == .None
+}
+
+test "proof: filter_allowed_tool_names agrees exactly with evaluate_policy" (seed: u64, mut random: std.Tape) {
+    let enabled = random.pick(2) == 1
+    let p = test_principal(enabled)
+    let ro_flag = random.pick(2) == 1
+    let deny_prom = random.pick(2) == 1
+
+    let denies: Vec<GrantRule> = if deny_prom {
+        [GrantRule { id: "d_prom", action: "tool:prom_query", allowed_targets: .None }]
+    } else {
+        []
+    }
+
+    let roles: Vec<Role> = [
+        Role {
+            id: "rand_role",
+            allows: [
+                GrantRule { id: "a_dns", action: "tool:dns_probe" },
+                GrantRule { id: "a_prom", action: "tool:prom_query", allowed_targets: .Some(["primary"]) },
+                GrantRule { id: "a_up", action: "tool:forgejo:*" },
+            ],
+            denies,
+            limits: RoleLimits { require_read_only: ro_flag },
+        },
+    ]
+
+    let tools: Vec<str> = ["dns_probe", "prom_query", "proxmox_inventory", "forgejo__list_prs", "forgejo__create_issue"]
+    let classes: Vec<ToolAccessClass> = [.ReadOnly, .ReadOnly, .ReadOnly, .ReadOnly, .Mutating]
+    let filtered = filter_allowed_tool_names(p, roles, tools, classes, 65_536, 20)
+
+    for i in 0..tools.len() {
+        let name = tools[i]
+        let probe_target: Option<str> = if name == "prom_query" { .Some("primary") } else { .None }
+        let decision = evaluate_policy(
+            p,
+            roles,
+            AuthzRequest {
+                plane: .Mcp,
+                action: "tool:$name",
+                access_class: classes[i],
+                target: probe_target,
+            },
+            65_536,
+            20,
+        )
+        if name == "prom_query" {
+            // Targetless invocation on target-scoped prom_query must always fail closed.
+            let none_decision = evaluate_policy(
+                p,
+                roles,
+                AuthzRequest {
+                    plane: .Mcp,
+                    action: "tool:$name",
+                    access_class: classes[i],
+                    target: .None,
+                },
+                65_536,
+                20,
+            )
+            assert none_decision is .Deny { .. }
+        }
+        let in_filtered = false
+        for j in 0..filtered.len() {
+            if filtered[j] == name {
+                in_filtered = true
+            }
+        }
+        let expected_allowed = decision is .Allow { .. }
+        assert in_filtered == expected_allowed
+    }
+
+    // Mismatched lengths fail closed.
+    assert filter_allowed_tool_names(p, roles, ["dns_probe", "prom_query"], [.ReadOnly], 65_536, 20).is_empty()
+}
+
+// --- RFC 9440 header parser and constant-time comparison proofs ---
+
+test "proof: parse_rfc9440_client_cert accepts valid SF byte sequences and rejects malformed headers" (seed: u64, mut random: std.Tape) {
+    assert parse_rfc9440_client_cert(":MIIBIjAN:")? == "MIIBIjAN"
+    assert parse_rfc9440_client_cert(":YWJjZA==:")? == "YWJjZA=="
+    assert parse_rfc9440_client_cert(":YWJjZGU=:")? == "YWJjZGU="
+    assert parse_rfc9440_client_cert(":+/09AZaz:")? == "+/09AZaz"
+    // RFC 8941 Section 4.2.7: unpadded base64 (len % 4 in {0, 2, 3}) is valid.
+    assert parse_rfc9440_client_cert(":YWJjZA:")? == "YWJjZA"
+    assert parse_rfc9440_client_cert(":YWJjZGU:")? == "YWJjZGU"
+    assert parse_rfc9440_client_cert(":ab:")? == "ab"
+    assert parse_rfc9440_client_cert(":abc:")? == "abc"
+
+    // Framing and empty edge cases.
+    assert (try parse_rfc9440_client_cert("")).is_err()
+    assert (try parse_rfc9440_client_cert(":")).is_err()
+    assert (try parse_rfc9440_client_cert("::")).is_err()
+    assert (try parse_rfc9440_client_cert(":::")).is_err()
+    assert (try parse_rfc9440_client_cert("MIIBIjAN")).is_err()
+    assert (try parse_rfc9440_client_cert(":MIIBIjAN")).is_err()
+    assert (try parse_rfc9440_client_cert("MIIBIjAN:")).is_err()
+    assert (try parse_rfc9440_client_cert(" :MIIBIjAN:")).is_err()
+    assert (try parse_rfc9440_client_cert(":MIIBIjAN: ")).is_err()
+
+    // Multi-item, parameter, comma, whitespace, invalid length (len % 4 == 1), and padding smuggling.
+    assert (try parse_rfc9440_client_cert(":YWJj:,:YWJj:")).is_err()
+    assert (try parse_rfc9440_client_cert(":YWJj:, :YWJj:")).is_err()
+    assert (try parse_rfc9440_client_cert(":YWJj:;param=1")).is_err()
+    assert (try parse_rfc9440_client_cert(":YW Jj:")).is_err()
+    assert (try parse_rfc9440_client_cert(":YW=j:")).is_err()
+    assert (try parse_rfc9440_client_cert(":====:")).is_err()
+    assert (try parse_rfc9440_client_cert(":A===:")).is_err()
+    assert (try parse_rfc9440_client_cert(":a:")).is_err()
+    assert (try parse_rfc9440_client_cert(":abcde:")).is_err()
+    assert (try parse_rfc9440_client_cert(":AA=:")).is_err()
+    assert (try parse_rfc9440_client_cert(":YWJj=:")).is_err()
+
+    // Oversize header (> 24_576 bytes) rejected; 16 KiB DER (21_848 base64 chars) and max frame accepted.
+    let ok_16k_der = ":${make_repeat_ascii('A', 21_848)}:"
+    assert parse_rfc9440_client_cert(ok_16k_der)?.len() == 21_848
+    let ok_max = ":${make_repeat_ascii('A', 24_574)}:"
+    assert parse_rfc9440_client_cert(ok_max)?.len() == 24_574
+    let too_big = ":${make_repeat_ascii('A', 24_576)}:"
+    assert (try parse_rfc9440_client_cert(too_big)).is_err()
+
+    // Randomized forbidden byte injection inside a length-valid frame.
+    let bad: [u8] = [',', ' ', '\t', ';', ':', '-', '_', '\n', '\r', 0, '!']
+    let pick = bad[random.pick(bad.len())]
+    let b = std.bytes.Bytes.new()
+    b.push_str(":AAA")
+    b.push_byte(pick)
+    b.push_str("AAAA:")
+    match try b.to_str() {
+        .Ok(s) => assert (try parse_rfc9440_client_cert(s)).is_err()
+        .Err(_) => ()
+    }
+}
+
+test "proof: constant_time_eq and verify_cert_thumbprint_binding are exact and fail closed" (seed: u64, mut random: std.Tape) {
+    assert constant_time_eq("", "")
+    assert constant_time_eq("secret-token-123", "secret-token-123")
+    assert !constant_time_eq("secret-token-123", "secret-token-124")
+    assert !constant_time_eq("secret-token-123", "secret-token-12")
+    assert !constant_time_eq("secret-token-12", "secret-token-123")
+
+    // Randomized byte-equality agreement with ==.
+    let len = 1 + random.pick(32)
+    let ba = std.bytes.Bytes.with_capacity(len)
+    let bb = std.bytes.Bytes.with_capacity(len)
+    for _ in 0..len {
+        let ch: u8 = ('a' + random.pick(26).to_u8())
+        ba.push_byte(ch)
+        bb.push_byte(ch)
+    }
+    let sa = ba.to_str() ?? ""
+    let sb = bb.to_str() ?? ""
+    assert constant_time_eq(sa, sb)
+
+    let mutated = "${sa}x"
+    assert !constant_time_eq(sa, mutated)
+
+    // RFC 8705 base64url (43 chars) and SHA-256 hex (64 chars) thumbprint binding.
+    let b64u = "bwcK0esc3ACC3DB2Y5_lESsXE8o9ltc05O89jdN-dg2"
+    let b64u_diff = "bwcK0esc3ACC3DB2Y5_lESsXE8o9ltc05O89jdN-dg3"
+    assert verify_cert_thumbprint_binding(b64u, b64u)
+    assert !verify_cert_thumbprint_binding(b64u, b64u_diff)
+
+    let hex64 = make_repeat_ascii('a', 64)
+    let hex64_diff = "${make_repeat_ascii('a', 63)}b"
+    assert verify_cert_thumbprint_binding(hex64, hex64)
+    assert !verify_cert_thumbprint_binding(hex64, hex64_diff)
+
+    // Empty or malformed thumbprints MUST fail closed even when equal.
+    assert !verify_cert_thumbprint_binding("", "")
+    assert !verify_cert_thumbprint_binding("short", "short")
+    assert !verify_cert_thumbprint_binding(make_repeat_ascii('A', 64), make_repeat_ascii('A', 64))
+}
+
+// --- Audit event sanitization proofs ---
+
+test "proof: sanitize_audit_event preserves clean events and scrubs secrets, control chars, and oversizes" (seed: u64, mut random: std.Tape) {
+    let clean_in = base_audit_event()
+    let clean_out = sanitize_audit_event(clean_in.clone())
+    assert clean_out == clean_in
+    assert !clean_out.redacted
+
+    // Secret scrubbing across multiple fields marks redacted = true.
+    let leaky = AuditEvent {
+        action: "tool:prom_query Bearer secret_action_tok",
+        target: .Some("PVEAPIToken=root@pam!ro=secret_pve_999"),
+        cred_id: .Some("token=secret_cred"),
+        deny_reason: .Some("{\"access_token\":\"secret_oidc_jwt\"}"),
+        outcome: "Basic c2VjcmV0OnBhc3M=",
+        ..base_audit_event()
+    }
+    let scrubbed = sanitize_audit_event(leaky)
+    assert scrubbed.redacted
+    assert !scrubbed.action.contains("secret_action_tok")
+    assert !(scrubbed.target ?? "").contains("secret_pve_999")
+    assert !(scrubbed.cred_id ?? "").contains("secret_cred")
+    assert !(scrubbed.deny_reason ?? "").contains("secret_oidc_jwt")
+    assert !scrubbed.outcome.contains("c2VjcmV0OnBhc3M=")
+
+    // Exact byte caps enforced across all bounded audit fields.
+    let extra = 1 + random.pick(100)
+    let oversize = AuditEvent {
+        action: make_repeat_ascii('a', AUDIT_MAX_ACTION_BYTES + extra),
+        target: .Some(make_repeat_ascii('t', AUDIT_MAX_TARGET_BYTES + extra)),
+        cred_id: .Some(make_repeat_ascii('c', AUDIT_MAX_CRED_ID_BYTES + extra)),
+        deny_reason: .Some(make_repeat_ascii('d', AUDIT_MAX_DENY_REASON_BYTES + extra)),
+        outcome: make_repeat_ascii('o', AUDIT_MAX_OUTCOME_BYTES + extra),
+        ..base_audit_event()
+    }
+    let capped = sanitize_audit_event(oversize)
+    assert capped.redacted
+    assert capped.action.len() <= AUDIT_MAX_ACTION_BYTES
+    assert (capped.target ?? "").len() <= AUDIT_MAX_TARGET_BYTES
+    assert (capped.cred_id ?? "").len() <= AUDIT_MAX_CRED_ID_BYTES
+    assert (capped.deny_reason ?? "").len() <= AUDIT_MAX_DENY_REASON_BYTES
+    assert capped.outcome.len() <= AUDIT_MAX_OUTCOME_BYTES
+
+    // NDJSON control-character injection neutralized.
+    let injected = AuditEvent {
+        outcome: "ok\n{\"seq\":999,\"decision\":\"Allow\"}",
+        ..base_audit_event()
+    }
+    let neutral = sanitize_audit_event(injected)
+    assert neutral.redacted
+    assert !neutral.outcome.contains("\n")
+    assert !neutral.outcome.contains("\r")
+}
