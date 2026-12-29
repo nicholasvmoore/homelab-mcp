@@ -96,6 +96,7 @@ pub enum IamError {
 }
 
 pub const MAX_ACTION_PATTERN_BYTES: u64 = 128
+pub const MAX_IAM_LIST_LEN: u64 = 256
 
 priv fn has_iam_control_char(s: str) -> bool {
     for i in 0..s.len() {
@@ -228,6 +229,9 @@ priv fn validate_grant_rule(rule: GrantRule) -> () fails { IamError } {
     match rule.allowed_targets {
         .None => ()
         .Some(targets) => {
+            if targets.len() > MAX_IAM_LIST_LEN {
+                fail .InvalidBounds
+            }
             for i in 0..targets.len() {
                 check_ident_or_iam_err(targets[i], .InvalidTarget)?
                 for j in 0..i {
@@ -261,6 +265,9 @@ pub fn validate_iam_role(role: Role) -> () fails { IamError } {
         }
         .None => ()
     }
+    if role.allows.len() > MAX_IAM_LIST_LEN || role.denies.len() > MAX_IAM_LIST_LEN {
+        fail .InvalidBounds
+    }
     let seen_ids: Vec<str> = []
     for i in 0..role.allows.len() {
         validate_grant_rule(role.allows[i])?
@@ -293,6 +300,9 @@ pub fn validate_principal(p: Principal) -> () fails { IamError } {
     if p.subject.is_empty() || p.subject.len() > 256 || has_iam_control_char(p.subject) || p.subject.trim() != p.subject {
         fail .InvalidSubject
     }
+    if p.group_ids.len() > MAX_IAM_LIST_LEN || p.role_ids.len() > MAX_IAM_LIST_LEN {
+        fail .InvalidBounds
+    }
     for i in 0..p.group_ids.len() {
         check_ident_or_iam_err(p.group_ids[i], .InvalidId)?
         for j in 0..i {
@@ -315,6 +325,9 @@ pub fn validate_group(g: Group) -> () fails { IamError } {
     check_ident_or_iam_err(g.id, .InvalidId)?
     if g.display_name.trim().is_empty() || g.display_name.len() > 128 || has_iam_control_char(g.display_name) {
         fail .InvalidDisplayName
+    }
+    if g.role_ids.len() > MAX_IAM_LIST_LEN {
+        fail .InvalidBounds
     }
     for i in 0..g.role_ids.len() {
         check_ident_or_iam_err(g.role_ids[i], .InvalidId)?

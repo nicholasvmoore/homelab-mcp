@@ -89,7 +89,8 @@ priv fn allow_rule_permits_target(allowed_targets: Option<Vec<str>>, req_target:
         .None => true
         .Some(targets) => match req_target {
             .Some(t) => vec_contains_str(targets, t)
-            .None => !targets.is_empty()
+            // Fail closed: a target-scoped allow rule never permits an untargeted call.
+            .None => false
         }
     }
 }
@@ -256,8 +257,114 @@ pub fn resolve_default_target(
     }
 }
 
-/// Filter tool names for `tools/list` using the same policy engine as `tools/call`
-/// (evaluated with `target: .None`, preserving fail-closed explicit-deny dominance).
+priv fn has_non_denied_target(targets: Vec<str>, denied_targets: Vec<str>) -> bool {
+    for i in 0..targets.len() {
+        if !vec_contains_str(denied_targets, targets[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluate whether a tool should appear in `tools/list` discovery.
+/// Unlike `evaluate_policy` (which strictly fails closed on `target: .None` against
+/// target-scoped allow and deny rules), discovery reveals a tool when the principal has
+/// at least one matching allow rule (unscoped, or target-scoped with >= 1 non-denied target),
+/// no unscoped explicit deny, and satisfies read-only and cap constraints.
+priv fn evaluate_tool_visibility(
+    principal: Principal,
+    effective_roles: Vec<Role>,
+    action: str,
+    access_class: ToolAccessClass,
+    global_max_bytes: u64,
+    global_max_timeout_s: u64,
+) -> bool {
+    if !principal.enabled {
+        return false
+    }
+    if !action.starts_with("tool:") || action.contains("*") || (try validate_action_pattern(action)).is_err() {
+        return false
+    }
+    if global_max_bytes == 0 || global_max_timeout_s == 0 {
+        return false
+    }
+
+    let denied_targets: Vec<str> = []
+    for i in 0..effective_roles.len() {
+        let role = effective_roles[i]
+        for j in 0..role.denies.len() {
+            let rule = role.denies[j]
+            if action_pattern_matches(rule.action, .Mcp, action) {
+                match rule.allowed_targets {
+                    .None => return false
+                    .Some(ts) => {
+                        for k in 0..ts.len() {
+                            if !vec_contains_str(denied_targets, ts[k]) {
+                                denied_targets.push(ts[k].clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let matched_allow = false
+    let any_require_read_only = false
+    let eff_bytes = global_max_bytes
+    let eff_timeout = global_max_timeout_s
+
+    for i in 0..effective_roles.len() {
+        let role = effective_roles[i]
+        let role_permitted = false
+        for j in 0..role.allows.len() {
+            let rule = role.allows[j]
+            if action_pattern_matches(rule.action, .Mcp, action) {
+                let permits_some = match rule.allowed_targets {
+                    .None => true
+                    .Some(ts) => has_non_denied_target(ts, denied_targets)
+                }
+                if permits_some {
+                    role_permitted = true
+                }
+            }
+        }
+        if role_permitted {
+            matched_allow = true
+            if role.limits.require_read_only {
+                any_require_read_only = true
+            }
+            match role.limits.max_output_bytes {
+                .Some(b) => {
+                    if b < eff_bytes {
+                        eff_bytes = b
+                    }
+                }
+                .None => ()
+            }
+            match role.limits.max_timeout_s {
+                .Some(t) => {
+                    if t < eff_timeout {
+                        eff_timeout = t
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+
+    if !matched_allow {
+        return false
+    }
+    if access_class == .Mutating && any_require_read_only {
+        return false
+    }
+    eff_bytes > 0 && eff_timeout > 0
+}
+
+/// Filter tool names for `tools/list` discovery.
+/// Reveals tools the principal can invoke on at least one non-denied target while
+/// `evaluate_policy` strictly enforces target scoping on every actual invocation.
 /// Fails closed (returns empty list) if `tool_names` and `access_classes` lengths differ.
 pub fn filter_allowed_tool_names(
     principal: Principal,
@@ -273,13 +380,14 @@ pub fn filter_allowed_tool_names(
     let out: Vec<str> = []
     for i in 0..tool_names.len() {
         let name = tool_names[i]
-        let req = AuthzRequest {
-            plane: .Mcp,
-            action: "tool:$name",
-            access_class: access_classes[i],
-            target: .None,
-        }
-        if evaluate_policy(principal, effective_roles, req, global_max_bytes, global_max_timeout_s) is .Allow { .. } {
+        if evaluate_tool_visibility(
+            principal,
+            effective_roles,
+            "tool:$name",
+            access_classes[i],
+            global_max_bytes,
+            global_max_timeout_s,
+        ) {
             out.push(name.clone())
         }
     }

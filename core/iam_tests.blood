@@ -160,6 +160,28 @@ test "proof: validate_iam_role and validate_principal enforce bounds, identifier
 
     let bad_p_disp = Principal { display_name: "   ", ..test_principal(true) }
     assert (try validate_principal(bad_p_disp)).is_err()
+
+    // Upper bounds on vector lengths prevent quadratic blowup.
+    let too_many_ids: Vec<str> = []
+    let too_many_rules: Vec<GrantRule> = []
+    for i in 0..(MAX_IAM_LIST_LEN + 1) {
+        too_many_ids.push("id_$i")
+        too_many_rules.push(GrantRule { id: "r_$i", action: "tool:dns_probe" })
+    }
+    let big_role_allows = Role { id: "big_allows", allows: too_many_rules }
+    assert (try validate_iam_role(big_role_allows)) == .Err(.InvalidBounds)
+
+    let big_rule_targets = Role {
+        id: "big_targets",
+        allows: [GrantRule { id: "r_big", action: "tool:prom_query", allowed_targets: .Some(too_many_ids.clone()) }],
+    }
+    assert (try validate_iam_role(big_rule_targets)) == .Err(.InvalidBounds)
+
+    let big_p_roles = Principal { role_ids: too_many_ids.clone(), ..test_principal(true) }
+    assert (try validate_principal(big_p_roles)) == .Err(.InvalidBounds)
+
+    let big_group = Group { id: "big_grp", display_name: "Big", role_ids: too_many_ids }
+    assert (try validate_group(big_group)) == .Err(.InvalidBounds)
 }
 
 test "proof: IAM and Audit JSON structs reject unknown fields" {
@@ -357,8 +379,81 @@ test "proof: targetless request cannot bypass target-scoped explicit deny" {
     )
     assert d_secondary == .Allow { max_output_bytes: 65_536, max_timeout_s: 20 }
 
-    // filter_allowed_tool_names stays consistent with evaluate_policy (fail closed on target: .None).
-    assert filter_allowed_tool_names(p, roles, ["prom_query"], [.ReadOnly], 65_536, 20).is_empty()
+    // Discovery still exposes prom_query because "secondary" is non-denied,
+    // but hides it if every allowed target is denied.
+    assert filter_allowed_tool_names(p, roles, ["prom_query"], [.ReadOnly], 65_536, 20) == ["prom_query"]
+    let all_targets_denied: Vec<Role> = [
+        Role {
+            id: "allow_only_primary",
+            allows: [GrantRule { id: "a_p", action: "tool:prom_query", allowed_targets: .Some(["primary"]) }],
+        },
+        Role {
+            id: "deny_primary",
+            denies: [GrantRule { id: "d_p", action: "tool:prom_query", allowed_targets: .Some(["primary"]) }],
+        },
+    ]
+    assert filter_allowed_tool_names(p, all_targets_denied, ["prom_query"], [.ReadOnly], 65_536, 20).is_empty()
+}
+
+test "proof: targetless request fails closed against target-scoped allow rule while discovery stays visible" {
+    let p = test_principal(true)
+    let roles: Vec<Role> = [
+        Role {
+            id: "scoped_prom",
+            allows: [
+                GrantRule {
+                    id: "a_prom_sec",
+                    action: "tool:prom_query",
+                    allowed_targets: .Some(["secondary"]),
+                },
+            ],
+        },
+    ]
+
+    // Omitted target MUST fail closed with TargetOutOfScope on a target-scoped allow rule.
+    assert evaluate_policy(
+        p,
+        roles,
+        AuthzRequest {
+            plane: .Mcp,
+            action: "tool:prom_query",
+            access_class: .ReadOnly,
+            target: .None,
+        },
+        65_536,
+        20,
+    ) == .Deny { reason: .TargetOutOfScope, rule_id: .None }
+
+    // Explicit allowed target succeeds.
+    assert evaluate_policy(
+        p,
+        roles,
+        AuthzRequest {
+            plane: .Mcp,
+            action: "tool:prom_query",
+            access_class: .ReadOnly,
+            target: .Some("secondary"),
+        },
+        65_536,
+        20,
+    ) == .Allow { max_output_bytes: 65_536, max_timeout_s: 20 }
+
+    // Explicit disallowed target fails with TargetOutOfScope.
+    assert evaluate_policy(
+        p,
+        roles,
+        AuthzRequest {
+            plane: .Mcp,
+            action: "tool:prom_query",
+            access_class: .ReadOnly,
+            target: .Some("primary"),
+        },
+        65_536,
+        20,
+    ) == .Deny { reason: .TargetOutOfScope, rule_id: .None }
+
+    // tools/list discovery still exposes prom_query because "secondary" is callable.
+    assert filter_allowed_tool_names(p, roles, ["prom_query"], [.ReadOnly], 65_536, 20) == ["prom_query"]
 }
 
 test "proof: plane isolation prevents tool:* from granting admin:* and vice versa" (seed: u64, mut random: std.Tape) {
@@ -592,6 +687,7 @@ test "proof: filter_allowed_tool_names agrees exactly with evaluate_policy" (see
 
     for i in 0..tools.len() {
         let name = tools[i]
+        let probe_target: Option<str> = if name == "prom_query" { .Some("primary") } else { .None }
         let decision = evaluate_policy(
             p,
             roles,
@@ -599,11 +695,27 @@ test "proof: filter_allowed_tool_names agrees exactly with evaluate_policy" (see
                 plane: .Mcp,
                 action: "tool:$name",
                 access_class: classes[i],
-                target: .None,
+                target: probe_target,
             },
             65_536,
             20,
         )
+        if name == "prom_query" {
+            // Targetless invocation on target-scoped prom_query must always fail closed.
+            let none_decision = evaluate_policy(
+                p,
+                roles,
+                AuthzRequest {
+                    plane: .Mcp,
+                    action: "tool:$name",
+                    access_class: classes[i],
+                    target: .None,
+                },
+                65_536,
+                20,
+            )
+            assert none_decision is .Deny { .. }
+        }
         let in_filtered = false
         for j in 0..filtered.len() {
             if filtered[j] == name {
