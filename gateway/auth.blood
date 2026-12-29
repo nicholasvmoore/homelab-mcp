@@ -1,0 +1,795 @@
+namespace homelab_obs_gateway
+
+priv const OPENSSL_BIN: str = "/usr/bin/openssl"
+priv const CRYPTO_TIMEOUT_NS: u64 = 10_000_000_000
+priv const MAX_CRYPTO_STDOUT_BYTES: u64 = 4096
+
+@derive(Eq, Show)
+pub struct AuthFailure {
+    pub status: u16
+    pub reason: str
+}
+
+pub struct McpAuthContext {
+    pub principal: homelab_obs_core.Principal
+    pub effective_roles: Vec<homelab_obs_core.Role>
+    pub cert_id: str
+    pub cert_meta: homelab_obs_pki.CertMetadata
+}
+
+pub struct AdminSessionContext {
+    pub session: homelab_obs_store.AdminSessionRecord
+    pub principal: homelab_obs_core.Principal
+    pub effective_roles: Vec<homelab_obs_core.Role>
+}
+
+priv fn minimal_crypto_env() -> Vec<str> {
+    ["PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C"]
+}
+
+priv fn run_openssl_stdin(
+    args: [str],
+    stdin_payload: str,
+) -> str needs { std.sys.Process } fails { GatewayError } {
+    let cmd = std.sys.command(OPENSSL_BIN)
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    cmd.env = .Some(minimal_crypto_env())
+    cmd.timeout_ns = CRYPTO_TIMEOUT_NS
+
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+
+    let (ok_exit, out_buf) = try {
+        let c = std.sys.spawn_io(cmd, opts)?
+        let data = std.bytes.of_str(stdin_payload)
+        match try c.write_all(data.view_of()) {
+            .Ok(_) => c.close_stdin()
+            .Err(e) => {
+                std.sys.IoChild.abort(move c)
+                fail e
+            }
+        }
+        let buf = std.bytes.Bytes.new()
+        let read_err: Option<std.sys.IoKind> = .None
+        while buf.len() < MAX_CRYPTO_STDOUT_BYTES {
+            match try c.read_stdout_some(mut buf) {
+                .Ok(0) => break
+                .Ok(_) => ()
+                .Err(std.sys.IoError { kind, .. }) => {
+                    read_err = .Some(kind)
+                    break
+                }
+            }
+        }
+        if read_err is .Some(kind) {
+            std.sys.IoChild.abort(move c)
+            fail std.sys.IoError { kind, path: "" }
+        }
+        let ok = match std.sys.IoChild.wait(move c)? {
+            .Code { code: 0 } => true
+            _ => false
+        }
+        (ok, move buf)
+    } catch {
+        std.sys.IoError { kind, .. } => fail GatewayError { message: "openssl io error: $kind" }
+    }
+
+    if !ok_exit {
+        fail GatewayError { message: "openssl exited non-zero" }
+    }
+    match try out_buf.to_str() {
+        .Ok(s) => s.trim()
+        .Err(_) => fail GatewayError { message: "openssl output was not valid UTF-8" }
+    }
+}
+
+priv fn is_salt_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '/'
+}
+
+priv fn random_salt_16() -> str needs { std.sys.Random } fails { GatewayError } {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789./"
+    let raw = try {
+        std.sys.Random.bytes(16)?
+    } catch {
+        std.os.Errno { code } => fail GatewayError { message: "CSPRNG error (errno $code)" }
+    }
+    let out = std.bytes.Bytes.with_capacity(16)
+    for i in 0..16 {
+        let idx = (raw[i] & 63u8).to_u64()
+        out.push_byte(alphabet.byte(idx))
+    }
+    out.to_str() ?? "0123456789abcdef"
+}
+
+pub fn generate_random_hex(num_bytes: u64) -> str needs { std.sys.Random } fails { GatewayError } {
+    let raw = try {
+        std.sys.Random.bytes(num_bytes)?
+    } catch {
+        std.os.Errno { code } => fail GatewayError { message: "CSPRNG error (errno $code)" }
+    }
+    std.enc.hex_str(raw)
+}
+
+pub fn generate_session_token() -> str needs { std.sys.Random } fails { GatewayError } {
+    generate_random_hex(32)?
+}
+
+pub fn generate_csrf_token() -> str needs { std.sys.Random } fails { GatewayError } {
+    generate_random_hex(32)?
+}
+
+pub fn now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+pub fn now_epoch_s() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000_000i64
+}
+
+pub fn sha256_hex(data: str) -> str needs { std.sys.Process } fails { GatewayError } {
+    let line = run_openssl_stdin(["dgst", "-sha256", "-r"], data)?
+    if line.len() < 64 {
+        fail GatewayError { message: "short sha256 output from openssl" }
+    }
+    let digest = line[0..64].clone()
+    if (try homelab_obs_core.validate_sha256_hex(digest)).is_err() {
+        fail GatewayError { message: "invalid sha256 hex digest from openssl" }
+    }
+    move digest
+}
+
+priv fn validate_password_input(password: str) -> () fails { GatewayError } {
+    if password.is_empty() || password.len() > 256 {
+        fail GatewayError { message: "password must be 1..=256 bytes" }
+    }
+    for i in 0..password.len() {
+        let b = password.byte(i)
+        if b == 0u8 || b == '\r' || b == '\n' {
+            fail GatewayError { message: "password must not contain NUL or newline" }
+        }
+    }
+}
+
+/// Hash a password using audited host `/usr/bin/openssl passwd -6 -salt <16-char-random> -stdin`.
+/// Password is piped on stdin and never placed in argv.
+pub fn hash_password(password: str) -> str needs { std.sys.Process, std.sys.Random } fails { GatewayError } {
+    validate_password_input(password)?
+    let salt = random_salt_16()?
+    let hashed = run_openssl_stdin(["passwd", "-6", "-salt", salt, "-stdin"], "${password}\n")?
+    if !hashed.starts_with("$6$") {
+        fail GatewayError { message: "unexpected openssl passwd output format" }
+    }
+    move hashed
+}
+
+/// Verify a plaintext password against a stored SHA-512 crypt hash (`$6$<salt>$<digest>`)
+/// using `/usr/bin/openssl passwd -6 -salt <salt> -stdin` and constant-time equality.
+pub fn verify_password(password: str, stored_hash: str) -> bool needs { std.sys.Process } {
+    if (try validate_password_input(password)).is_err() {
+        return false
+    }
+    if !stored_hash.starts_with("$6$") || stored_hash.len() > 256 {
+        return false
+    }
+    let rest = stored_hash[3..stored_hash.len()]
+    let sep = match try rest.find("$") {
+        .Ok(idx) => idx
+        .Err(_) => return false
+    }
+    if sep == 0 || sep > 16 || sep + 1 >= rest.len() {
+        return false
+    }
+    let salt = rest[0..sep].clone()
+    for i in 0..salt.len() {
+        if !is_salt_char(salt.byte(i)) {
+            return false
+        }
+    }
+    let computed = match try run_openssl_stdin(["passwd", "-6", "-salt", salt, "-stdin"], "${password}\n") {
+        .Ok(h) => move h
+        .Err(_) => return false
+    }
+    homelab_obs_core.constant_time_eq(computed, stored_hash)
+}
+
+// --- Header & Origin / Host / CSRF Validation ---
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Collect ALL header values matching `name` (case-insensitive) from `req`'s raw header block
+/// so callers can strictly reject duplicate security-sensitive headers (`Client-Cert`,
+/// `X-Proxy-Secret`, `Host`, `Origin`, `X-CSRF-Token`).
+pub fn request_header_all(req: http.Request, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw = req.rx.view_of()
+    let off = req.head.headers.off.to_u64()
+    let end = off + req.head.headers.len.to_u64()
+    if end > raw.len() || off > end {
+        return out
+    }
+    let pos = off
+    while pos < end {
+        let line_end = pos
+        while line_end < end && raw[line_end] != 10u8 {
+            line_end += 1
+        }
+        let clean_end = if line_end > pos && raw[line_end - 1] == 13u8 {
+            line_end - 1
+        } else {
+            line_end
+        }
+        if clean_end > pos {
+            let colon = pos
+            while colon < clean_end && raw[colon] != 58u8 {
+                colon += 1
+            }
+            if colon < clean_end {
+                let hdr_name = match try http.text(raw, pos, colon) {
+                    .Ok(s) => move s
+                    .Err(_) => ""
+                }
+                if eq_ascii_ci(hdr_name, name) {
+                    let v0 = colon + 1
+                    while v0 < clean_end && (raw[v0] == 32u8 || raw[v0] == 9u8) {
+                        v0 += 1
+                    }
+                    let v1 = clean_end
+                    while v1 > v0 && (raw[v1 - 1] == 32u8 || raw[v1 - 1] == 9u8) {
+                        v1 -= 1
+                    }
+                    match try http.text(raw, v0, v1) {
+                        .Ok(val) => out.push(move val)
+                        .Err(_) => ()
+                    }
+                }
+            }
+        }
+        if line_end >= end { break }
+        pos = line_end + 1
+    }
+    out
+}
+
+/// Returns `.Ok(.None)` if absent, `.Ok(.Some(v))` if present exactly once,
+/// and `.Err(())` if present more than once.
+pub fn request_single_header(req: http.Request, name: str) -> Result<Option<str>, ()> {
+    let vals = request_header_all(req, name)
+    if vals.len() == 0 {
+        .Ok(.None)
+    } else if vals.len() == 1 {
+        .Ok(.Some(vals[0].clone()))
+    } else {
+        .Err(())
+    }
+}
+
+priv fn strip_host_port(host_hdr: str) -> str {
+    let trimmed = host_hdr.trim()
+    if trimmed.starts_with("[") {
+        match try trimmed.find("]") {
+            .Ok(idx) => trimmed[0..(idx + 1)].clone()
+            .Err(_) => trimmed
+        }
+    } else {
+        match try trimmed.find(":") {
+            .Ok(idx) => trimmed[0..idx].clone()
+            .Err(_) => trimmed
+        }
+    }
+}
+
+pub fn validate_host_header(req: http.Request, allowed_hosts: Vec<str>) -> bool {
+    let host_opt = match request_single_header(req, "Host") {
+        .Ok(h) => move h
+        .Err(_) => return false
+    }
+    let host_val = match host_opt {
+        .Some(v) => move v
+        .None => match req.header("Host") {
+            .Some(v) => move v
+            .None => return false
+        }
+    }
+    if host_val.is_empty() {
+        return false
+    }
+    let bare = strip_host_port(host_val)
+    for i in 0..allowed_hosts.len() {
+        if eq_ascii_ci(bare, allowed_hosts[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Validate the `Origin` header for `/mcp`: absent is allowed (non-browser MCP clients),
+/// present must be a single header matching an exact entry in `allowed_origins`.
+pub fn validate_mcp_origin(req: http.Request, allowed_origins: Vec<str>) -> bool {
+    let origin_opt = match request_single_header(req, "Origin") {
+        .Ok(o) => move o
+        .Err(_) => return false
+    }
+    let .Some(origin) = origin_opt else {
+        return true
+    }
+    for i in 0..allowed_origins.len() {
+        if origin == allowed_origins[i] {
+            return true
+        }
+    }
+    false
+}
+
+priv fn origin_host_matches_allowed(origin: str, req_host: Option<str>, allowed_hosts: Vec<str>, allowed_origins: Vec<str>) -> bool {
+    for i in 0..allowed_origins.len() {
+        if origin == allowed_origins[i] {
+            return true
+        }
+    }
+    let rest = if origin.starts_with("https://") {
+        origin[8..origin.len()].clone()
+    } else if origin.starts_with("http://") {
+        origin[7..origin.len()].clone()
+    } else {
+        return false
+    }
+    if rest.is_empty() || rest.contains("/") || rest.contains("@") {
+        return false
+    }
+    if req_host is .Some(h) {
+        if eq_ascii_ci(rest, h) {
+            return true
+        }
+    }
+    let bare = strip_host_port(rest)
+    for i in 0..allowed_hosts.len() {
+        if eq_ascii_ci(bare, allowed_hosts[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Enforce same-origin checks on browser-facing mutating requests (login, logout, API writes).
+pub fn validate_same_origin(req: http.Request, cfg: GatewayConfig) -> bool {
+    let sfs_opt = match request_single_header(req, "Sec-Fetch-Site") {
+        .Ok(v) => move v
+        .Err(_) => return false
+    }
+    if sfs_opt is .Some(sfs) {
+        if sfs != "same-origin" {
+            return false
+        }
+    }
+    let origin_opt = match request_single_header(req, "Origin") {
+        .Ok(v) => move v
+        .Err(_) => return false
+    }
+    if origin_opt is .Some(origin) {
+        let req_host = req.header("Host")
+        if !origin_host_matches_allowed(origin, req_host, cfg.allowed_hosts, cfg.allowed_origins) {
+            return false
+        }
+    }
+    true
+}
+
+/// Enforce `Sec-Fetch-Site: same-origin` when present on sensitive GET endpoints
+/// (`/api/v1/audit/stream`, `/api/v1/config/export`).
+pub fn validate_sec_fetch_same_origin_if_present(req: http.Request) -> bool {
+    match request_single_header(req, "Sec-Fetch-Site") {
+        .Err(_) => false
+        .Ok(.None) => true
+        .Ok(.Some(sfs)) => sfs == "same-origin"
+    }
+}
+
+pub fn verify_admin_csrf(
+    req: http.Request,
+    cfg: GatewayConfig,
+    session: homelab_obs_store.AdminSessionRecord,
+    form_csrf: Option<str>,
+) -> bool {
+    if !validate_same_origin(req, cfg) {
+        return false
+    }
+    let hdr_opt = match request_single_header(req, "X-CSRF-Token") {
+        .Ok(v) => move v
+        .Err(_) => return false
+    }
+    let presented = match hdr_opt {
+        .Some(v) => move v
+        .None => match form_csrf {
+            .Some(v) => v.clone()
+            .None => return false
+        }
+    }
+    if presented.is_empty() {
+        return false
+    }
+    homelab_obs_core.constant_time_eq(presented, session.csrf_token)
+}
+
+// --- Rate Limiting & Audit Emission ---
+
+pub fn check_login_rate_limit(state: GatewayState, client_key: str) -> bool needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    std.sync.Shared.with_mutex(state.login_limiter, |mut lim: ratelimit.KeyedLimiter<str>| -> bool {
+        match try lim.allow(client_key, now_ns) {
+            .Ok(allowed) => allowed
+            .Err(_) => false
+        }
+    })
+}
+
+pub fn client_rate_limit_key(req: http.Request, username: str) -> str {
+    // Behind Caddy the real client IP is appended as the last XFF hop.
+    // Use the last entry (not the attacker-controlled first) for throttling.
+    let ip = match req.header("X-Forwarded-For") {
+        .Some(xff) => {
+            let start = 0u64
+            let i = 0u64
+            while i < xff.len() {
+                if xff[i..].starts_with(",") {
+                    start = i + 1
+                }
+                i = i + 1
+            }
+            xff[start..].trim()
+        }
+        .None => "127.0.0.1"
+    }
+    let safe_ip = if ip.len() > 64 { ip[0..64].clone() } else { move ip }
+    let safe_user = if username.len() > 64 { username[0..64].clone() } else { username.clone() }
+    "${safe_ip}:${safe_user}"
+}
+
+pub fn emit_audit_event(
+    state: GatewayState,
+    ev: homelab_obs_store.AuditEventInput,
+    throttle_auth_fail: bool,
+) -> Option<homelab_obs_store.AuditRecord> needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Stdio } {
+    if throttle_auth_fail {
+        let now_ns = std.sys.Clock.now()
+        let allowed = std.sync.Shared.with_mutex(state.auth_fail_audit_limiter, |mut lim: ratelimit.Limiter| -> bool {
+            lim.allow(now_ns)
+        })
+        if !allowed {
+            return .None
+        }
+    }
+    match try homelab_obs_store.append_audit_event(ev) {
+        .Ok(rec) => {
+            std.sys.Stdio.eprintln(std.json.encode(rec))
+            .Some(move rec)
+        }
+        .Err(_) => .None
+    }
+}
+
+pub fn make_event_id() -> str needs { std.sys.Random } {
+    match try generate_random_hex(12) {
+        .Ok(h) => "evt_$h"
+        .Err(_) => "evt_fallback"
+    }
+}
+
+// --- Hydrating Principal & Effective Roles from Store ---
+
+priv fn parse_principal_kind(s: str) -> homelab_obs_core.PrincipalKind {
+    match s {
+        "human" => .Human
+        "agent" => .Agent
+        _ => .Service
+    }
+}
+
+priv fn parse_auth_method(s: str) -> homelab_obs_core.AuthMethod {
+    match s {
+        "oidc" => .Oidc
+        _ => .Mtls
+    }
+}
+
+pub fn load_principal_and_roles(
+    principal_id: str,
+) -> Option<(homelab_obs_core.Principal, Vec<homelab_obs_core.Role>)> needs { sql.Db, sql.sqlite.Sqlite } {
+    let prec = match try homelab_obs_store.get_principal(principal_id) {
+        .Ok(.Some(p)) => move p
+        _ => return .None
+    }
+    let group_ids = match try homelab_obs_store.list_principal_group_ids(principal_id) {
+        .Ok(g) => move g
+        .Err(_) => return .None
+    }
+    let direct_role_ids = match try homelab_obs_store.list_principal_role_ids(principal_id) {
+        .Ok(r) => move r
+        .Err(_) => return .None
+    }
+    let eff_role_ids = match try homelab_obs_store.list_effective_role_ids(principal_id) {
+        .Ok(r) => move r
+        .Err(_) => return .None
+    }
+    let all_roles = match try homelab_obs_store.list_roles() {
+        .Ok(rs) => move rs
+        .Err(_) => return .None
+    }
+
+    let roles: Vec<homelab_obs_core.Role> = []
+    for i in 0..eff_role_ids.len() {
+        let rid = eff_role_ids[i]
+        for j in 0..all_roles.len() {
+            if all_roles[j].id == rid {
+                let rr = all_roles[j]
+                let policies = match try homelab_obs_store.list_role_policies(rid) {
+                    .Ok(ps) => move ps
+                    .Err(_) => return .None
+                }
+                let allows: Vec<homelab_obs_core.GrantRule> = []
+                let denies: Vec<homelab_obs_core.GrantRule> = []
+                for k in 0..policies.len() {
+                    let pol = policies[k]
+                    let targets: Option<Vec<str>> = match pol.allowed_targets_json {
+                        .None => .None
+                        .Some(raw) => {
+                            if raw.trim().is_empty() {
+                                .None
+                            } else {
+                                match try std.json.decode<Vec<str>>(raw) {
+                                    .Ok(ts) => .Some(move ts)
+                                    .Err(_) => return .None
+                                }
+                            }
+                        }
+                    }
+                    let rule = homelab_obs_core.GrantRule {
+                        id: pol.id.clone(),
+                        action: pol.action.clone(),
+                        allowed_targets: move targets,
+                    }
+                    if pol.effect == "allow" {
+                        allows.push(move rule)
+                    } else if pol.effect == "deny" {
+                        denies.push(move rule)
+                    }
+                }
+                roles.push(homelab_obs_core.Role {
+                    id: rr.id.clone(),
+                    description: rr.description.clone(),
+                    allows: move allows,
+                    denies: move denies,
+                    limits: homelab_obs_core.RoleLimits {
+                        max_output_bytes: rr.max_output_bytes,
+                        max_timeout_s: rr.max_timeout_s,
+                        require_read_only: rr.require_read_only,
+                    },
+                })
+                break
+            }
+        }
+    }
+
+    let principal = homelab_obs_core.Principal {
+        id: prec.id.clone(),
+        kind: parse_principal_kind(prec.kind),
+        auth_method: parse_auth_method(prec.auth_method),
+        issuer: prec.issuer.clone(),
+        subject: prec.subject.clone(),
+        display_name: prec.display_name.clone(),
+        enabled: prec.enabled,
+        group_ids: move group_ids,
+        role_ids: move direct_role_ids,
+    }
+    .Some((move principal, move roles))
+}
+
+priv fn has_any_admin_role(roles: Vec<homelab_obs_core.Role>) -> bool {
+    for i in 0..roles.len() {
+        for j in 0..roles[i].allows.len() {
+            if roles[i].allows[j].action.starts_with("admin:") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn authorize_admin_action(ctx: AdminSessionContext, action: str) -> homelab_obs_core.Decision {
+    homelab_obs_core.evaluate_policy(
+        ctx.principal,
+        ctx.effective_roles,
+        homelab_obs_core.AuthzRequest {
+            plane: .Admin,
+            action: action.clone(),
+            access_class: .ReadOnly,
+            target: .None,
+        },
+        262_144,
+        20,
+    )
+}
+
+// --- Reverse-Proxy mTLS Authentication for /mcp ---
+
+priv fn inspect_cert_der_cached(
+    state: GatewayState,
+    der_b64: str,
+) -> homelab_obs_pki.CertMetadata needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { homelab_obs_pki.PkiError } {
+    let cached: Option<homelab_obs_pki.CertMetadata> = std.sync.Shared.with_mutex(
+        state.cert_cache,
+        |mut m: Map<str, homelab_obs_pki.CertMetadata>| -> Option<homelab_obs_pki.CertMetadata> {
+            m.lookup(der_b64)
+        },
+    )
+    if cached is .Some(meta) {
+        return move meta
+    }
+    let meta = homelab_obs_pki.inspect_cert_der_b64(der_b64)?
+    std.sync.Shared.with_mutex(
+        state.cert_cache,
+        |mut m: Map<str, homelab_obs_pki.CertMetadata>| -> () {
+            if m.len() >= CERT_CACHE_MAX_ENTRIES {
+                m.clear()
+            }
+            m.insert(der_b64.clone(), meta.clone())
+        },
+    )
+    move meta
+}
+
+/// Authenticate a reverse-proxied mTLS `/mcp` request.
+/// Strictly ignores cookies (plane separation) and requires BOTH a valid constant-time
+/// `X-Proxy-Secret` header AND a valid RFC 9440 `Client-Cert` header matching an active
+/// client certificate bound to an enabled principal in SQLite.
+pub fn authenticate_mcp_request(
+    state: GatewayState,
+    req: http.Request,
+) -> McpAuthContext needs { sql.Db, sql.sqlite.Sqlite, std.sys.Process, std.sys.Fs, std.sys.Random } fails { AuthFailure } {
+    // 1. Verify single X-Proxy-Secret in constant time.
+    let secret_opt = match request_single_header(req, "X-Proxy-Secret") {
+        .Ok(v) => move v
+        .Err(_) => fail AuthFailure { status: 401, reason: "duplicate_proxy_secret" }
+    }
+    let .Some(presented_secret) = secret_opt else {
+        fail AuthFailure { status: 401, reason: "missing_proxy_secret" }
+    }
+    if !homelab_obs_core.constant_time_eq(presented_secret, state.proxy_secret) {
+        fail AuthFailure { status: 401, reason: "invalid_proxy_secret" }
+    }
+
+    // 2. Verify single RFC 9440 Client-Cert header.
+    let cert_hdr_opt = match request_single_header(req, "Client-Cert") {
+        .Ok(v) => move v
+        .Err(_) => fail AuthFailure { status: 401, reason: "duplicate_client_cert" }
+    }
+    let .Some(cert_hdr) = cert_hdr_opt else {
+        fail AuthFailure { status: 401, reason: "missing_client_cert" }
+    }
+    let der_b64 = match try homelab_obs_core.parse_rfc9440_client_cert(cert_hdr) {
+        .Ok(b64) => move b64
+        .Err(_) => fail AuthFailure { status: 401, reason: "malformed_client_cert" }
+    }
+
+    // 3. Inspect DER certificate via audited OpenSSL (bounded in-memory cache <= 512 entries).
+    let meta = match try inspect_cert_der_cached(state, der_b64) {
+        .Ok(m) => move m
+        .Err(_) => fail AuthFailure { status: 401, reason: "invalid_client_cert_der" }
+    }
+    if meta.is_ca {
+        fail AuthFailure { status: 401, reason: "ca_cert_not_allowed" }
+    }
+    if !meta.has_client_auth_eku {
+        fail AuthFailure { status: 401, reason: "missing_client_auth_eku" }
+    }
+    // Defense-in-depth: reject expired certs even if proxy is misconfigured.
+    // (notBefore is enforced by Caddy TLS termination.)
+    let not_expired = match try homelab_obs_pki.cert_not_expired_now(der_b64) {
+        .Ok(v) => v
+        .Err(_) => fail AuthFailure { status: 401, reason: "cert_expiry_check_failed" }
+    }
+    if !not_expired {
+        fail AuthFailure { status: 401, reason: "expired_client_cert" }
+    }
+
+    // 4. Verify active credential and matching serial in SQLite.
+    let cert_rec = match try homelab_obs_store.get_cert_by_sha256(meta.sha256_hex) {
+        .Ok(.Some(c)) => move c
+        .Ok(.None) => fail AuthFailure { status: 401, reason: "unknown_client_cert" }
+        .Err(_) => fail AuthFailure { status: 500, reason: "store_error" }
+    }
+    if cert_rec.status != "active" {
+        fail AuthFailure { status: 401, reason: "revoked_client_cert" }
+    }
+    if !homelab_obs_core.constant_time_eq(cert_rec.serial_hex, meta.serial_hex) {
+        fail AuthFailure { status: 401, reason: "cert_serial_mismatch" }
+    }
+
+    // 5. Load principal + effective roles and ensure enabled.
+    let .Some((principal, roles)) = load_principal_and_roles(cert_rec.principal_id) else {
+        fail AuthFailure { status: 401, reason: "unknown_principal" }
+    }
+    if !principal.enabled {
+        fail AuthFailure { status: 403, reason: "principal_disabled" }
+    }
+
+    McpAuthContext {
+        principal,
+        effective_roles: roles,
+        cert_id: cert_rec.cert_id,
+        cert_meta: meta,
+    }
+}
+
+// --- Admin Session Authentication for /api/v1/* and Style G UI ---
+
+/// Authenticate an admin browser/API request via `homelab_mcp_session` HttpOnly cookie.
+/// Strictly ignores `Client-Cert` (plane separation) and verifies session expiry,
+/// enabled principal, and at least one `admin:*` role.
+pub fn authenticate_admin_request(
+    req: http.Request,
+) -> AdminSessionContext needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process } fails { AuthFailure } {
+    let cookie_hdr = match req.header("Cookie") {
+        .Some(c) => move c
+        .None => fail AuthFailure { status: 401, reason: "missing_session_cookie" }
+    }
+    let token = match http.Cookie.get(cookie_hdr, SESSION_COOKIE_NAME) {
+        .Some(t) => move t
+        .None => fail AuthFailure { status: 401, reason: "missing_session_cookie" }
+    }
+    if token.len() < 32 || token.len() > 128 {
+        fail AuthFailure { status: 401, reason: "invalid_session_token" }
+    }
+    let token_hash = match try sha256_hex(token) {
+        .Ok(h) => move h
+        .Err(_) => fail AuthFailure { status: 500, reason: "hash_error" }
+    }
+    let session = match try homelab_obs_store.get_admin_session(token_hash) {
+        .Ok(.Some(s)) => move s
+        .Ok(.None) => fail AuthFailure { status: 401, reason: "invalid_session" }
+        .Err(_) => fail AuthFailure { status: 500, reason: "store_error" }
+    }
+    let now_s = now_epoch_s()
+    if session.expires_at_s <= now_s {
+        let _ = try homelab_obs_store.delete_admin_session(session.token_hash)
+        fail AuthFailure { status: 401, reason: "session_expired" }
+    }
+    let .Some((principal, roles)) = load_principal_and_roles(session.principal_id) else {
+        fail AuthFailure { status: 401, reason: "unknown_principal" }
+    }
+    if !principal.enabled {
+        fail AuthFailure { status: 403, reason: "principal_disabled" }
+    }
+    if !has_any_admin_role(roles) {
+        fail AuthFailure { status: 403, reason: "missing_admin_role" }
+    }
+    AdminSessionContext {
+        session,
+        principal,
+        effective_roles: roles,
+    }
+}

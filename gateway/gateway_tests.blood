@@ -1,0 +1,930 @@
+namespace homelab_obs_gateway
+
+priv const TEST_PROXY_SECRET: str = "test-proxy-shared-secret-0123456789abcdef"
+
+layer TestProbeRunner: homelab_obs_core.ProbeRunner {
+    fn prom_query(ssh_target: str, base_url: str, expr: str, _timeout_s: u64) -> str fails { homelab_obs_core.ProbeError } {
+        "{\"status\":\"success\",\"target\":\"${ssh_target}\",\"url\":\"${base_url}\",\"expr\":\"${expr}\"}"
+    }
+
+    fn dns_dig(name: str, resolver_ip: str, rtype: homelab_obs_core.DnsType) -> str fails { homelab_obs_core.ProbeError } {
+        ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n;; flags: qr rd ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 0\n${name}. 60 IN ${rtype.as_str()} ${resolver_ip}\n"
+    }
+
+    fn ssh_exec(ssh_target: str, command: str) -> str fails { homelab_obs_core.ProbeError } {
+        "ok:${ssh_target}:${command}"
+    }
+
+    fn tailscale_status() -> str fails { homelab_obs_core.ProbeError } {
+        "{\"BackendState\":\"Running\"}"
+    }
+}
+
+layer TestUpstreamRunner: homelab_obs_core.UpstreamRunner {
+    fn call_tool(
+        _command: str,
+        _args: Vec<str>,
+        _timeout_s: u64,
+        tool_name: str,
+        _args_json: str,
+    ) -> str fails { homelab_obs_core.ProbeError } {
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"upstream:${tool_name}\"}]}}"
+    }
+}
+
+priv fn test_gateway_config(ca_cert: Option<str>, ca_key: Option<str>) -> GatewayConfig {
+    GatewayConfig {
+        port: 8080,
+        db_path: ":memory:",
+        proxy_secret_file: "/dev/null",
+        ca_cert_path: ca_cert.clone(),
+        ca_key_path: ca_key.clone(),
+        allowed_origins: ["https://mcp.example.internal"],
+        allowed_hosts: ["127.0.0.1", "localhost", "local"],
+        admin_ui_enabled: true,
+        max_body_bytes: 262_144,
+        version: "0.0.1a",
+    }
+}
+
+priv fn make_test_tmp_dir(prefix: str) -> str needs { std.sys.Fs, std.sys.Random } fails { GatewayError } {
+    let hex = generate_random_hex(8)?
+    let dir = "/tmp/${prefix}-${hex}"
+    try {
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail GatewayError { message: "mkdir failed: $kind" }
+    }
+    move dir
+}
+
+priv fn cert_pem_to_rfc9440_header(
+    tmp_dir: str,
+    cert_pem: str,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { GatewayError } {
+    let pem_path = "$tmp_dir/leaf.crt"
+    let der_path = "$tmp_dir/leaf.der"
+    try {
+        std.sys.write_text(pem_path, cert_pem)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail GatewayError { message: "write pem failed: $kind" }
+    }
+    let cmd = std.sys.command("/usr/bin/openssl")
+    cmd.args = ["x509", "-in", pem_path, "-outform", "DER", "-out", der_path.clone()]
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C"])
+    cmd.timeout_ns = 10_000_000_000
+    try {
+        let _ = std.sys.Process.run(cmd)?
+    } catch {
+        _ => fail GatewayError { message: "openssl x509 -outform DER failed" }
+    }
+    let der_bytes = try {
+        std.sys.Fs.read(der_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail GatewayError { message: "read der failed: $kind" }
+    }
+    let b64 = std.enc.base64_str(der_bytes, .Standard)
+    ":$b64:"
+}
+
+priv fn generate_csr_pem(tmp_dir: str, name: str) -> str needs { std.sys.Fs, std.sys.Process } fails { GatewayError } {
+    let key_path = "$tmp_dir/${name}.key"
+    let csr_path = "$tmp_dir/${name}.csr"
+    let cmd1 = std.sys.command("/usr/bin/openssl")
+    cmd1.args = ["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key_path.clone()]
+    cmd1.env = .Some(["PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C"])
+    cmd1.timeout_ns = 10_000_000_000
+    try {
+        let _ = std.sys.Process.run(cmd1)?
+    } catch {
+        _ => fail GatewayError { message: "openssl ecparam failed" }
+    }
+    let cmd2 = std.sys.command("/usr/bin/openssl")
+    cmd2.args = ["req", "-new", "-key", key_path, "-subj", "/CN=$name", "-out", csr_path.clone()]
+    cmd2.env = .Some(["PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C"])
+    cmd2.timeout_ns = 10_000_000_000
+    try {
+        let _ = std.sys.Process.run(cmd2)?
+    } catch {
+        _ => fail GatewayError { message: "openssl req failed" }
+    }
+    try {
+        std.sys.Fs.read_text(csr_path)?
+    } catch {
+        _ => fail GatewayError { message: "read csr failed" }
+    }
+}
+
+priv fn seed_admin_user(username: str, password: str) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Process, std.sys.Random } fails { GatewayError } {
+    let pwhash = hash_password(password)?
+    let _ = try homelab_obs_store.create_principal(homelab_obs_store.PrincipalRecord {
+        id: "admin-1",
+        kind: "human",
+        auth_method: "mtls",
+        issuer: "local",
+        subject: "admin:$username",
+        display_name: "Site Admin",
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z",
+    })
+    let _ = try homelab_obs_store.upsert_role(homelab_obs_store.RoleRecord {
+        id: "super-admin",
+        description: "Full admin plane",
+        require_read_only: true,
+    })
+    let _ = try homelab_obs_store.add_role_policy(homelab_obs_store.RolePolicyRecord {
+        id: "pol-admin-all",
+        role_id: "super-admin",
+        effect: "allow",
+        action: "admin:*",
+    })
+    let _ = try homelab_obs_store.assign_principal_role("admin-1", "super-admin")
+    let _ = try homelab_obs_store.upsert_admin_credential(homelab_obs_store.AdminCredentialRecord {
+        username: username.clone(),
+        principal_id: "admin-1",
+        password_hash: pwhash,
+        updated_at: "2026-01-01T00:00:00Z",
+    })
+}
+
+priv fn extract_cookie_token(set_cookie: str) -> str {
+    let prefix = "${SESSION_COOKIE_NAME}="
+    let start = match try set_cookie.find(prefix) {
+        .Ok(idx) => idx + prefix.len()
+        .Err(_) => return ""
+    }
+    let rest = set_cookie[start..set_cookie.len()]
+    let end = rest.find(";") ?? rest.len()
+    rest[0..end].clone()
+}
+
+test "gateway: health, oauth metadata, and GET /mcp 405" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        let state = GatewayState.new(test_gateway_config(.None, .None), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+
+        provide { GatewayApp(state), http.Call.Loopback } {
+            let h = http.Call.execute(http.ClientRequest.get("http://127.0.0.1/api/v1/health"))?
+            assert h.status == 200u16
+            let h_body = h.text()?
+            assert h_body.contains("\"status\":\"ok\"")
+            assert h_body.contains("\"version\":\"0.0.1a\"")
+
+            let mget = http.Call.execute(http.ClientRequest.get("http://127.0.0.1/mcp"))?
+            assert mget.status == 405u16
+            assert (mget.header("Allow") ?? "") == "POST"
+
+            let wk1 = http.Call.execute(http.ClientRequest.get("http://127.0.0.1/.well-known/oauth-protected-resource"))?
+            assert wk1.status == 404u16
+            assert wk1.text()?.contains("oidc_not_configured")
+
+            let wk2 = http.Call.execute(http.ClientRequest.get("http://127.0.0.1/.well-known/oauth-protected-resource/mcp"))?
+            assert wk2.status == 404u16
+            assert wk2.text()?.contains("oidc_not_configured")
+        }
+    }
+}
+
+test "gateway: /mcp rejects missing/bad proxy secret, invalid/unknown certs, bad origin, and admin cookies" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        seed_admin_user("opsadmin", "CorrectHorseBatteryStaple99!")?
+        let state = GatewayState.new(test_gateway_config(.None, .None), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+
+        provide { GatewayApp(state), http.Call.Loopback } {
+            let ping_body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#
+
+            // 1. Missing X-Proxy-Secret -> 401
+            let r1 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp").with_json_body(ping_body),
+            )?
+            assert r1.status == 401u16
+
+            // 2. Wrong X-Proxy-Secret -> 401
+            let r2 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", "wrong-secret-0123456789")?
+                    .with_json_body(ping_body),
+            )?
+            assert r2.status == 401u16
+
+            // 3. Valid X-Proxy-Secret but missing Client-Cert -> 401
+            let r3 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_json_body(ping_body),
+            )?
+            assert r3.status == 401u16
+
+            // 4. Malformed RFC 9440 Client-Cert -> 401
+            let r4 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", "not-rfc9440-framed")?
+                    .with_json_body(ping_body),
+            )?
+            assert r4.status == 401u16
+
+            // 5. Disallowed Origin header -> 403
+            let r5 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("Origin", "https://evil.example.net")?
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_json_body(ping_body),
+            )?
+            assert r5.status == 403u16
+
+            // 6. Plane separation: valid admin session cookie NEVER authenticates /mcp!
+            let login_resp = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"opsadmin","password":"CorrectHorseBatteryStaple99!"}"#),
+            )?
+            assert login_resp.status == 200u16
+            let cookie_tok = extract_cookie_token(login_resp.header("Set-Cookie") ?? "")
+            assert !cookie_tok.is_empty()
+
+            let r6 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("Cookie", "${SESSION_COOKIE_NAME}=${cookie_tok}")?
+                    .with_json_body(ping_body),
+            )?
+            assert r6.status == 401u16
+        }
+    }
+}
+
+test "gateway: /mcp real mTLS cert auth, IAM tools/list filtering, target scoping, revocation, and audit" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        let tmp_dir = make_test_tmp_dir("homelab-gw-mtls")?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+
+        let ca_cert_path = "$tmp_dir/ca.crt"
+        let ca_key_path = "$tmp_dir/ca.key"
+        let _ = homelab_obs_pki.init_local_ca("Test Homelab CA", ca_cert_path, ca_key_path, 365)?
+
+        let csr_pem = generate_csr_pem(tmp_dir, "agent-observer")?
+        let signed = homelab_obs_pki.sign_client_csr(
+            csr_pem,
+            ca_cert_path,
+            ca_key_path,
+            "agent-observer",
+            "spiffe://homelab.example.internal/agent/observer",
+            90,
+        )?
+        let rfc9440_cert = cert_pem_to_rfc9440_header(tmp_dir, signed.cert_pem)?
+
+        // Unknown cert (valid X.509 signed by CA, but not registered in SQLite yet) -> must fail 401
+        let cfg = test_gateway_config(.Some(ca_cert_path), .Some(ca_key_path))
+        let state = GatewayState.new(cfg, TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+
+        // Seed observability config with multiple targets and tools.
+        let obs = homelab_obs_core.ObsConfig {
+            server_name: "homelab-obs-mcp",
+            max_output_bytes: 65_536,
+            resolvers: [
+                homelab_obs_core.ResolverConfig { name: "core-dns", ip: "192.0.2.53" },
+                homelab_obs_core.ResolverConfig { name: "other-dns", ip: "198.51.100.53" },
+            ],
+            prometheus: [
+                homelab_obs_core.PrometheusConfig { name: "prom-a", ssh_target: "ops@192.0.2.10", url: "http://127.0.0.1:9090" },
+                homelab_obs_core.PrometheusConfig { name: "prom-b", ssh_target: "ops@198.51.100.10", url: "http://127.0.0.1:9090" },
+            ],
+            proxmox: [
+                homelab_obs_core.ProxmoxConfig { name: "pve-1", ssh_target: "ops@203.0.113.10" },
+            ],
+            probes: [
+                homelab_obs_core.NamedProbeConfig { name: "health-check", ssh_target: "ops@192.0.2.1", command: "uptime" },
+            ],
+            tailscale_enabled: true,
+        }
+        homelab_obs_store.import_obs_config(obs, "2026-01-01T00:00:00Z")?
+
+        provide { GatewayApp(state), http.Call.Loopback } {
+            let unknown_resp = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", rfc9440_cert.clone())?
+                    .with_json_body(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
+            )?
+            assert unknown_resp.status == 401u16
+
+            // Now register principal, cert, and scoped IAM role:
+            // Allows ONLY dns_probe on ["core-dns"] and prom_query on ["prom-a"].
+            homelab_obs_store.create_principal(homelab_obs_store.PrincipalRecord {
+                id: "agent-observer",
+                kind: "agent",
+                auth_method: "mtls",
+                issuer: "local-ca",
+                subject: "spiffe://homelab.example.internal/agent/observer",
+                display_name: "Observer Agent",
+                enabled: true,
+                created_at: "2026-01-01T00:00:00Z",
+            })?
+            homelab_obs_store.insert_cert(homelab_obs_store.CertRecord {
+                cert_id: "cert-obs-1",
+                principal_id: "agent-observer",
+                serial_hex: signed.metadata.serial_hex,
+                sha256_hex: signed.metadata.sha256_hex,
+                subject_dn: signed.metadata.subject_dn,
+                san_uri: signed.metadata.san_uri,
+                not_before: signed.metadata.not_before,
+                not_after: signed.metadata.not_after,
+                status: "active",
+                created_at: "2026-01-01T00:00:00Z",
+            })?
+            homelab_obs_store.upsert_role(homelab_obs_store.RoleRecord {
+                id: "dns-prom-reader",
+                description: "Scoped DNS and Prometheus reader",
+                require_read_only: true,
+            })?
+            homelab_obs_store.add_role_policy(homelab_obs_store.RolePolicyRecord {
+                id: "allow-dns-core",
+                role_id: "dns-prom-reader",
+                effect: "allow",
+                action: "tool:dns_probe",
+                allowed_targets_json: .Some(r#"["core-dns"]"#),
+            })?
+            homelab_obs_store.add_role_policy(homelab_obs_store.RolePolicyRecord {
+                id: "allow-prom-a",
+                role_id: "dns-prom-reader",
+                effect: "allow",
+                action: "tool:prom_query",
+                allowed_targets_json: .Some(r#"["prom-a"]"#),
+            })?
+            homelab_obs_store.assign_principal_role("agent-observer", "dns-prom-reader")?
+
+            // 1. initialize
+            let init_resp = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", rfc9440_cert.clone())?
+                    .with_json_body(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#),
+            )?
+            assert init_resp.status == 200u16
+            let init_txt = init_resp.text()?
+            assert init_txt.contains("2025-11-25")
+
+            // 2. notifications/initialized -> 202 Accepted
+            let notif_resp = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", rfc9440_cert.clone())?
+                    .with_json_body(r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#),
+            )?
+            assert notif_resp.status == 202u16
+
+            // 3. tools/list -> MUST include dns_probe & prom_query, NEVER leak proxmox_inventory / run_probe / tailnet_status!
+            let list_resp = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", rfc9440_cert.clone())?
+                    .with_json_body(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#),
+            )?
+            assert list_resp.status == 200u16
+            let list_txt = list_resp.text()?
+            assert list_txt.contains("\"dns_probe\"")
+            assert list_txt.contains("\"prom_query\"")
+            assert !list_txt.contains("proxmox_inventory")
+            assert !list_txt.contains("run_probe")
+            assert !list_txt.contains("tailnet_status")
+
+            // 4. Allowed tools/call: dns_probe on core-dns -> succeeds
+            let ok_call = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", rfc9440_cert.clone())?
+                    .with_json_body(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"dns_probe","arguments":{"name":"app.example.internal","resolver":"core-dns"}}}"#),
+            )?
+            assert ok_call.status == 200u16
+            let ok_txt = ok_call.text()?
+            assert ok_txt.contains("NOERROR")
+            assert ok_txt.contains("192.0.2.53")
+
+            // 5. Omitted target parameter on prom_query -> unambiguously resolves to allowed prom-a and passes explicit target!
+            let prom_call = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", rfc9440_cert.clone())?
+                    .with_json_body(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"prom_query","arguments":{"expr":"up"}}}"#),
+            )?
+            assert prom_call.status == 200u16
+            let prom_txt = prom_call.text()?
+            assert prom_txt.contains("ops@192.0.2.10")
+            assert !prom_txt.contains("198.51.100.10")
+
+            // 6. Denied target: dns_probe on other-dns -> fail-closed -32003
+            let deny_target = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", rfc9440_cert.clone())?
+                    .with_json_body(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"dns_probe","arguments":{"name":"app.example.internal","resolver":"other-dns"}}}"#),
+            )?
+            assert deny_target.status == 200u16
+            let deny_target_txt = deny_target.text()?
+            assert deny_target_txt.contains("-32003")
+            assert deny_target_txt.contains("target_out_of_scope")
+
+            // 7. Denied tool: proxmox_inventory -> fail-closed -32003
+            let deny_tool = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", rfc9440_cert.clone())?
+                    .with_json_body(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"proxmox_inventory","arguments":{"scope":"zpools"}}}"#),
+            )?
+            assert deny_tool.status == 200u16
+            let deny_tool_txt = deny_tool.text()?
+            assert deny_tool_txt.contains("-32003")
+            assert deny_tool_txt.contains("no_matching_grant")
+
+            // 8. Verify audit records exist in SQLite for both tool_call and authz_deny!
+            let audits = homelab_obs_store.list_audit_events(homelab_obs_store.AuditFilter {
+                limit: 50,
+                principal_id: .Some("agent-observer"),
+            })?
+            let saw_allow = false
+            let saw_deny = false
+            for i in 0..audits.len() {
+                if audits[i].event_type == "tool_call" && audits[i].decision == "allow" {
+                    saw_allow = true
+                }
+                if audits[i].event_type == "authz_deny" && audits[i].decision == "deny" {
+                    saw_deny = true
+                }
+            }
+            assert saw_allow
+            assert saw_deny
+
+            // 9. Revoke certificate -> immediate 401 on subsequent request (even though cert DER is cached!)
+            let revoked = homelab_obs_store.revoke_cert("cert-obs-1", "2026-01-02T00:00:00Z", .Some("compromised"))?
+            assert revoked
+            let after_revoke = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", rfc9440_cert)?
+                    .with_json_body(r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#),
+            )?
+            assert after_revoke.status == 401u16
+        }
+    }
+}
+
+test "gateway: /api/v1 login cookie, CSRF enforcement, IAM evaluate, and machine cert plane separation" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        let tmp_dir = make_test_tmp_dir("homelab-gw-api")?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+
+        let ca_cert_path = "$tmp_dir/ca.crt"
+        let ca_key_path = "$tmp_dir/ca.key"
+        let _ = homelab_obs_pki.init_local_ca("Test API CA", ca_cert_path, ca_key_path, 365)?
+        let csr_pem = generate_csr_pem(tmp_dir, "mcp-worker")?
+        let signed = homelab_obs_pki.sign_client_csr(
+            csr_pem,
+            ca_cert_path,
+            ca_key_path,
+            "mcp-worker",
+            "spiffe://homelab.example.internal/agent/worker",
+            90,
+        )?
+        let rfc9440_cert = cert_pem_to_rfc9440_header(tmp_dir, signed.cert_pem)?
+
+        seed_admin_user("rootadmin", "AdminSecretPass#2026")?
+        homelab_obs_store.create_principal(homelab_obs_store.PrincipalRecord {
+            id: "mcp-worker",
+            kind: "agent",
+            auth_method: "mtls",
+            issuer: "local-ca",
+            subject: "spiffe://homelab.example.internal/agent/worker",
+            display_name: "MCP Worker",
+            enabled: true,
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        homelab_obs_store.insert_cert(homelab_obs_store.CertRecord {
+            cert_id: "cert-worker-1",
+            principal_id: "mcp-worker",
+            serial_hex: signed.metadata.serial_hex,
+            sha256_hex: signed.metadata.sha256_hex,
+            subject_dn: signed.metadata.subject_dn,
+            san_uri: signed.metadata.san_uri,
+            not_before: signed.metadata.not_before,
+            not_after: signed.metadata.not_after,
+            status: "active",
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        homelab_obs_store.upsert_role(homelab_obs_store.RoleRecord {
+            id: "worker-dns",
+            description: "DNS only",
+            require_read_only: true,
+        })?
+        homelab_obs_store.add_role_policy(homelab_obs_store.RolePolicyRecord {
+            id: "pol-worker-dns",
+            role_id: "worker-dns",
+            effect: "allow",
+            action: "tool:dns_probe",
+        })?
+        homelab_obs_store.assign_principal_role("mcp-worker", "worker-dns")?
+
+        let state = GatewayState.new(test_gateway_config(.Some(ca_cert_path), .Some(ca_key_path)), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+
+        provide { GatewayApp(state), http.Call.Loopback } {
+            // 1. Plane separation: valid machine MCP Client-Cert + X-Proxy-Secret rejected on /api/v1/*
+            let plane_check = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/overview")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", rfc9440_cert)?,
+            )?
+            assert plane_check.status == 401u16
+
+            // 2. Login via POST /api/v1/auth/login -> HttpOnly + SameSite=Strict session cookie
+            let login_resp = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"rootadmin","password":"AdminSecretPass#2026"}"#),
+            )?
+            assert login_resp.status == 200u16
+            let set_cookie = login_resp.header("Set-Cookie") ?? ""
+            assert set_cookie.contains("HttpOnly")
+            assert set_cookie.contains("SameSite=Strict")
+            let sess_tok = extract_cookie_token(set_cookie)
+            assert sess_tok.len() == 64
+
+            let login_data = login_resp.json<LoginResponse>()?
+            assert login_data.ok
+            assert !login_data.csrf_token.is_empty()
+            let cookie_val = "${SESSION_COOKIE_NAME}=${sess_tok}"
+
+            // 3. GET /api/v1/overview succeeds with session cookie
+            let ov = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/overview")
+                    .with_header("Cookie", cookie_val.clone())?,
+            )?
+            assert ov.status == 200u16
+            let ov_txt = ov.text()?
+            assert ov_txt.contains("\"version\":\"0.0.1a\"")
+
+            // 4. Mutating POST WITHOUT X-CSRF-Token -> 403
+            let no_csrf = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/modules/resolvers")
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_json_body(r#"{"name":"lab-dns","ip":"198.51.100.53"}"#),
+            )?
+            assert no_csrf.status == 403u16
+
+            // 5. Mutating POST WITH valid X-CSRF-Token -> 200 and persisted
+            let with_csrf = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/modules/resolvers")
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_header("X-CSRF-Token", login_data.csrf_token.clone())?
+                    .with_json_body(r#"{"name":"lab-dns","ip":"198.51.100.53"}"#),
+            )?
+            assert with_csrf.status == 200u16
+            let resolvers = homelab_obs_store.list_resolvers()?
+            assert resolvers.len() == 1
+            assert resolvers[0].name == "lab-dns"
+
+            // 6. POST /api/v1/iam/evaluate returns exact Allow / Deny decisions
+            let eval_allow = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/iam/evaluate")
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_header("X-CSRF-Token", login_data.csrf_token.clone())?
+                    .with_json_body(r#"{"client_id":"mcp-worker","tool_name":"dns_probe","upstream":"builtin"}"#),
+            )?
+            assert eval_allow.status == 200u16
+            let allow_res = eval_allow.json<IamEvaluateResponse>()?
+            assert allow_res.decision == "allow"
+
+            let eval_deny = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/iam/evaluate")
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_header("X-CSRF-Token", login_data.csrf_token.clone())?
+                    .with_json_body(r#"{"client_id":"mcp-worker","tool_name":"proxmox_inventory","upstream":"builtin"}"#),
+            )?
+            assert eval_deny.status == 200u16
+            let deny_res = eval_deny.json<IamEvaluateResponse>()?
+            assert deny_res.decision == "deny"
+
+            // 7. Sec-Fetch-Site guard on GET /api/v1/config/export & /api/v1/audit/stream
+            let exp_bad = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/config/export")
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_header("Sec-Fetch-Site", "cross-site")?,
+            )?
+            assert exp_bad.status == 403u16
+
+            let exp_ok = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/config/export")
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_header("Sec-Fetch-Site", "same-origin")?,
+            )?
+            assert exp_ok.status == 200u16
+            assert exp_ok.text()?.contains("198.51.100.53")
+
+            let sse_bad = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/audit/stream")
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_header("Sec-Fetch-Site", "cross-site")?,
+            )?
+            assert sse_bad.status == 403u16
+
+            let sse_ok = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/audit/stream")
+                    .with_header("Cookie", cookie_val)?
+                    .with_header("Sec-Fetch-Site", "same-origin")?,
+            )?
+            assert sse_ok.status == 200u16
+            assert (sse_ok.header("Content-Type") ?? "").contains("text/event-stream")
+        }
+    }
+}
+
+test "gateway: Style G UI routes return 200 with strict CSP and zero external CDN links" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        seed_admin_user("uiadmin", "UiAdminPass#2026")?
+        let state = GatewayState.new(test_gateway_config(.None, .None), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+
+        provide { GatewayApp(state), http.Call.Loopback } {
+            // Unauthenticated / redirects to /login
+            let anon = http.Call.execute(http.ClientRequest.get("http://127.0.0.1/"))?
+            assert anon.status == 303u16
+            assert (anon.header("Location") ?? "") == "/login"
+
+            // GET /login -> 200 with strict CSP and zero external CDN links
+            let login_page = http.Call.execute(http.ClientRequest.get("http://127.0.0.1/login"))?
+            assert login_page.status == 200u16
+            let login_csp = login_page.header("Content-Security-Policy") ?? ""
+            assert login_csp.contains("default-src 'none'")
+            assert login_csp.contains("script-src 'self'")
+            assert login_csp.contains("frame-ancestors 'none'")
+            assert (login_page.header("X-Content-Type-Options") ?? "") == "nosniff"
+            let login_html = login_page.text()?
+            assert !login_html.contains("https://")
+            assert !login_html.contains("cdn.")
+
+            // Static assets served directly from embedded homelab_obs_ui constants
+            let css = http.Call.execute(http.ClientRequest.get("http://127.0.0.1/static/style.css"))?
+            assert css.status == 200u16
+            assert (css.header("Content-Type") ?? "").contains("text/css")
+            assert css.text()?.contains("--bg-canvas")
+
+            let js = http.Call.execute(http.ClientRequest.get("http://127.0.0.1/static/app.js"))?
+            assert js.status == 200u16
+            assert (js.header("Content-Type") ?? "").contains("application/javascript")
+            let js_txt = js.text()?
+            assert js_txt.contains("if (key === 'csrf_token') return;")
+            assert js_txt.contains("item.href.startsWith('/')")
+
+            // Authenticate and fetch /, /clients, /upstreams, /iam, /auth, /audit
+            let login_resp = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"uiadmin","password":"UiAdminPass#2026"}"#),
+            )?
+            assert login_resp.status == 200u16
+            let sess_tok = extract_cookie_token(login_resp.header("Set-Cookie") ?? "")
+            let cookie_val = "${SESSION_COOKIE_NAME}=${sess_tok}"
+
+            let ui_paths: [str] = ["/", "/clients", "/upstreams", "/iam", "/auth", "/audit"]
+            for p in ui_paths {
+                let r = http.Call.execute(
+                    http.ClientRequest.get("http://127.0.0.1${p}")
+                        .with_header("Cookie", cookie_val.clone())?,
+                )?
+                assert r.status == 200u16
+                let csp = r.header("Content-Security-Policy") ?? ""
+                assert csp.contains("default-src 'none'")
+                assert csp.contains("script-src 'self'")
+                assert (r.header("X-Content-Type-Options") ?? "") == "nosniff"
+                assert (r.header("Referrer-Policy") ?? "") == "no-referrer"
+                let html = r.text()?
+                assert !html.contains("https://cdn")
+                assert !html.contains("unpkg.com")
+                assert !html.contains("fonts.googleapis.com")
+            }
+        }
+    }
+}
+
+test "gateway: password hash/verify and login rate limiting" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        let h = hash_password("MyStrongSecret!42")?
+        assert h.starts_with("$6$")
+        assert verify_password("MyStrongSecret!42", h)
+        assert !verify_password("WrongSecret!42", h)
+
+        seed_admin_user("ratelimitadmin", "StrongPass!99")?
+        let state = GatewayState.new(test_gateway_config(.None, .None), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+
+        provide { GatewayApp(state), http.Call.Loopback } {
+            // Burst of 5 attempts returns 401; 6th immediate attempt is rate-limited with 429!
+            for _ in 0..5 {
+                let r = http.Call.execute(
+                    http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                        .with_json_body(r#"{"username":"ratelimitadmin","password":"badpassword"}"#),
+                )?
+                assert r.status == 401u16
+            }
+            let r6 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"ratelimitadmin","password":"badpassword"}"#),
+            )?
+            assert r6.status == 429u16
+        }
+    }
+}
+
+test "gateway: proxy_secret 0600 enforcement, auth_fail ring throttling, and HTML login/logout flow" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        let tmp_dir = make_test_tmp_dir("homelab-gw-sec")?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+
+        // 1. load_proxy_secret rejects 0644 and accepts 0600.
+        let sec_path = "$tmp_dir/proxy.secret"
+        std.sys.write_text(sec_path, "${TEST_PROXY_SECRET}\n")?
+        let chmod_wide = std.sys.command("/usr/bin/chmod")
+        chmod_wide.args = ["0644", "--", sec_path.clone()]
+        let _ = std.sys.Process.run(chmod_wide)?
+        assert (try load_proxy_secret(sec_path)).is_err()
+
+        let chmod_strict = std.sys.command("/usr/bin/chmod")
+        chmod_strict.args = ["0600", "--", sec_path.clone()]
+        let _ = std.sys.Process.run(chmod_strict)?
+        assert load_proxy_secret(sec_path)? == TEST_PROXY_SECRET
+
+        seed_admin_user("formadmin", "FormAdminPass#2026")?
+        let state = GatewayState.new(test_gateway_config(.None, .None), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+
+        provide { GatewayApp(state), http.Call.Loopback } {
+            // 2. auth_fail throttling protects SQLite ring from unauthenticated flood (max 10/min).
+            for _ in 0..16 {
+                let r = http.Call.execute(
+                    http.ClientRequest.post("http://127.0.0.1/mcp")
+                        .with_json_body(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
+                )?
+                assert r.status == 401u16
+            }
+            let auth_fails = homelab_obs_store.list_audit_events(homelab_obs_store.AuditFilter {
+                limit: 100,
+                event_type: .Some("auth_fail"),
+            })?
+            assert auth_fails.len() <= 10
+
+            // 3. HTML POST /login -> 303 / with session cookie, then POST /logout with csrf_token -> 303 /login
+            let form_login = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/login")
+                    .with_header("Content-Type", "application/x-www-form-urlencoded")?
+                    .with_text_body("username=formadmin&password=FormAdminPass%232026"),
+            )?
+            assert form_login.status == 303u16
+            assert (form_login.header("Location") ?? "") == "/"
+            let tok = extract_cookie_token(form_login.header("Set-Cookie") ?? "")
+            assert tok.len() == 64
+            let cookie_hdr = "${SESSION_COOKIE_NAME}=${tok}"
+
+            let me = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/auth/me")
+                    .with_header("Cookie", cookie_hdr.clone())?,
+            )?
+            assert me.status == 200u16
+            let me_data = me.json<AdminMeResponse>()?
+
+            let logout_no_csrf = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/logout")
+                    .with_header("Cookie", cookie_hdr.clone())?
+                    .with_header("Content-Type", "application/x-www-form-urlencoded")?
+                    .with_text_body(""),
+            )?
+            assert logout_no_csrf.status == 403u16
+
+            let logout_ok = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/logout")
+                    .with_header("Cookie", cookie_hdr.clone())?
+                    .with_header("Content-Type", "application/x-www-form-urlencoded")?
+                    .with_text_body("csrf_token=${me_data.csrf_token}"),
+            )?
+            assert logout_ok.status == 303u16
+            assert (logout_ok.header("Location") ?? "") == "/login"
+
+            // Session is now revoked -> /api/v1/auth/me fails 401
+            let after_logout = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/auth/me")
+                    .with_header("Cookie", cookie_hdr)?,
+            )?
+            assert after_logout.status == 401u16
+        }
+    }
+}
+
+test "gateway: /api/v1/clients CSR signing, cert revocation, and /api/v1/auth/ca/crl generation" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        let tmp_dir = make_test_tmp_dir("homelab-gw-pki-api")?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+
+        let ca_cert_path = "$tmp_dir/ca.crt"
+        let ca_key_path = "$tmp_dir/ca.key"
+        let ca_info = homelab_obs_pki.init_local_ca("Test Gateway CA", ca_cert_path, ca_key_path, 365)?
+        homelab_obs_store.upsert_ca(homelab_obs_store.TrustedCaRecord {
+            id: "local-ca",
+            subject_dn: ca_info.subject_dn,
+            sha256_hex: ca_info.sha256_hex,
+            cert_pem: ca_info.cert_pem,
+            is_signing: true,
+            active: true,
+            not_before: ca_info.not_before,
+            not_after: ca_info.not_after,
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+
+        seed_admin_user("pkiadmin", "PkiAdminPass#2026")?
+        let state = GatewayState.new(test_gateway_config(.Some(ca_cert_path), .Some(ca_key_path)), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+
+        provide { GatewayApp(state), http.Call.Loopback } {
+            let login_resp = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"pkiadmin","password":"PkiAdminPass#2026"}"#),
+            )?
+            assert login_resp.status == 200u16
+            let cookie_val = "${SESSION_COOKIE_NAME}=${extract_cookie_token(login_resp.header("Set-Cookie") ?? "")}"
+            let csrf = login_resp.json<LoginResponse>()?.csrf_token
+
+            // Sign a CSR via POST /api/v1/clients
+            let csr_pem = generate_csr_pem(tmp_dir, "laptop-agent")?
+            let create_req = CreateClientRequest {
+                name: .Some("laptop-agent"),
+                csr_pem: .Some(csr_pem),
+            }
+            let created = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/clients")
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_json(create_req),
+            )?
+            assert created.status == 201u16
+            let created_body = created.json<CreateClientResponse>()?
+            let .Some(issued_cert) = created_body.cert else {
+                assert false
+                return ()
+            }
+            assert issued_cert.status == "active"
+
+            // Revoke the issued cert via POST /api/v1/clients/{id}/certs/{cert_id}/revoke
+            let rev = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/clients/laptop-agent/certs/${issued_cert.cert_id}/revoke")
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_header("X-CSRF-Token", csrf)?
+                    .with_json_body(r#"{"reason":"key_rotation"}"#),
+            )?
+            assert rev.status == 200u16
+
+            // Fetch generated CRL via GET /api/v1/auth/ca/crl
+            let crl = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/auth/ca/crl")
+                    .with_header("Cookie", cookie_val)?,
+            )?
+            assert crl.status == 200u16
+            assert crl.text()?.contains("-----BEGIN X509 CRL-----")
+        }
+    }
+}

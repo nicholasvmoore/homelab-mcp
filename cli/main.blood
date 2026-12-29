@@ -284,7 +284,7 @@ priv fn collect_cli_args() -> Vec<str> needs { std.sys.Env } {
     move out
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
     let args = collect_cli_args()
     if args.is_empty() {
         return run_stdio_server(.None)

@@ -1271,7 +1271,7 @@ pub const APP_JS: str = r##"(function () {
       openModal('modal-register-client');
       return;
     }
-    if (item.href) {
+    if (item.href && item.href.startsWith('/') && !item.href.startsWith('//')) {
       window.location.assign(item.href);
       return;
     }
@@ -1621,6 +1621,7 @@ pub const APP_JS: str = r##"(function () {
       var fd = new window.FormData(form);
       var payload = {};
       fd.forEach(function (val, key) {
+        if (key === 'csrf_token') return;
         payload[key] = val;
       });
       postJson(url, payload)

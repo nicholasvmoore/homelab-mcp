@@ -1,0 +1,715 @@
+namespace homelab_obs_gateway
+
+pub const UI_CSP_HEADER: str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+pub const UI_SECURITY_HEADERS: str = "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\n"
+
+priv fn html_response(status: u16, body: str) -> http.Response {
+    http.Response {
+        status,
+        content_type: "text/html; charset=utf-8",
+        headers: UI_SECURITY_HEADERS,
+        body: http.Body.Text(body.clone()),
+    }
+}
+
+priv fn redirect_response(location: str, extra_headers: str) -> http.Response {
+    http.Response {
+        status: 303u16,
+        content_type: "",
+        headers: "Location: ${location}\r\n${UI_SECURITY_HEADERS}${extra_headers}",
+        body: http.Body.Empty,
+    }
+}
+
+priv fn static_asset_response(content_type: str, content: str) -> http.Response {
+    http.Response {
+        status: 200u16,
+        content_type: content_type.clone(),
+        headers: UI_SECURITY_HEADERS,
+        body: http.Body.Text(content.clone()),
+    }
+}
+
+priv fn format_uptime(secs: u64) -> str {
+    if secs < 60 {
+        "${secs}s"
+    } else if secs < 3600 {
+        "${secs / 60}m"
+    } else if secs < 86_400 {
+        "${secs / 3600}h ${(secs % 3600) / 60}m"
+    } else {
+        "${secs / 86_400}d ${(secs % 86_400) / 3600}h"
+    }
+}
+
+priv fn build_page_context(
+    state: GatewayState,
+    ctx: AdminSessionContext,
+    tab: homelab_obs_ui.NavTab,
+) -> homelab_obs_ui.PageContext {
+    homelab_obs_ui.PageContext {
+        active_tab: tab,
+        admin_user: ctx.session.username.clone(),
+        csrf_token: ctx.session.csrf_token.clone(),
+        version: state.cfg.version.clone(),
+        auth_mode: "mTLS",
+        gateway_healthy: true,
+    }
+}
+
+priv fn require_ui_session(
+    state: GatewayState,
+    req: http.Request,
+) -> Result<AdminSessionContext, http.Response> needs {
+    sql.Db,
+    sql.sqlite.Sqlite,
+    std.sys.Clock,
+    std.sys.Process,
+} {
+    if !state.cfg.admin_ui_enabled {
+        return .Err(http.Response.status(404u16))
+    }
+    if !validate_host_header(req, state.cfg.allowed_hosts) {
+        return .Err(http.Response.text(403u16, "disallowed host"))
+    }
+    match try authenticate_admin_request(req) {
+        .Ok(ctx) => .Ok(move ctx)
+        .Err(_) => .Err(redirect_response("/login", ""))
+    }
+}
+
+priv fn ui_query_pairs(req: http.Request) -> Vec<(str, str)> {
+    let qb = req.query()
+    if qb.len() == 0 { return [] }
+    match try http.text(qb, 0, qb.len()) {
+        .Ok(s) => http.Form.parse(s)
+        .Err(_) => []
+    }
+}
+
+priv fn audit_record_to_ui_row(r: homelab_obs_store.AuditRecord) -> homelab_obs_ui.AuditRow {
+    let client_name = match r.principal_id {
+        .Some(p) => p.clone()
+        .None => "anonymous"
+    }
+    let client_id = match r.principal_id {
+        .Some(p) => p.clone()
+        .None => ""
+    }
+    let summary = match r.deny_reason {
+        .Some(dr) => dr.clone()
+        .None => r.outcome.clone()
+    }
+    let redacted_payload = match r.target {
+        .Some(t) => t.clone()
+        .None => ""
+    }
+    homelab_obs_ui.AuditRow {
+        id: r.event_id.clone(),
+        timestamp: r.ts.clone(),
+        client_name,
+        client_id,
+        tool_name: r.action.clone(),
+        upstream: r.plane.clone(),
+        decision: r.decision.clone(),
+        duration_ms: r.duration_ms,
+        summary,
+        redacted_payload,
+    }
+}
+
+priv fn ui_login_get(state: GatewayState, req: http.Request) -> http.Response {
+    if !state.cfg.admin_ui_enabled {
+        return http.Response.status(404u16)
+    }
+    if !validate_host_header(req, state.cfg.allowed_hosts) {
+        return http.Response.text(403u16, "disallowed host")
+    }
+    html_response(200u16, homelab_obs_ui.render_login(.None))
+}
+
+priv fn ui_login_post(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    if !state.cfg.admin_ui_enabled {
+        return http.Response.status(404u16)
+    }
+    if !validate_host_header(req, state.cfg.allowed_hosts) {
+        return http.Response.text(403u16, "disallowed host")
+    }
+    let body_bytes = req.body_bytes()
+    if body_bytes.len() > 8192 {
+        return html_response(413u16, homelab_obs_ui.render_login(.Some("Login form too large.")))
+    }
+    let body_str = match try http.text(body_bytes, 0, body_bytes.len()) {
+        .Ok(s) => move s
+        .Err(_) => return html_response(400u16, homelab_obs_ui.render_login(.Some("Invalid form encoding.")))
+    }
+    let pairs = http.Form.parse(body_str)
+    let username = http.Form.get_cloned(pairs.view_of(), "username") ?? ""
+    let password = http.Form.get_cloned(pairs.view_of(), "password") ?? ""
+
+    match create_admin_login_session(state, req, username, password) {
+        .Ok((token, _sess)) => {
+            let cookie = format_session_set_cookie(token, is_https_request(req), ADMIN_SESSION_TTL_S.to_u64())
+            redirect_response("/", "Set-Cookie: ${cookie}\r\n")
+        }
+        .Err((status, msg)) => html_response(status, homelab_obs_ui.render_login(.Some(msg)))
+    }
+}
+
+priv fn ui_logout_post(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let ctx = match require_ui_session(state, req) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let body_bytes = req.body_bytes()
+    let form_csrf: Option<str> = match try http.text(body_bytes, 0, body_bytes.len()) {
+        .Ok(s) => {
+            let pairs = http.Form.parse(s)
+            http.Form.get_cloned(pairs.view_of(), "csrf_token")
+        }
+        .Err(_) => .None
+    }
+    if !verify_admin_csrf(req, state.cfg, ctx.session, form_csrf) {
+        return http.Response.text(403u16, "CSRF verification failed")
+    }
+    let _ = try homelab_obs_store.delete_admin_session(ctx.session.token_hash)
+    let clear_cookie = format_clear_session_cookie(is_https_request(req))
+    redirect_response("/login", "Set-Cookie: ${clear_cookie}\r\n")
+}
+
+priv fn ui_overview(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process } {
+    let ctx = match require_ui_session(state, req) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let counts = (try homelab_obs_store.get_overview_counts()).ok() ?? homelab_obs_store.OverviewCounts {}
+    let recent_db = (try homelab_obs_store.list_audit_events(homelab_obs_store.AuditFilter { limit: 15 })).ok() ?? []
+    let recent_rows: Vec<homelab_obs_ui.AuditRow> = []
+    let denied_cnt: u64 = 0
+    for i in 0..recent_db.len() {
+        if recent_db[i].decision == "deny" {
+            denied_cnt += 1
+        }
+        recent_rows.push(audit_record_to_ui_row(recent_db[i].clone()))
+    }
+    let now_s = now_epoch_s()
+    let uptime_s: u64 = if now_s > state.started_at_s { (now_s - state.started_at_s).to_u64() } else { 0u64 }
+    let data = homelab_obs_ui.OverviewData {
+        active_clients: counts.active_certs,
+        expiring_clients: 0,
+        healthy_upstreams: counts.enabled_upstreams,
+        total_upstreams: counts.upstreams,
+        requests_24h: counts.audit_events,
+        denied_24h: denied_cnt,
+        ca_expiry_days: 365,
+        gateway_uptime: format_uptime(uptime_s),
+        gateway_endpoint: "http://127.0.0.1:${state.cfg.port}/mcp",
+        recent_events: move recent_rows,
+    }
+    let pctx = build_page_context(state, ctx, .Overview)
+    html_response(200u16, homelab_obs_ui.render_overview(pctx, data))
+}
+
+priv fn ui_clients(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process } {
+    let ctx = match require_ui_session(state, req) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let q = ui_query_pairs(req)
+    let selected_id = http.Form.get_cloned(q.view_of(), "selected")
+    let principals = (try homelab_obs_store.list_principals()).ok() ?? []
+    let rows: Vec<homelab_obs_ui.ClientRow> = []
+    let selected_detail: Option<homelab_obs_ui.ClientDetail> = .None
+
+    for i in 0..principals.len() {
+        let p = principals[i]
+        let roles = (try homelab_obs_store.list_principal_role_ids(p.id)).ok() ?? []
+        let groups = (try homelab_obs_store.list_principal_group_ids(p.id)).ok() ?? []
+        let certs = (try homelab_obs_store.list_certs_for_principal(p.id)).ok() ?? []
+        let primary_role = if roles.is_empty() { "none" } else { roles[0].clone() }
+        let (status, fp_short, fp_full, serial, subj_dn, issued, expires) = if certs.is_empty() {
+            let st = if p.enabled { "active" } else { "revoked" }
+            (st, "no-cert", "", "", p.subject.clone(), p.created_at.clone(), "-")
+        } else {
+            let c = certs[0]
+            let short = if c.sha256_hex.len() >= 12 { c.sha256_hex[0..12].clone() } else { c.sha256_hex.clone() }
+            let st = if !p.enabled { "revoked" } else { c.status.clone() }
+            (st, short, c.sha256_hex.clone(), c.serial_hex.clone(), c.subject_dn.clone(), c.not_before.clone(), c.not_after.clone())
+        }
+        rows.push(homelab_obs_ui.ClientRow {
+            id: p.id.clone(),
+            name: p.display_name.clone(),
+            role: primary_role.clone(),
+            status: status.clone(),
+            fingerprint_short: fp_short,
+            cert_expires_at: expires.clone(),
+            last_seen: "-",
+            tool_calls_24h: 0,
+        })
+        if selected_id is .Some(sid) {
+            if sid == p.id {
+                selected_detail = .Some(homelab_obs_ui.ClientDetail {
+                    id: p.id.clone(),
+                    name: p.display_name.clone(),
+                    role: primary_role,
+                    groups,
+                    status,
+                    subject_dn: subj_dn,
+                    serial_hex: serial,
+                    fingerprint_sha256: fp_full,
+                    issued_at: issued,
+                    expires_at: expires,
+                    last_seen: "-",
+                    last_ip: "",
+                    allowed_tools: [],
+                    connect_snippet: "homelab-mcp-connect --url https://mcp.example.internal/mcp --cert ./client.crt --key ./client.key --ca ./ca.crt",
+                })
+            }
+        }
+    }
+
+    let pctx = build_page_context(state, ctx, .Clients)
+    html_response(200u16, homelab_obs_ui.render_clients(pctx, rows, selected_detail))
+}
+
+priv fn ui_upstreams(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process } {
+    let ctx = match require_ui_session(state, req) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let counts = (try homelab_obs_store.get_overview_counts()).ok() ?? homelab_obs_store.OverviewCounts {}
+    let settings = (try homelab_obs_store.get_gateway_settings()).ok() ?? homelab_obs_store.GatewaySettings {}
+    let ups = (try homelab_obs_store.list_upstreams()).ok() ?? []
+    let up_rows: Vec<homelab_obs_ui.UpstreamRow> = []
+    for i in 0..ups.len() {
+        let u = ups[i]
+        let db_tools = (try homelab_obs_store.list_upstream_tools(u.id)).ok() ?? []
+        let trows: Vec<homelab_obs_ui.UpstreamToolRow> = []
+        let last_insp = "never"
+        for j in 0..db_tools.len() {
+            if db_tools[j].last_refreshed_at is .Some(ts) {
+                last_insp = ts.clone()
+            }
+            trows.push(homelab_obs_ui.UpstreamToolRow {
+                name: db_tools[j].tool_name.clone(),
+                description: db_tools[j].description.clone(),
+                allowed: db_tools[j].allowlisted,
+            })
+        }
+        up_rows.push(homelab_obs_ui.UpstreamRow {
+            name: u.id.clone(),
+            description: u.description.clone(),
+            transport: u.transport.clone(),
+            command: u.command_or_url.clone(),
+            status: if u.enabled { "healthy" } else { "offline" },
+            timeout_s: u.timeout_s,
+            last_inspected: last_insp,
+            tools: move trows,
+        })
+    }
+    let modules = homelab_obs_ui.BuiltinModuleSummary {
+        resolvers_count: counts.resolvers,
+        prometheus_count: counts.prometheus_instances,
+        proxmox_count: counts.proxmox_nodes,
+        probes_count: counts.named_probes,
+        tailscale_enabled: settings.tailscale_enabled,
+        tools: [],
+    }
+    let pctx = build_page_context(state, ctx, .Upstreams)
+    html_response(200u16, homelab_obs_ui.render_upstreams(pctx, up_rows, modules))
+}
+
+priv fn ui_iam(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process } {
+    let ctx = match require_ui_session(state, req) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let db_roles = (try homelab_obs_store.list_roles()).ok() ?? []
+    let role_rows: Vec<homelab_obs_ui.IamRoleRow> = []
+    for i in 0..db_roles.len() {
+        let r = db_roles[i]
+        let pols = (try homelab_obs_store.list_role_policies(r.id)).ok() ?? []
+        let patterns: Vec<str> = []
+        for j in 0..pols.len() {
+            patterns.push("${pols[j].effect}:${pols[j].action}")
+        }
+        role_rows.push(homelab_obs_ui.IamRoleRow {
+            name: r.id.clone(),
+            description: r.description.clone(),
+            member_count: 0,
+            groups: [],
+            tool_patterns: move patterns,
+            rate_limit_rpm: 60,
+        })
+    }
+    let raw_matrix = compute_iam_matrix()
+    let ui_matrix: Vec<homelab_obs_ui.IamMatrixRow> = []
+    for i in 0..raw_matrix.len() {
+        let m = raw_matrix[i]
+        ui_matrix.push(homelab_obs_ui.IamMatrixRow {
+            principal: m.principal_id.clone(),
+            principal_kind: m.principal_kind.clone(),
+            tool_name: m.tool_name.clone(),
+            upstream: m.upstream.clone(),
+            decision: m.decision.clone(),
+            reason: m.reason.clone(),
+        })
+    }
+    let pctx = build_page_context(state, ctx, .Iam)
+    html_response(200u16, homelab_obs_ui.render_iam(pctx, role_rows, ui_matrix))
+}
+
+priv fn ui_auth(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process } {
+    let ctx = match require_ui_session(state, req) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let counts = (try homelab_obs_store.get_overview_counts()).ok() ?? homelab_obs_store.OverviewCounts {}
+    let cas = (try homelab_obs_store.get_active_cas()).ok() ?? []
+    let crl_ts = std.sync.Shared.with_mutex(state.crl_updated_at, |mut s: str| -> str { s.clone() })
+    let auth_data = if !cas.is_empty() {
+        let ca = cas[0]
+        homelab_obs_ui.AuthProviderData {
+            active_mode: "mTLS (X.509 Client Certificates)",
+            ca_subject: ca.subject_dn.clone(),
+            ca_fingerprint_sha256: ca.sha256_hex.clone(),
+            ca_not_before: ca.not_before.clone(),
+            ca_not_after: ca.not_after.clone(),
+            issued_certs_count: counts.active_certs + counts.revoked_certs,
+            revoked_certs_count: counts.revoked_certs,
+            crl_updated_at: crl_ts,
+            ca_pem_url: "/api/v1/auth/ca.pem",
+            crl_pem_url: "/api/v1/auth/crl.pem",
+            oidc_status: "Planned",
+        }
+    } else {
+        homelab_obs_ui.AuthProviderData {
+            issued_certs_count: counts.active_certs + counts.revoked_certs,
+            revoked_certs_count: counts.revoked_certs,
+            crl_updated_at: crl_ts,
+        }
+    }
+    let pctx = build_page_context(state, ctx, .Auth)
+    html_response(200u16, homelab_obs_ui.render_auth_providers(pctx, auth_data))
+}
+
+priv fn ui_audit(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process } {
+    let ctx = match require_ui_session(state, req) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let q = ui_query_pairs(req)
+    let client_q = http.Form.get_cloned(q.view_of(), "client")
+    let tool_q = http.Form.get_cloned(q.view_of(), "tool")
+    let decision_q = http.Form.get_cloned(q.view_of(), "decision")
+
+    let principal_filter: Option<str> = match client_q {
+        .Some(c) => if c.trim().is_empty() { .None } else { .Some(c.trim()) }
+        .None => .None
+    }
+    let db_rows = (try homelab_obs_store.list_audit_events(homelab_obs_store.AuditFilter {
+        limit: 100,
+        principal_id: principal_filter,
+    })).ok() ?? []
+    let rows: Vec<homelab_obs_ui.AuditRow> = []
+    for i in 0..db_rows.len() {
+        let r = db_rows[i]
+        if tool_q is .Some(tf) {
+            if !tf.trim().is_empty() && !r.action.contains(tf.trim()) {
+                continue
+            }
+        }
+        if decision_q is .Some(df) {
+            if !df.trim().is_empty() && r.decision != df.trim() {
+                continue
+            }
+        }
+        rows.push(audit_record_to_ui_row(r.clone()))
+    }
+    let pctx = build_page_context(state, ctx, .Audit)
+    html_response(200u16, homelab_obs_ui.render_audit(pctx, rows))
+}
+
+// --- Composable http.App Layer ---
+
+pub layer GatewayApp(state: GatewayState): http.App needs {
+    sql.Db,
+    sql.sqlite.Sqlite,
+    homelab_obs_core.ProbeRunner,
+    homelab_obs_core.UpstreamRunner,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        // MCP Streamable HTTP & OAuth 2.1 Protected Resource Metadata placeholder
+        b.add(.Post, "/mcp", 10)?
+        b.add(.Get, "/mcp", 11)?
+        b.add(.Get, "/.well-known/oauth-protected-resource", 12)?
+        b.add(.Get, "/.well-known/oauth-protected-resource/mcp", 13)?
+
+        // Health & Auth
+        b.add(.Get, "/api/v1/health", 20)?
+        b.add(.Post, "/api/v1/auth/login", 21)?
+        b.add(.Post, "/api/v1/auth/logout", 22)?
+        b.add(.Get, "/api/v1/auth/me", 23)?
+        b.add(.Get, "/api/v1/overview", 24)?
+
+        // Clients & Certs
+        b.add(.Get, "/api/v1/clients", 30)?
+        b.add(.Post, "/api/v1/clients", 31)?
+        b.add(.Get, "/api/v1/clients/{id}", 32)?
+        b.add(.Patch, "/api/v1/clients/{id}", 33)?
+        b.add(.Delete, "/api/v1/clients/{id}", 34)?
+        b.add(.Post, "/api/v1/clients/{id}/certs", 35)?
+        b.add(.Post, "/api/v1/clients/{id}/certs/{cert_id}/revoke", 36)?
+        b.add(.Post, "/api/v1/clients/{id}/revoke", 37)?
+        b.add(.Post, "/api/v1/clients/{id}/rotate", 38)?
+
+        // Upstreams & Tools
+        b.add(.Get, "/api/v1/upstreams", 40)?
+        b.add(.Post, "/api/v1/upstreams", 41)?
+        b.add(.Get, "/api/v1/upstreams/{name}", 42)?
+        b.add(.Put, "/api/v1/upstreams/{name}", 43)?
+        b.add(.Delete, "/api/v1/upstreams/{name}", 44)?
+        b.add(.Post, "/api/v1/upstreams/{name}/inspect", 45)?
+        b.add(.Post, "/api/v1/upstreams/tools/toggle", 46)?
+
+        // Built-in Modules
+        b.add(.Get, "/api/v1/modules/{kind}", 50)?
+        b.add(.Post, "/api/v1/modules/{kind}", 51)?
+        b.add(.Delete, "/api/v1/modules/{kind}/{name}", 52)?
+
+        // IAM
+        b.add(.Get, "/api/v1/iam/roles", 60)?
+        b.add(.Post, "/api/v1/iam/roles", 61)?
+        b.add(.Delete, "/api/v1/iam/roles/{id}", 62)?
+        b.add(.Get, "/api/v1/iam/groups", 63)?
+        b.add(.Post, "/api/v1/iam/groups", 64)?
+        b.add(.Delete, "/api/v1/iam/groups/{id}", 65)?
+        b.add(.Get, "/api/v1/iam/matrix", 66)?
+        b.add(.Post, "/api/v1/iam/evaluate", 67)?
+
+        // Auth Providers, CA, CRL
+        b.add(.Get, "/api/v1/auth/providers", 70)?
+        b.add(.Put, "/api/v1/auth/providers", 71)?
+        b.add(.Get, "/api/v1/auth/ca", 72)?
+        b.add(.Post, "/api/v1/auth/ca", 73)?
+        b.add(.Get, "/api/v1/auth/ca/crl", 74)?
+        b.add(.Get, "/api/v1/auth/ca.pem", 75)?
+        b.add(.Get, "/api/v1/auth/crl.pem", 76)?
+        b.add(.Post, "/api/v1/auth/crl/rotate", 77)?
+
+        // Audit & Config
+        b.add(.Get, "/api/v1/audit", 80)?
+        b.add(.Get, "/api/v1/audit/stream", 81)?
+        b.add(.Get, "/api/v1/config/export", 82)?
+        b.add(.Post, "/api/v1/config/validate", 83)?
+        b.add(.Post, "/api/v1/config/import", 84)?
+
+        // Style G Web UI & Static Assets
+        b.add(.Get, "/static/style.css", 100)?
+        b.add(.Get, "/static/app.js", 101)?
+        b.add(.Get, "/login", 102)?
+        b.add(.Post, "/login", 103)?
+        b.add(.Post, "/logout", 104)?
+        b.add(.Get, "/", 105)?
+        b.add(.Get, "/clients", 106)?
+        b.add(.Get, "/upstreams", 107)?
+        b.add(.Get, "/iam", 108)?
+        b.add(.Get, "/auth", 109)?
+        b.add(.Get, "/audit", 110)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) {
+            return move answer
+        }
+        match req.route_id {
+            10 => handle_mcp_post(state, req)
+            11 => handle_mcp_get()
+            12 | 13 => handle_oauth_protected_resource()
+
+            20 => api_health(state)
+            21 => api_auth_login(state, req)
+            22 => api_auth_logout(state, req)
+            23 => api_auth_me(state, req)
+            24 => api_overview(state, req)
+
+            30 => api_clients_list(state, req)
+            31 => api_clients_create(state, req)
+            32 => api_clients_get(state, req)
+            33 => api_clients_patch(state, req)
+            34 => api_clients_delete(state, req)
+            35 | 38 => api_clients_issue_cert(state, req)
+            36 => api_clients_revoke_cert(state, req)
+            37 => api_clients_revoke_all(state, req)
+
+            40 => api_upstreams_list(state, req)
+            41 => api_upstreams_upsert(state, req, .None)
+            42 => api_upstreams_get(state, req)
+            43 => api_upstreams_upsert(state, req, req.param(0))
+            44 => api_upstreams_delete(state, req)
+            45 => api_upstreams_inspect(state, req)
+            46 => api_upstreams_toggle_tool(state, req)
+
+            50 => api_modules_get(state, req)
+            51 => api_modules_post(state, req)
+            52 => api_modules_delete(state, req)
+
+            60 => api_iam_roles_list(state, req)
+            61 => api_iam_roles_upsert(state, req)
+            62 => api_iam_roles_delete(state, req)
+            63 => api_iam_groups_list(state, req)
+            64 => api_iam_groups_upsert(state, req)
+            65 => api_iam_groups_delete(state, req)
+            66 => api_iam_matrix(state, req)
+            67 => api_iam_evaluate(state, req)
+
+            70 => api_auth_providers_list(state, req)
+            71 => api_auth_providers_put(state, req)
+            72 => api_auth_ca_get(state, req)
+            73 => api_auth_ca_post(state, req)
+            74 | 76 => api_auth_crl_get(state, req)
+            75 => api_auth_ca_pem(state, req)
+            77 => api_auth_crl_rotate(state, req)
+
+            80 => api_audit_list(state, req)
+            81 => api_audit_stream(state, req)
+            82 => api_config_export(state, req)
+            83 => api_config_validate(state, req)
+            84 => api_config_import(state, req)
+
+            100 => if state.cfg.admin_ui_enabled {
+                static_asset_response("text/css; charset=utf-8", homelab_obs_ui.STYLE_CSS)
+            } else {
+                http.Response.status(404u16)
+            }
+            101 => if state.cfg.admin_ui_enabled {
+                static_asset_response("application/javascript; charset=utf-8", homelab_obs_ui.APP_JS)
+            } else {
+                http.Response.status(404u16)
+            }
+            102 => ui_login_get(state, req)
+            103 => ui_login_post(state, req)
+            104 => ui_logout_post(state, req)
+            105 => ui_overview(state, req)
+            106 => ui_clients(state, req)
+            107 => ui_upstreams(state, req)
+            108 => ui_iam(state, req)
+            109 => ui_auth(state, req)
+            110 => ui_audit(state, req)
+
+            _ => http.Response.status(404u16)
+        }
+    }
+}
+
+/// Persistent plaintext HTTP/1.1 gateway server listening strictly on `127.0.0.1:<port>`
+/// behind an external TLS/mTLS-terminating Caddy reverse proxy.
+/// Performs clean SIGINT/SIGTERM drain and a final `TRUNCATE` WAL checkpoint on exit.
+pub fn serve_gateway(cfg: GatewayConfig) -> u8 needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+} {
+    let proxy_secret = match try load_proxy_secret(cfg.proxy_secret_file) {
+        .Ok(s) => move s
+        .Err(GatewayError { message }) => {
+            std.sys.Stdio.eprintln("homelab-obs-gateway: $message")
+            return 1u8
+        }
+    }
+    let state = match try GatewayState.new(cfg.clone(), proxy_secret) {
+        .Ok(st) => move st
+        .Err(GatewayError { message }) => {
+            std.sys.Stdio.eprintln("homelab-obs-gateway: $message")
+            return 1u8
+        }
+    }
+    defer GatewayState.release(move state)
+
+    let db_opts = sql.sqlite.OpenOptions {
+        readers: 4,
+        busy_ms: 5000,
+    }
+    let exit_code: u8 = try {
+        provide {
+            sql.sqlite.Open(cfg.db_path.clone(), db_opts),
+            GatewayProbeRunner.Live,
+            GatewayUpstreamRunner.Live,
+        } {
+            let _ = match try homelab_obs_store.init_schema() {
+                .Ok(n) => n
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("homelab-obs-gateway: schema init failed: $e")
+                    return 1u8
+                }
+            }
+            provide { GatewayApp(state) } {
+                // Strictly loopback 127.0.0.1 only (never ANY_ADDR, never unaudited pkg/tls).
+                let listener = http.listen(cfg.port)?
+                defer { std.sys.Net.close(move listener) ?? () }
+                let signals = std.sys.Signals.open([.Int, .Term])?
+                defer { signals.close() ?? () }
+
+                let serve_opts = http.ServeOptions {
+                    addr: http.LOOPBACK,
+                    config: http.Config {
+                        max_body: cfg.max_body_bytes,
+                        max_head: 32_768,
+                    },
+                    drain_ms: 5000,
+                }
+                std.sys.Stdio.eprintln("homelab-obs-gateway: listening on http://127.0.0.1:${cfg.port}")
+                http.serve_on_signals(listener, signals, serve_opts, |_| -> http.TickAction {
+                    http.TickAction.Continue
+                })?
+            }
+            // Final WAL TRUNCATE checkpoint on clean shutdown.
+            let _ = try sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)
+        }
+        0u8
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("homelab-obs-gateway: io error: $kind")
+            1u8
+        }
+        _ => {
+            std.sys.Stdio.eprintln("homelab-obs-gateway: startup failed")
+            1u8
+        }
+    }
+    exit_code
+}

@@ -39,7 +39,7 @@ priv fn filter_value_for(status: str) -> str {
         "revoked"
     } else if status == "allow" {
         "allow"
-    } else if status == "deny" {
+    } else if status == "deny" || status == "denied" {
         "deny"
     } else if status == "error" {
         "error"
@@ -805,7 +805,7 @@ pub fn render_iam(ctx: PageContext, roles: Vec<IamRoleRow>, matrix: Vec<IamMatri
         </div>
         <div class="field">
           <label class="field-label" for="eval-tool-name">Tool Name</label>
-          <input id="eval-tool-name" class="input" type="text" name="tool_name" placeholder="dns_lookup" required>
+          <input id="eval-tool-name" class="input" type="text" name="tool_name" placeholder="dns_probe" required>
         </div>
         <div class="field">
           <label class="field-label" for="eval-upstream">Upstream</label>
