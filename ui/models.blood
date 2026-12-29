@@ -1,0 +1,154 @@
+namespace homelab_obs_ui
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum NavTab {
+    Overview
+    Clients
+    Upstreams
+    Iam
+    Auth
+    Audit
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PageContext {
+    pub active_tab: NavTab = .Overview
+    pub admin_user: str = "admin"
+    pub csrf_token: str = ""
+    pub version: str = "0.1.0"
+    pub auth_mode: str = "mTLS"
+    pub gateway_healthy: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AuditRow {
+    pub id: str
+    pub timestamp: str
+    pub client_name: str
+    pub client_id: str
+    pub tool_name: str
+    pub upstream: str
+    pub decision: str
+    pub duration_ms: u64 = 0
+    pub summary: str = ""
+    pub redacted_payload: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct OverviewData {
+    pub active_clients: u64 = 0
+    pub expiring_clients: u64 = 0
+    pub healthy_upstreams: u64 = 0
+    pub total_upstreams: u64 = 0
+    pub requests_24h: u64 = 0
+    pub denied_24h: u64 = 0
+    pub ca_expiry_days: u64 = 0
+    pub gateway_uptime: str = "0m"
+    pub gateway_endpoint: str = ""
+    pub recent_events: Vec<AuditRow> = []
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ClientRow {
+    pub id: str
+    pub name: str
+    pub role: str
+    pub status: str
+    pub fingerprint_short: str
+    pub cert_expires_at: str
+    pub last_seen: str
+    pub tool_calls_24h: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ClientDetail {
+    pub id: str
+    pub name: str
+    pub role: str
+    pub groups: Vec<str> = []
+    pub status: str
+    pub subject_dn: str
+    pub serial_hex: str
+    pub fingerprint_sha256: str
+    pub issued_at: str
+    pub expires_at: str
+    pub last_seen: str
+    pub last_ip: str = ""
+    pub allowed_tools: Vec<str> = []
+    pub connect_snippet: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct UpstreamToolRow {
+    pub name: str
+    pub description: str = ""
+    pub allowed: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct UpstreamRow {
+    pub name: str
+    pub description: str = ""
+    pub transport: str = "stdio"
+    pub command: str
+    pub status: str = "healthy"
+    pub timeout_s: u64 = 20
+    pub last_inspected: str = "never"
+    pub tools: Vec<UpstreamToolRow> = []
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BuiltinModuleSummary {
+    pub resolvers_count: u64 = 0
+    pub prometheus_count: u64 = 0
+    pub proxmox_count: u64 = 0
+    pub probes_count: u64 = 0
+    pub tailscale_enabled: bool = false
+    pub tools: Vec<UpstreamToolRow> = []
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct IamRoleRow {
+    pub name: str
+    pub description: str = ""
+    pub member_count: u64 = 0
+    pub groups: Vec<str> = []
+    pub tool_patterns: Vec<str> = []
+    pub rate_limit_rpm: u64 = 60
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct IamMatrixRow {
+    pub principal: str
+    pub principal_kind: str = "role"
+    pub tool_name: str
+    pub upstream: str
+    pub decision: str
+    pub reason: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AuthProviderData {
+    pub active_mode: str = "mTLS (X.509 Client Certificates)"
+    pub ca_subject: str = "CN=homelab-mcp-ca"
+    pub ca_fingerprint_sha256: str = ""
+    pub ca_not_before: str = ""
+    pub ca_not_after: str = ""
+    pub issued_certs_count: u64 = 0
+    pub revoked_certs_count: u64 = 0
+    pub crl_updated_at: str = ""
+    pub ca_pem_url: str = "/api/v1/auth/ca.pem"
+    pub crl_pem_url: str = "/api/v1/auth/crl.pem"
+    pub oidc_status: str = "Planned"
+}

@@ -1,0 +1,503 @@
+namespace homelab_obs_ui
+
+priv fn sample_ctx(tab: NavTab) -> PageContext {
+    PageContext {
+        active_tab: tab,
+        admin_user: "ops-admin",
+        csrf_token: "csrf-demo-token-0123456789",
+        version: "0.2.0",
+        auth_mode: "mTLS",
+        gateway_healthy: true,
+    }
+}
+
+priv fn assert_valid_document(doc: str) {
+    assert doc.contains("<!DOCTYPE html>")
+    assert doc.contains("<html lang=\"en\">")
+    assert doc.contains("</html>")
+    assert doc.contains("href=\"/static/style.css\"")
+    assert doc.contains("src=\"/static/app.js\"")
+}
+
+priv fn assert_strict_csp_and_no_cdn(doc: str) {
+    assert !doc.contains("http://")
+    assert !doc.contains("https://")
+    assert !doc.contains("onclick=")
+    assert !doc.contains("onerror=")
+    assert !doc.contains("onload=")
+    assert !doc.contains("onsubmit=")
+    assert !doc.contains("onchange=")
+    assert !doc.contains("style=\"")
+    assert !doc.contains("javascript:")
+}
+
+priv fn assert_app_shell_landmarks(doc: str) {
+    assert doc.contains("class=\"rail\"")
+    assert doc.contains("id=\"cmdk-backdrop\"")
+    assert doc.contains("data-action=\"toggle-theme\"")
+    assert doc.contains("name=\"csrf-token\"")
+    assert doc.contains("id=\"main-content\"")
+    assert doc.contains("class=\"health-dot is-healthy\"")
+}
+
+test "all 7 views render valid HTML5 with expected Style G/H landmarks and strict CSP" {
+    let login = render_login(.None)
+    assert_valid_document(login)
+    assert_strict_csp_and_no_cdn(login)
+    assert login.contains("Management Console")
+    assert login.contains("action=\"/login\"")
+
+    let login_err = render_login(.Some("Invalid credentials"))
+    assert_valid_document(login_err)
+    assert_strict_csp_and_no_cdn(login_err)
+    assert login_err.contains("Invalid credentials")
+
+    let overview = render_overview(
+        sample_ctx(.Overview),
+        OverviewData {
+            active_clients: 4,
+            expiring_clients: 1,
+            healthy_upstreams: 2,
+            total_upstreams: 2,
+            requests_24h: 128,
+            denied_24h: 3,
+            ca_expiry_days: 340,
+            gateway_uptime: "14d 6h",
+            gateway_endpoint: "mcp.example.internal:8443",
+            recent_events: [
+                AuditRow {
+                    id: "evt-100",
+                    timestamp: "2026-04-12T10:00:00Z",
+                    client_name: "agent-alpha",
+                    client_id: "cli-01",
+                    tool_name: "dns_lookup",
+                    upstream: "builtin",
+                    decision: "deny",
+                    duration_ms: 4,
+                    summary: "Tool blocked by role policy",
+                    redacted_payload: "{\"host\":\"app.example.internal\"}",
+                },
+            ],
+        },
+    )
+    assert_valid_document(overview)
+    assert_strict_csp_and_no_cdn(overview)
+    assert_app_shell_landmarks(overview)
+    assert overview.contains("class=\"metric-strip\"")
+    assert overview.contains("Recent Warnings &amp; Denials")
+    assert overview.contains("data-action=\"refresh-page\"")
+    assert overview.contains("mcp.example.internal:8443")
+
+    let clients = render_clients(
+        sample_ctx(.Clients),
+        [
+            ClientRow {
+                id: "cli-01",
+                name: "agent-alpha",
+                role: "readonly-ops",
+                status: "active",
+                fingerprint_short: "ab12cd34",
+                cert_expires_at: "2027-01-01",
+                last_seen: "2026-04-12T10:05:00Z",
+                tool_calls_24h: 42,
+            },
+        ],
+        .Some(ClientDetail {
+            id: "cli-01",
+            name: "agent-alpha",
+            role: "readonly-ops",
+            groups: ["homelab-ro", "sre"],
+            status: "active",
+            subject_dn: "CN=agent-alpha.example.internal",
+            serial_hex: "01A2B3",
+            fingerprint_sha256: "SHA256:0123456789abcdef0123456789abcdef",
+            issued_at: "2026-01-01",
+            expires_at: "2027-01-01",
+            last_seen: "2026-04-12T10:05:00Z",
+            last_ip: "192.0.2.50",
+            allowed_tools: ["dns_lookup", "prom_query"],
+            connect_snippet: "homelab-mcp-connect --gateway mcp.example.internal:8443 --cert client.pem",
+        }),
+    )
+    assert_valid_document(clients)
+    assert_strict_csp_and_no_cdn(clients)
+    assert_app_shell_landmarks(clients)
+    assert clients.contains("class=\"drawer is-open\"")
+    assert clients.contains("id=\"modal-register-client\"")
+    assert clients.contains("id=\"client-connect-snippet\"")
+    assert clients.contains("homelab-mcp-connect --gateway mcp.example.internal:8443")
+    assert clients.contains("data-action=\"rotate-client\"")
+    assert clients.contains("data-action=\"revoke-client\"")
+
+    let upstreams = render_upstreams(
+        sample_ctx(.Upstreams),
+        [
+            UpstreamRow {
+                name: "docs-upstream",
+                description: "Local read-only docs MCP",
+                transport: "stdio",
+                command: "/usr/local/bin/docs-mcp --read-only",
+                status: "healthy",
+                timeout_s: 15,
+                last_inspected: "2026-04-12T09:00:00Z",
+                tools: [
+                    UpstreamToolRow { name: "search_docs", description: "Search local docs", allowed: true },
+                    UpstreamToolRow { name: "write_docs", description: "Mutating tool", allowed: false },
+                ],
+            },
+        ],
+        BuiltinModuleSummary {
+            resolvers_count: 2,
+            prometheus_count: 1,
+            proxmox_count: 1,
+            probes_count: 3,
+            tailscale_enabled: true,
+            tools: [
+                UpstreamToolRow { name: "dns_lookup", description: "DNS resolution probe", allowed: true },
+            ],
+        },
+    )
+    assert_valid_document(upstreams)
+    assert_strict_csp_and_no_cdn(upstreams)
+    assert_app_shell_landmarks(upstreams)
+    assert upstreams.contains("Built-in Modules")
+    assert upstreams.contains("External Upstreams")
+    assert upstreams.contains("data-action=\"inspect-upstream\"")
+    assert upstreams.contains("data-action=\"toggle-tool\"")
+
+    let iam = render_iam(
+        sample_ctx(.Iam),
+        [
+            IamRoleRow {
+                name: "readonly-ops",
+                description: "Read-only observability operator",
+                member_count: 3,
+                groups: ["sre"],
+                tool_patterns: ["dns_*", "prom_*"],
+                rate_limit_rpm: 120,
+            },
+        ],
+        [
+            IamMatrixRow {
+                principal: "readonly-ops",
+                principal_kind: "role",
+                tool_name: "dns_lookup",
+                upstream: "builtin",
+                decision: "allow",
+                reason: "Matched pattern dns_*",
+            },
+        ],
+    )
+    assert_valid_document(iam)
+    assert_strict_csp_and_no_cdn(iam)
+    assert_app_shell_landmarks(iam)
+    assert iam.contains("id=\"iam-eval-form\"")
+    assert iam.contains("action=\"/api/v1/iam/evaluate\"")
+    assert iam.contains("Roles &amp; Groups")
+    assert iam.contains("Access Matrix")
+
+    let auth = render_auth_providers(
+        sample_ctx(.Auth),
+        AuthProviderData {
+            active_mode: "mTLS (X.509 Client Certificates)",
+            ca_subject: "CN=homelab-mcp-ca.example.internal",
+            ca_fingerprint_sha256: "SHA256:abcdef0123456789",
+            ca_not_before: "2026-01-01",
+            ca_not_after: "2036-01-01",
+            issued_certs_count: 5,
+            revoked_certs_count: 1,
+            crl_updated_at: "2026-04-12T08:00:00Z",
+            ca_pem_url: "/api/v1/auth/ca.pem",
+            crl_pem_url: "/api/v1/auth/crl.pem",
+            oidc_status: "Planned",
+        },
+    )
+    assert_valid_document(auth)
+    assert_strict_csp_and_no_cdn(auth)
+    assert_app_shell_landmarks(auth)
+    assert auth.contains("Export CA PEM")
+    assert auth.contains("Export CRL PEM")
+    assert auth.contains("OIDC / OAuth 2.1 (Planned)")
+    assert auth.contains("aria-disabled=\"true\"")
+
+    let audit = render_audit(
+        sample_ctx(.Audit),
+        [
+            AuditRow {
+                id: "evt-201",
+                timestamp: "2026-04-12T10:15:00Z",
+                client_name: "agent-alpha",
+                client_id: "cli-01",
+                tool_name: "prom_query",
+                upstream: "builtin",
+                decision: "allow",
+                duration_ms: 18,
+                summary: "Query up succeeded",
+                redacted_payload: "{\"query\":\"up\",\"token\":\"[REDACTED]\"}",
+            },
+        ],
+    )
+    assert_valid_document(audit)
+    assert_strict_csp_and_no_cdn(audit)
+    assert_app_shell_landmarks(audit)
+    assert audit.contains("id=\"audit-sse-toggle\"")
+    assert audit.contains("aria-pressed=\"false\"")
+    assert audit.contains("id=\"audit-drawer\"")
+    assert audit.contains("Redacted Payload")
+}
+
+test "XSS payloads are escaped across all views in both text and attribute contexts" {
+    let xss_script = "<script>alert(1)</script>"
+    let xss_attr = "\" onerror=\"alert(1)"
+    let combined = "<script>alert(1)</script>\" onerror=\"alert(1)"
+
+    let bad_ctx = PageContext {
+        active_tab: .Overview,
+        admin_user: combined.clone(),
+        csrf_token: xss_attr.clone(),
+        version: xss_script.clone(),
+        auth_mode: combined.clone(),
+        gateway_healthy: false,
+    }
+
+    let login = render_login(.Some(combined.clone()))
+    assert !login.contains(xss_script)
+    assert !login.contains("onerror=\"alert(1)")
+    assert login.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+
+    let overview = render_overview(
+        bad_ctx.clone(),
+        OverviewData {
+            gateway_uptime: combined.clone(),
+            gateway_endpoint: combined.clone(),
+            recent_events: [
+                AuditRow {
+                    id: xss_attr.clone(),
+                    timestamp: xss_script.clone(),
+                    client_name: combined.clone(),
+                    client_id: xss_attr.clone(),
+                    tool_name: combined.clone(),
+                    upstream: xss_script.clone(),
+                    decision: combined.clone(),
+                    duration_ms: 1,
+                    summary: combined.clone(),
+                    redacted_payload: combined.clone(),
+                },
+            ],
+        },
+    )
+    assert !overview.contains(xss_script)
+    assert !overview.contains("onerror=\"alert(1)")
+    assert overview.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+
+    let clients = render_clients(
+        bad_ctx.clone(),
+        [
+            ClientRow {
+                id: combined.clone(),
+                name: combined.clone(),
+                role: xss_script.clone(),
+                status: xss_attr.clone(),
+                fingerprint_short: xss_script.clone(),
+                cert_expires_at: xss_attr.clone(),
+                last_seen: xss_script.clone(),
+                tool_calls_24h: 0,
+            },
+        ],
+        .Some(ClientDetail {
+            id: combined.clone(),
+            name: combined.clone(),
+            role: xss_script.clone(),
+            groups: [combined.clone()],
+            status: xss_attr.clone(),
+            subject_dn: combined.clone(),
+            serial_hex: xss_script.clone(),
+            fingerprint_sha256: combined.clone(),
+            issued_at: xss_script.clone(),
+            expires_at: xss_attr.clone(),
+            last_seen: xss_script.clone(),
+            last_ip: xss_attr.clone(),
+            allowed_tools: [combined.clone()],
+            connect_snippet: combined.clone(),
+        }),
+    )
+    assert !clients.contains(xss_script)
+    assert !clients.contains("onerror=\"alert(1)")
+    assert clients.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+
+    let upstreams = render_upstreams(
+        bad_ctx.clone(),
+        [
+            UpstreamRow {
+                name: combined.clone(),
+                description: combined.clone(),
+                transport: xss_attr.clone(),
+                command: combined.clone(),
+                status: xss_attr.clone(),
+                timeout_s: 10,
+                last_inspected: xss_script.clone(),
+                tools: [
+                    UpstreamToolRow { name: combined.clone(), description: combined.clone(), allowed: true },
+                ],
+            },
+        ],
+        BuiltinModuleSummary {
+            tools: [
+                UpstreamToolRow { name: combined.clone(), description: combined.clone(), allowed: false },
+            ],
+        },
+    )
+    assert !upstreams.contains(xss_script)
+    assert !upstreams.contains("onerror=\"alert(1)")
+
+    let iam = render_iam(
+        bad_ctx.clone(),
+        [
+            IamRoleRow {
+                name: combined.clone(),
+                description: combined.clone(),
+                member_count: 1,
+                groups: [combined.clone()],
+                tool_patterns: [combined.clone()],
+                rate_limit_rpm: 10,
+            },
+        ],
+        [
+            IamMatrixRow {
+                principal: combined.clone(),
+                principal_kind: xss_attr.clone(),
+                tool_name: combined.clone(),
+                upstream: combined.clone(),
+                decision: xss_attr.clone(),
+                reason: combined.clone(),
+            },
+        ],
+    )
+    assert !iam.contains(xss_script)
+    assert !iam.contains("onerror=\"alert(1)")
+
+    let auth = render_auth_providers(
+        bad_ctx.clone(),
+        AuthProviderData {
+            active_mode: combined.clone(),
+            ca_subject: combined.clone(),
+            ca_fingerprint_sha256: combined.clone(),
+            ca_not_before: xss_script.clone(),
+            ca_not_after: xss_attr.clone(),
+            issued_certs_count: 1,
+            revoked_certs_count: 0,
+            crl_updated_at: xss_script.clone(),
+            ca_pem_url: "javascript:alert(1)",
+            crl_pem_url: "https://evil.example/crl.pem",
+            oidc_status: combined.clone(),
+        },
+    )
+    assert !auth.contains(xss_script)
+    assert !auth.contains("onerror=\"alert(1)")
+    assert !auth.contains("javascript:alert(1)")
+    assert !auth.contains("https://evil.example")
+    assert auth.contains("href=\"/api/v1/auth/ca.pem\"")
+    assert auth.contains("href=\"/api/v1/auth/crl.pem\"")
+
+    let audit = render_audit(
+        bad_ctx,
+        [
+            AuditRow {
+                id: combined.clone(),
+                timestamp: xss_script.clone(),
+                client_name: combined.clone(),
+                client_id: xss_attr.clone(),
+                tool_name: combined.clone(),
+                upstream: xss_attr.clone(),
+                decision: xss_attr.clone(),
+                duration_ms: 9,
+                summary: combined.clone(),
+                redacted_payload: combined.clone(),
+            },
+        ],
+    )
+    assert !audit.contains(xss_script)
+    assert !audit.contains("onerror=\"alert(1)")
+}
+
+test "embedded CSS and JS enforce zero external CDN links, zero eval, zero auto-polling, and SSE cleanup" {
+    // Zero external URLs anywhere in embedded assets
+    assert !STYLE_CSS.contains("http://")
+    assert !STYLE_CSS.contains("https://")
+    assert !STYLE_CSS.contains("@import")
+    assert !APP_JS.contains("http://")
+    assert !APP_JS.contains("https://")
+
+    // Style G + light/dark tokens present
+    assert STYLE_CSS.contains("width: 56px")
+    assert STYLE_CSS.contains("#FFFFFF")
+    assert STYLE_CSS.contains("#FAFAFA")
+    assert STYLE_CSS.contains("#09090B")
+    assert STYLE_CSS.contains("#0B0E14")
+    assert STYLE_CSS.contains("#0D1117")
+    assert STYLE_CSS.contains("#2DD4BF")
+    assert STYLE_CSS.contains("data-theme=\"dark\"")
+
+    // Strict CSP & anti-polling invariants in JS
+    assert !APP_JS.contains("eval(")
+    assert !APP_JS.contains("new Function")
+    assert !APP_JS.contains("setInterval(")
+    assert !APP_JS.contains(".innerHTML")
+
+    // Keyboard-first, CSRF, theme toggle, IAM evaluate, and SSE auto-close present
+    assert APP_JS.contains("X-CSRF-Token")
+    assert APP_JS.contains("/api/v1/iam/evaluate")
+    assert APP_JS.contains("/api/v1/audit/stream")
+    assert APP_JS.contains("EventSource")
+    assert APP_JS.contains("visibilitychange")
+    assert APP_JS.contains("pagehide")
+    assert APP_JS.contains("localStorage")
+    assert APP_JS.contains("data-theme")
+}
+
+test "proof: randomized adversarial markup payloads never emit unescaped script tags or inline handlers" {
+    let chunks: [str] = [
+        "<script>",
+        "</script>",
+        "\" onclick=\"alert(1)",
+        "' onerror='x'",
+        "<img src=x onerror=alert(1)>",
+        "javascript:alert(1)",
+        "&\"'<>",
+    ]
+    verify.property(seed: 42, trials: 64) { mut t =>
+        let i = t.pick(chunks.len())
+        let j = t.pick(chunks.len())
+        let payload = chunks[i].clone()
+        payload.push(chunks[j])
+
+        let doc = render_clients(
+            PageContext {
+                active_tab: .Clients,
+                admin_user: payload.clone(),
+                csrf_token: payload.clone(),
+                version: "0.2.0",
+                auth_mode: payload.clone(),
+                gateway_healthy: true,
+            },
+            [
+                ClientRow {
+                    id: payload.clone(),
+                    name: payload.clone(),
+                    role: payload.clone(),
+                    status: payload.clone(),
+                    fingerprint_short: payload.clone(),
+                    cert_expires_at: payload.clone(),
+                    last_seen: payload.clone(),
+                    tool_calls_24h: 1,
+                },
+            ],
+            .None,
+        )
+        !doc.contains("<script>")
+            && !doc.contains("<img ")
+            && !doc.contains("\" onclick=")
+            && !doc.contains("' onerror=")
+            && !doc.contains("href=\"javascript:")
+    }
+}

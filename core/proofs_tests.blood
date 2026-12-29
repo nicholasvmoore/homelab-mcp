@@ -405,3 +405,253 @@ test "proof: aggregator fails closed on upstream JSON-RPC error and ProbeError" 
         assert result_text(r).contains("timeout")
     }
 }
+
+test "proof: sanitize_output redacts URL-encoded and special-char token suffixes" (seed: u64, mut random: std.Tape) {
+    let s1 = sanitize_output("url=https://example.internal/cb?token=abc%2Fsecret123&ok=1", 512)
+    assert s1.redacted
+    assert !s1.text.contains("abc")
+    assert !s1.text.contains("%2F")
+    assert !s1.text.contains("secret123")
+    assert s1.text.contains("&ok=1")
+
+    let specials: [str] = ["%2F", "%3D", "~", "$", "#"]
+    let sp = specials[random.pick(specials.len())]
+    let num = 1000 + random.pick(9000)
+    let raw = "req token=head${sp}tail_${num} done"
+    let out = sanitize_output(raw, 256)
+    assert out.redacted
+    assert !out.text.contains("head")
+    assert !out.text.contains("tail_${num}")
+    assert out.text.contains(" done")
+}
+
+test "proof: sanitize_output redacts multiline and multi-level escaped JSON secrets" {
+    let multiline = "{\n  \"token\"\n  :\r\n  \"multi_line_secret_1\",\n  \"password\"\t:\n\t\"multi_pw_2\"\n}"
+    let m = sanitize_output(multiline, 512)
+    assert m.redacted
+    assert !m.text.contains("multi_line_secret_1")
+    assert !m.text.contains("multi_pw_2")
+
+    let dbl_esc = "{\\\\\\\"token\\\\\\\":\\\\\\\"double_escaped_secret_1\\\\\\\",\\\\\\\"password\\\\\\\":\\\\\\\"double_pw_2\\\\\\\"}"
+    let d = sanitize_output(dbl_esc, 512)
+    assert d.redacted
+    assert !d.text.contains("double_escaped_secret_1")
+    assert !d.text.contains("double_pw_2")
+
+    let inner_esc_quote = "{\\\"token\\\":\\\"part1\\\\\\\"part2_leaked\\\"}"
+    let iq = sanitize_output(inner_esc_quote, 512)
+    assert iq.redacted
+    assert !iq.text.contains("part1")
+    assert !iq.text.contains("part2_leaked")
+
+    let two_bs = "{\\\"api_key\\\":\\\"esc1_val\\\"} {\\\\\"client_secret\\\\\":\\\\\"esc2_val\\\\\"}"
+    let tb = sanitize_output(two_bs, 512)
+    assert tb.redacted
+    assert !tb.text.contains("esc1_val")
+    assert !tb.text.contains("esc2_val")
+}
+
+test "proof: sanitize_output redacts PEM private key blocks including truncated ones" {
+    let b_tag = "-----BEGIN "
+    let e_tag = "-----END "
+    let pk = "PRIVATE KEY-----"
+
+    let full_pem = "prefix\n${b_tag}RSA ${pk}\nMIIEpAIBAAKCAQEAsecretbody12345\n${e_tag}RSA ${pk}\nsuffix"
+    let r1 = sanitize_output(full_pem, 512)
+    assert r1.redacted
+    assert !r1.text.contains("secretbody12345")
+    assert r1.text.contains("prefix")
+    assert r1.text.contains("suffix")
+    assert r1.text.contains("[REDACTED]")
+
+    let trunc_pem = "prefix\n${b_tag}OPENSSH ${pk}\nb3BlbnNzaC1rZXktdjE_trunc_secret"
+    let r2 = sanitize_output(trunc_pem, 512)
+    assert r2.redacted
+    assert !r2.text.contains("trunc_secret")
+    assert r2.text.contains("[REDACTED]")
+
+    let json_pem = "{\"k\":\"${b_tag}${pk}\\nMIIE_json_key_body\\n${e_tag}${pk}\"}"
+    let r3 = sanitize_output(json_pem, 512)
+    assert r3.redacted
+    assert !r3.text.contains("MIIE_json_key_body")
+    assert r3.text.contains("[REDACTED]")
+
+    let pub_cert = "${b_tag}CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0\n${e_tag}CERTIFICATE-----"
+    let r4 = sanitize_output(pub_cert, 512)
+    assert !r4.redacted
+    assert r4.text.contains("MIIBIjANBgkqhkiG9w0")
+}
+
+test "proof: sanitize_output redacts raw JWTs deterministically and across random payloads" (seed: u64, mut random: std.Tape) {
+    let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    let r1 = sanitize_output("session=$jwt ok", 512)
+    assert r1.redacted
+    assert !r1.text.contains("eyJhbGciOi")
+    assert !r1.text.contains("SflKxwRJSMeKKF2")
+    assert r1.text.contains("[REDACTED]")
+    assert r1.text.contains(" ok")
+
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let b = std.bytes.Bytes.new()
+    b.push_str("opaque=")
+    b.push_str("eyJ")
+    for _ in 0..(8 + random.pick(12)) {
+        b.push_byte(alpha.byte(random.pick(alpha.len())))
+    }
+    b.push_byte('.')
+    let payload_mark = std.bytes.Bytes.new()
+    for _ in 0..(8 + random.pick(12)) {
+        let ch = alpha.byte(random.pick(alpha.len()))
+        b.push_byte(ch)
+        payload_mark.push_byte(ch)
+    }
+    b.push_byte('.')
+    for _ in 0..(8 + random.pick(12)) {
+        b.push_byte(alpha.byte(random.pick(alpha.len())))
+    }
+    b.push_str(" tail")
+    let raw = b.to_str() ?? ""
+    let marker = payload_mark.to_str() ?? ""
+    let out = sanitize_output(raw, 512)
+    assert out.redacted
+    assert !out.text.contains(marker)
+    assert out.text.contains(" tail")
+}
+
+test "proof: sanitize_output redacts tab-separated auth schemes and expanded secret keys" {
+    let tab_auth = sanitize_output("auth Bearer\ttab_bearer_secret and Basic\tdXNlcjpwYXNz ok", 512)
+    assert tab_auth.redacted
+    assert !tab_auth.text.contains("tab_bearer_secret")
+    assert !tab_auth.text.contains("dXNlcjpwYXNz")
+
+    let kv = sanitize_output(
+        "password=pw_val1 client_secret=cs_val2 api_key=ak_val3 id_token=id_val4 authorization=au_val5 cookie=ck_val6 x-csrf-token=xs_val7",
+        1024,
+    )
+    assert kv.redacted
+    assert !kv.text.contains("pw_val1")
+    assert !kv.text.contains("cs_val2")
+    assert !kv.text.contains("ak_val3")
+    assert !kv.text.contains("id_val4")
+    assert !kv.text.contains("au_val5")
+    assert !kv.text.contains("ck_val6")
+    assert !kv.text.contains("xs_val7")
+
+    let hdrs = sanitize_output(
+        "Authorization: Custom hdr_auth_9\r\nCookie: sid=hdr_cookie_9; theme=dark\r\nX-CSRF-Token: hdr_csrf_9\r\nHost: example.internal",
+        1024,
+    )
+    assert hdrs.redacted
+    assert !hdrs.text.contains("hdr_auth_9")
+    assert !hdrs.text.contains("hdr_cookie_9")
+    assert !hdrs.text.contains("hdr_csrf_9")
+    assert hdrs.text.contains("Host: example.internal")
+
+    let js = sanitize_output(
+        "{\"PASSWORD\":\"jpw1\",\"Client_Secret\":\"jcs2\",\"API_KEY\":\"jak3\",\"id_token\":\"jid4\",\"Authorization\":\"jau5\",\"Cookie\":\"jck6\",\"X-CSRF-Token\":\"jxs7\"}",
+        1024,
+    )
+    assert js.redacted
+    assert !js.text.contains("jpw1")
+    assert !js.text.contains("jcs2")
+    assert !js.text.contains("jak3")
+    assert !js.text.contains("jid4")
+    assert !js.text.contains("jau5")
+    assert !js.text.contains("jck6")
+    assert !js.text.contains("jxs7")
+}
+
+test "proof: sanitize_output bounds oversize input before redaction and clamps output" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("token=early_secret_99 ")
+    for _ in 0..8000 {
+        b.push_str("0123456789abcdef")
+    }
+    let giant = b.to_str() ?? ""
+    let out = sanitize_output(giant, 128)
+    assert out.redacted
+    assert out.truncated
+    assert out.text.len() <= 128
+    assert !out.text.contains("early_secret_99")
+    assert out.text.contains("[REDACTED]")
+}
+
+test "proof: validate_ip_literal accepts valid IPv4/IPv6 and rejects non-IPs" (seed: u64, mut random: std.Tape) {
+    // Valid IPv4 (RFC 5737 + well-known public)
+    assert (try validate_ip_literal("192.0.2.1")).is_ok()
+    assert (try validate_ip_literal("198.51.100.42")).is_ok()
+    assert (try validate_ip_literal("203.0.113.255")).is_ok()
+    assert (try validate_ip_literal("0.0.0.0")).is_ok()
+    assert (try validate_ip_literal("255.255.255.255")).is_ok()
+    assert (try validate_ip_literal("9.9.9.9")).is_ok()
+
+    // Valid IPv6 (RFC 3849 documentation prefix + loopback/unspecified/IPv4-mapped)
+    assert (try validate_ip_literal("::1")).is_ok()
+    assert (try validate_ip_literal("::")).is_ok()
+    assert (try validate_ip_literal("2001:db8::1")).is_ok()
+    assert (try validate_ip_literal("2001:0db8:0000:0000:0000:0000:0000:0001")).is_ok()
+    assert (try validate_ip_literal("fe80::1")).is_ok()
+    assert (try validate_ip_literal("::ffff:192.0.2.1")).is_ok()
+
+    // Rejected non-IPs and malformed literals
+    assert (try validate_ip_literal("")).is_err()
+    assert (try validate_ip_literal("deadbeef")).is_err()
+    assert (try validate_ip_literal("999.999.999.999")).is_err()
+    assert (try validate_ip_literal("999.1.1.1")).is_err()
+    assert (try validate_ip_literal("256.0.0.1")).is_err()
+    assert (try validate_ip_literal("1.2.3")).is_err()
+    assert (try validate_ip_literal("1.2.3.4.5")).is_err()
+    assert (try validate_ip_literal("1.2.3.")).is_err()
+    assert (try validate_ip_literal(".1.2.3")).is_err()
+    assert (try validate_ip_literal("01.2.3.4")).is_err()
+    assert (try validate_ip_literal(":::1")).is_err()
+    assert (try validate_ip_literal("2001::db8::1")).is_err()
+    assert (try validate_ip_literal("1:2:3:4::5:6:7:8")).is_err()
+    assert (try validate_ip_literal("2001:db8:1")).is_err()
+    assert (try validate_ip_literal("2001:db800::1")).is_err()
+    assert (try validate_ip_literal(":1:2:3:4:5:6:7")).is_err()
+    assert (try validate_ip_literal("1:2:3:4:5:6:7:")).is_err()
+    assert (try validate_ip_literal("::ffff:999.0.2.1")).is_err()
+    assert (try validate_ip_literal("[::1]")).is_err()
+
+    // Randomized property check: valid RFC 5737 IPv4 accepted, out-of-range octet rejected, hex word rejected
+    let last_ok = random.pick(256)
+    assert (try validate_ip_literal("192.0.2.${last_ok}")).is_ok()
+
+    let bad_octet = 256 + random.pick(744)
+    assert (try validate_ip_literal("${bad_octet}.0.2.1")).is_err()
+
+    let hex_chars = "0123456789abcdef"
+    let hb = std.bytes.Bytes.new()
+    for _ in 0..(4 + random.pick(12)) {
+        hb.push_byte(hex_chars.byte(random.pick(hex_chars.len())))
+    }
+    let hex_word = hb.to_str() ?? "deadbeef"
+    assert (try validate_ip_literal(hex_word)).is_err()
+}
+
+test "proof: aggregator returns uniform error without leaking upstream existence" {
+    let cfg = ObsConfig {
+        upstreams: [
+            UpstreamConfig {
+                name: "forgejo",
+                command: "/usr/local/bin/forgejo-mcp-rs",
+                allowed_tools: ["list_prs"],
+                timeout_s: 20,
+            },
+        ],
+    }
+    provide { ProbeRunner.FakeHealthy, UpstreamRunner.FakeHealthy } {
+        let r_unlisted_tool = dispatch_raw(cfg, "forgejo__delete_repo", r#"{}"#)
+        let r_unknown_up = dispatch_raw(cfg, "hidden__delete_repo", r#"{}"#)
+        let r_bad_name = dispatch_raw(cfg, "no_separator_tool", r#"{}"#)
+
+        assert r_unlisted_tool.status == .Error
+        assert r_unknown_up.status == .Error
+        assert r_bad_name.status == .Error
+
+        assert result_text(r_unlisted_tool) == "tool not available: forgejo__delete_repo"
+        assert result_text(r_unknown_up) == "tool not available: hidden__delete_repo"
+        assert result_text(r_bad_name) == "tool not available: no_separator_tool"
+    }
+}

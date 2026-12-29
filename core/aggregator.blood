@@ -159,13 +159,13 @@ priv fn mcp_response_error_text(line: str) -> Option<str> {
 
 pub fn handle_upstream_call(cfg: ObsConfig, full_name: str, args_json: str) -> mcp.Tool.Result needs { UpstreamRunner } {
     let .Some((upstream_name, tool_name)) = split_upstream_tool(full_name) else {
-        return mcp.Tool.Result.error("unknown tool: $full_name")
+        return mcp.Tool.Result.error("tool not available: $full_name")
     }
     let .Some(u) = find_upstream(cfg, upstream_name) else {
-        return mcp.Tool.Result.error("unknown upstream: $upstream_name")
+        return mcp.Tool.Result.error("tool not available: $full_name")
     }
     if !is_upstream_tool_allowed(u, tool_name) {
-        return mcp.Tool.Result.error("tool not allowlisted on upstream $upstream_name: $tool_name")
+        return mcp.Tool.Result.error("tool not available: $full_name")
     }
     let valid_args = match try validate_upstream_args(args_json) {
         .Ok(a) => move a

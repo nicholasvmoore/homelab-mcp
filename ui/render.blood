@@ -1,0 +1,1006 @@
+namespace homelab_obs_ui
+
+priv fn safe_local_url(raw: str, fallback: str) -> html.Url {
+    match try html.Url.parse_local(raw) {
+        .Ok(u) => u
+        .Err(_) => match try html.Url.parse_local(fallback) {
+            .Ok(fb) => fb
+            .Err(_) => html.Url.raw_trusted("/")
+        }
+    }
+}
+
+priv fn client_select_url(id: str) -> html.Url {
+    let base = match try html.Url.parse_local("/clients") {
+        .Ok(u) => u
+        .Err(_) => html.Url.raw_trusted("/clients")
+    }
+    base.with_query([("selected", id.clone())])
+}
+
+priv fn status_badge_class(status: str) -> str {
+    if status == "active" || status == "healthy" || status == "allow" || status == "ok" {
+        "badge badge-ok"
+    } else if status == "expiring" || status == "degraded" || status == "warn" || status == "warning" {
+        "badge badge-warn"
+    } else if status == "revoked" || status == "offline" || status == "deny" || status == "denied" || status == "error" {
+        "badge badge-danger"
+    } else {
+        "badge"
+    }
+}
+
+priv fn filter_value_for(status: str) -> str {
+    if status == "active" {
+        "active"
+    } else if status == "expiring" {
+        "expiring"
+    } else if status == "revoked" {
+        "revoked"
+    } else if status == "allow" {
+        "allow"
+    } else if status == "deny" {
+        "deny"
+    } else if status == "error" {
+        "error"
+    } else {
+        "other"
+    }
+}
+
+priv fn tab_label(tab: NavTab) -> str {
+    match tab {
+        .Overview => "Overview"
+        .Clients => "Clients"
+        .Upstreams => "Upstreams"
+        .Iam => "IAM"
+        .Auth => "Auth"
+        .Audit => "Audit"
+    }
+}
+
+priv fn tab_class(active: NavTab, current: NavTab) -> str {
+    if active == current { "rail-link is-active" } else { "rail-link" }
+}
+
+priv fn aria_current_for(active: NavTab, current: NavTab) -> str {
+    if active == current { "page" } else { "false" }
+}
+
+priv fn icon_brand() -> html.Html {
+    html"""
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 17.5h7M17.5 14v7"/></svg>
+    """
+}
+
+priv fn icon_overview() -> html.Html {
+    html"""
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="5" rx="1"/><rect x="13" y="10" width="8" height="11" rx="1"/><rect x="3" y="13" width="8" height="8" rx="1"/></svg>
+    """
+}
+
+priv fn icon_clients() -> html.Html {
+    html"""
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="12" r="2.2"/><path d="M14 10h4M14 14h3"/></svg>
+    """
+}
+
+priv fn icon_upstreams() -> html.Html {
+    html"""
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8 7.5L11 15.8M16 7.5L13 15.8"/></svg>
+    """
+}
+
+priv fn icon_iam() -> html.Html {
+    html"""
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3l8 3v6c0 5-3.4 8.2-8 9-4.6-.8-8-4-8-9V6l8-3z"/><path d="M9 12l2 2 4-4"/></svg>
+    """
+}
+
+priv fn icon_auth() -> html.Html {
+    html"""
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="8" cy="14" r="3.5"/><path d="M11 11.5L20 3M17 6l2.5 2.5M14.5 8.5L17 11"/></svg>
+    """
+}
+
+priv fn icon_audit() -> html.Html {
+    html"""
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M5 6h14M5 12h14M5 18h9"/></svg>
+    """
+}
+
+priv fn icon_search() -> html.Html {
+    html"""
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
+    """
+}
+
+priv fn icon_theme() -> html.Html {
+    html"""
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2.5M12 19.5V22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M2 12h2.5M19.5 12H22M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/></svg>
+    """
+}
+
+priv fn render_cmdk_modal() -> html.Html {
+    html"""
+    <div id="cmdk-backdrop" class="cmdk-backdrop" aria-hidden="true" role="dialog" aria-modal="true" aria-label="Quick command palette">
+      <div class="cmdk-modal">
+        <div class="cmdk-input-wrap">
+          ${icon_search()}
+          <input id="cmdk-input" class="cmdk-input" type="search" placeholder="Jump to view, client, upstream, or action..." autocomplete="off" aria-label="Quick search">
+          <span class="kbd">Esc</span>
+        </div>
+        <ul id="cmdk-list" class="cmdk-list" role="listbox"></ul>
+        <div class="cmdk-foot">
+          <span>Navigate with Up/Down + Enter</span>
+          <span>Shortcuts: [1]-[6] views</span>
+        </div>
+      </div>
+    </div>
+    """
+}
+
+priv fn render_shell(
+    ctx: PageContext,
+    page_title: str,
+    has_drawer: bool,
+    body_html: html.Html,
+    drawer_html: html.Html,
+    extra_modal: html.Html,
+) -> str {
+    let canvas_class = if has_drawer { "canvas has-drawer" } else { "canvas" }
+    let health_class = if ctx.gateway_healthy { "health-dot is-healthy" } else { "health-dot is-degraded" }
+    let health_label = if ctx.gateway_healthy { "Gateway healthy" } else { "Gateway degraded" }
+    let active_label = tab_label(ctx.active_tab)
+
+    let doc = html"""
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <meta name="csrf-token" content="${ctx.csrf_token}">
+      <title>${page_title} — homelab-obs-mcp</title>
+      <link rel="stylesheet" href="/static/style.css">
+      <script src="/static/app.js" defer></script>
+    </head>
+    <body>
+      <div class="app-shell">
+        <aside class="rail" aria-label="Primary navigation">
+          <a class="rail-brand" href="/" title="homelab-obs-mcp" aria-label="homelab-obs-mcp home">
+            ${icon_brand()}
+          </a>
+          <nav class="rail-nav" aria-label="Views">
+            <a class="${tab_class(ctx.active_tab, .Overview)}" href="/" aria-label="Overview [1]" aria-current="${aria_current_for(ctx.active_tab, .Overview)}" title="Overview [1]">${icon_overview()}</a>
+            <a class="${tab_class(ctx.active_tab, .Clients)}" href="/clients" aria-label="Clients [2]" aria-current="${aria_current_for(ctx.active_tab, .Clients)}" title="Clients [2]">${icon_clients()}</a>
+            <a class="${tab_class(ctx.active_tab, .Upstreams)}" href="/upstreams" aria-label="Upstreams [3]" aria-current="${aria_current_for(ctx.active_tab, .Upstreams)}" title="Upstreams [3]">${icon_upstreams()}</a>
+            <a class="${tab_class(ctx.active_tab, .Iam)}" href="/iam" aria-label="IAM [4]" aria-current="${aria_current_for(ctx.active_tab, .Iam)}" title="IAM [4]">${icon_iam()}</a>
+            <a class="${tab_class(ctx.active_tab, .Auth)}" href="/auth" aria-label="Auth Providers [5]" aria-current="${aria_current_for(ctx.active_tab, .Auth)}" title="Auth Providers [5]">${icon_auth()}</a>
+            <a class="${tab_class(ctx.active_tab, .Audit)}" href="/audit" aria-label="Audit Log [6]" aria-current="${aria_current_for(ctx.active_tab, .Audit)}" title="Audit Log [6]">${icon_audit()}</a>
+          </nav>
+          <div class="rail-spacer"></div>
+          <div class="rail-footer">
+            <button type="button" class="rail-btn" data-action="open-cmdk" aria-label="Quick search (Cmd+K)" title="Quick search (Cmd+K)">${icon_search()}</button>
+            <button type="button" class="rail-btn" data-action="toggle-theme" aria-label="Toggle color theme" aria-pressed="false" title="Toggle Swiss Daylight / Obsidian Slate">${icon_theme()}</button>
+            <div class="health-indicator" title="${health_label}" aria-label="${health_label}">
+              <span class="${health_class}"></span>
+            </div>
+          </div>
+        </aside>
+
+        <div class="${canvas_class}">
+          <header class="topbar">
+            <div class="topbar-meta">
+              <span class="mono">homelab-obs-mcp</span>
+              <span class="topbar-sep">/</span>
+              <span>${active_label}</span>
+              <span class="topbar-sep">·</span>
+              <span class="badge">${ctx.auth_mode}</span>
+              <span class="topbar-sep">·</span>
+              <span class="mono">v${ctx.version}</span>
+            </div>
+            <div class="topbar-actions">
+              <button type="button" class="cmdk-trigger" data-action="open-cmdk">
+                ${icon_search()}
+                <span>Quick search</span>
+                <span class="kbd">⌘K</span>
+              </button>
+              <span class="topbar-meta mono">${ctx.admin_user}</span>
+              <form method="post" action="/logout">
+                <input type="hidden" name="csrf_token" value="${ctx.csrf_token}">
+                <button type="submit" class="btn btn-sm">Sign out</button>
+              </form>
+            </div>
+          </header>
+
+          <main class="main" id="main-content">
+            <div id="ui-status-banner" class="status-banner is-hidden" role="status" aria-live="polite"></div>
+            ${body_html}
+          </main>
+        </div>
+
+        ${drawer_html}
+        ${extra_modal}
+        ${render_cmdk_modal()}
+      </div>
+    </body>
+    </html>
+    """
+    doc.into_str()
+}
+
+pub fn render_login(error: Option<str>) -> str {
+    let err_html = match error {
+        .Some(msg) => html"""
+        <div class="alert" role="alert">${msg}</div>
+        """
+        .None => html.Html.empty()
+    }
+    let doc = html"""
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <title>Sign in — homelab-obs-mcp</title>
+      <link rel="stylesheet" href="/static/style.css">
+      <script src="/static/app.js" defer></script>
+    </head>
+    <body>
+      <main class="login-shell">
+        <section class="login-box" aria-labelledby="login-heading">
+          <div class="login-brand">
+            ${icon_brand()}
+            <span>homelab-obs-mcp</span>
+          </div>
+          <h1 id="login-heading" class="login-title">Management Console</h1>
+          <p class="login-sub">Authenticate with your local administrator credentials to manage mTLS clients, upstreams, and read-only IAM policies.</p>
+          ${err_html}
+          <form method="post" action="/login">
+            <div class="field">
+              <label class="field-label" for="login-username">Username</label>
+              <input id="login-username" class="input" type="text" name="username" autocomplete="username" required autofocus>
+            </div>
+            <div class="field">
+              <label class="field-label" for="login-password">Password</label>
+              <input id="login-password" class="input" type="password" name="password" autocomplete="current-password" required>
+            </div>
+            <button type="submit" class="btn btn-primary">Sign in</button>
+          </form>
+        </section>
+      </main>
+    </body>
+    </html>
+    """
+    doc.into_str()
+}
+
+pub fn render_overview(ctx: PageContext, data: OverviewData) -> str {
+    let events_html = if data.recent_events.is_empty() {
+        html"""
+        <p class="empty-state">No recent warnings or policy denials recorded.</p>
+        """
+    } else {
+        let rows = html.each(data.recent_events) { ev =>
+            html"""
+            <tr data-search-item="${ev.tool_name} (${ev.client_name})" data-search-meta="Event" data-search-href="/audit">
+              <td class="mono">${ev.timestamp}</td>
+              <td>${ev.client_name}</td>
+              <td class="mono">${ev.tool_name}</td>
+              <td>${ev.upstream}</td>
+              <td><span class="${status_badge_class(ev.decision)}"><span class="badge-dot"></span>${ev.decision}</span></td>
+              <td>${ev.summary}</td>
+            </tr>
+            """
+        }
+        html"""
+        <div class="table-wrap">
+          <table class="editorial-table">
+            <thead>
+              <tr>
+                <th>Timestamp</th>
+                <th>Client</th>
+                <th>Tool</th>
+                <th>Upstream</th>
+                <th>Decision</th>
+                <th>Summary</th>
+              </tr>
+            </thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+        """
+    }
+
+    let endpoint_note = if data.gateway_endpoint.is_empty() {
+        html"""
+        <span>Local read-only MCP gateway</span>
+        """
+    } else {
+        html"""
+        <span class="mono">${data.gateway_endpoint}</span>
+        """
+    }
+
+    let body = html"""
+    <header class="page-head">
+      <div>
+        <h1 class="page-title">Overview</h1>
+        <p class="page-subtitle">Gateway posture and recent policy activity · ${endpoint_note}</p>
+      </div>
+      <div class="page-actions">
+        <button type="button" class="btn" data-action="refresh-page">Refresh</button>
+        <a class="btn btn-primary" href="/clients">Manage clients</a>
+      </div>
+    </header>
+
+    <section class="metric-strip" aria-label="Gateway metrics">
+      <div class="metric">
+        <div class="metric-label">Active Clients</div>
+        <div class="metric-value">${data.active_clients}</div>
+        <div class="metric-note">${data.expiring_clients} expiring within 30d</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">Healthy Upstreams</div>
+        <div class="metric-value">${data.healthy_upstreams} / ${data.total_upstreams}</div>
+        <div class="metric-note">On-demand inspection only</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">Requests (24h)</div>
+        <div class="metric-value">${data.requests_24h}</div>
+        <div class="metric-note">${data.denied_24h} denied by IAM policy</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">CA Validity</div>
+        <div class="metric-value">${data.ca_expiry_days}d</div>
+        <div class="metric-note">Uptime: ${data.gateway_uptime}</div>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="recent-events-heading">
+      <div class="section-head">
+        <h2 id="recent-events-heading" class="section-title">Recent Warnings &amp; Denials</h2>
+        <a class="section-meta row-link" href="/audit">View full audit log</a>
+      </div>
+      ${events_html}
+    </section>
+    """
+
+    render_shell(ctx, "Overview", false, body, html.Html.empty(), html.Html.empty())
+}
+
+priv fn render_client_drawer(selected: Option<ClientDetail>) -> html.Html {
+    match selected {
+        .None => html"""
+        <aside id="client-drawer" class="drawer" aria-hidden="true" aria-label="Client details"></aside>
+        """
+        .Some(c) => {
+            let group_tags = if c.groups.is_empty() {
+                html"""
+                <span class="row-sub">None</span>
+                """
+            } else {
+                html.each(c.groups) { g =>
+                    html"""
+                    <span class="tag">${g}</span>
+                    """
+                }
+            }
+            let tool_tags = if c.allowed_tools.is_empty() {
+                html"""
+                <span class="row-sub">Inherited from role</span>
+                """
+            } else {
+                html.each(c.allowed_tools) { t =>
+                    html"""
+                    <span class="tag">${t}</span>
+                    """
+                }
+            }
+            let snippet = if c.connect_snippet.is_empty() {
+                "homelab-mcp-connect --client ${c.id}"
+            } else {
+                c.connect_snippet
+            }
+            html"""
+            <aside id="client-drawer" class="drawer is-open" aria-hidden="false" aria-label="Client details">
+              <div class="drawer-head">
+                <div>
+                  <h2 class="drawer-title">${c.name}</h2>
+                  <p class="drawer-sub mono">${c.id}</p>
+                </div>
+                <button type="button" class="btn btn-sm" data-drawer-close="true" aria-label="Close detail drawer">Close</button>
+              </div>
+
+              <div class="drawer-body">
+                <div class="kv-list">
+                  <div class="kv-row"><span class="kv-key">Status</span><span class="kv-val"><span class="${status_badge_class(c.status)}"><span class="badge-dot"></span>${c.status}</span></span></div>
+                  <div class="kv-row"><span class="kv-key">Role</span><span class="kv-val mono">${c.role}</span></div>
+                  <div class="kv-row"><span class="kv-key">Groups</span><span class="kv-val tag-list">${group_tags}</span></div>
+                  <div class="kv-row"><span class="kv-key">Subject DN</span><span class="kv-val mono">${c.subject_dn}</span></div>
+                  <div class="kv-row"><span class="kv-key">Serial</span><span class="kv-val mono">${c.serial_hex}</span></div>
+                  <div class="kv-row">
+                    <span class="kv-key">SHA-256</span>
+                    <span class="kv-val mono">
+                      <span id="client-fingerprint">${c.fingerprint_sha256}</span>
+                      <button type="button" class="btn btn-sm" data-copy-target="client-fingerprint">Copy</button>
+                    </span>
+                  </div>
+                  <div class="kv-row"><span class="kv-key">Issued</span><span class="kv-val mono">${c.issued_at}</span></div>
+                  <div class="kv-row"><span class="kv-key">Expires</span><span class="kv-val mono">${c.expires_at}</span></div>
+                  <div class="kv-row"><span class="kv-key">Last seen</span><span class="kv-val mono">${c.last_seen}</span></div>
+                  <div class="kv-row"><span class="kv-key">Last IP</span><span class="kv-val mono">${c.last_ip}</span></div>
+                </div>
+
+                <div class="code-box">
+                  <div class="code-box-head">
+                    <span>homelab-mcp-connect snippet</span>
+                    <button type="button" class="copy-btn" data-copy-target="client-connect-snippet">Copy</button>
+                  </div>
+                  <pre id="client-connect-snippet">${snippet}</pre>
+                </div>
+
+                <div class="section">
+                  <div class="section-head">
+                    <h3 class="section-title">Effective Allowed Tools</h3>
+                  </div>
+                  <div class="tag-list">${tool_tags}</div>
+                </div>
+              </div>
+
+              <div class="drawer-footer">
+                <button type="button" class="btn" data-action="rotate-client" data-client-id="${c.id}" data-confirm="Rotate mTLS certificate for this client?">Rotate certificate</button>
+                <button type="button" class="btn btn-danger" data-action="revoke-client" data-client-id="${c.id}" data-confirm="Revoke this client certificate immediately?">Revoke</button>
+              </div>
+            </aside>
+            """
+        }
+    }
+}
+
+priv fn render_register_client_modal(csrf_token: str) -> html.Html {
+    html"""
+    <div id="modal-register-client" class="modal-backdrop" aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="register-client-title">
+      <div class="modal">
+        <div class="modal-head">
+          <h2 id="register-client-title" class="modal-title">Register mTLS Client / Sign CSR</h2>
+          <button type="button" class="btn btn-sm" data-modal-close="true">Close</button>
+        </div>
+        <form method="post" action="/api/v1/clients" data-ajax-form="true">
+          <input type="hidden" name="csrf_token" value="${csrf_token}">
+          <div class="modal-body">
+            <div class="field">
+              <label class="field-label" for="client-name-input">Client Name</label>
+              <input id="client-name-input" class="input" type="text" name="name" placeholder="workstation-agent" required>
+            </div>
+            <div class="field">
+              <label class="field-label" for="client-role-input">IAM Role</label>
+              <input id="client-role-input" class="input" type="text" name="role" placeholder="readonly-operator" required>
+            </div>
+            <div class="field">
+              <label class="field-label" for="client-csr-input">Certificate Signing Request (PEM)</label>
+              <textarea id="client-csr-input" class="textarea" name="csr_pem" placeholder="-----BEGIN CERTIFICATE REQUEST-----" required></textarea>
+            </div>
+          </div>
+          <div class="modal-foot">
+            <button type="button" class="btn" data-modal-close="true">Cancel</button>
+            <button type="submit" class="btn btn-primary">Issue Certificate</button>
+          </div>
+        </form>
+      </div>
+    </div>
+    """
+}
+
+pub fn render_clients(ctx: PageContext, rows: Vec<ClientRow>, selected: Option<ClientDetail>) -> str {
+    let selected_id = match selected {
+        .Some(c) => c.id.clone()
+        .None => ""
+    }
+    let has_drawer = selected.is_some()
+    let total_count: u64 = rows.len()
+
+    let table_html = if rows.is_empty() {
+        html"""
+        <p class="empty-state">No mTLS clients registered yet. Use Register Client to sign a CSR.</p>
+        """
+    } else {
+        let trs = html.each(rows) { r =>
+            let row_class = if !selected_id.is_empty() && r.id == selected_id { "is-selected" } else { "" }
+            let href = client_select_url(r.id)
+            html"""
+            <tr class="${row_class}" data-filter-row="clients" data-filter-value="${filter_value_for(r.status)}" data-search-item="${r.name}" data-search-meta="Client · ${r.role}" data-search-href="${href}">
+              <td>
+                <a class="row-link" href="${href}">${r.name}</a>
+                <span class="row-sub mono">${r.id}</span>
+              </td>
+              <td class="mono">${r.role}</td>
+              <td><span class="${status_badge_class(r.status)}"><span class="badge-dot"></span>${r.status}</span></td>
+              <td class="mono">${r.fingerprint_short}</td>
+              <td class="mono">${r.cert_expires_at}</td>
+              <td class="mono">${r.last_seen}</td>
+              <td class="mono">${r.tool_calls_24h}</td>
+            </tr>
+            """
+        }
+        html"""
+        <div class="table-wrap">
+          <table class="editorial-table">
+            <thead>
+              <tr>
+                <th>Client</th>
+                <th>Role</th>
+                <th>Status</th>
+                <th>Fingerprint</th>
+                <th>Expires</th>
+                <th>Last Seen</th>
+                <th>Calls (24h)</th>
+              </tr>
+            </thead>
+            <tbody>${trs}</tbody>
+          </table>
+        </div>
+        """
+    }
+
+    let body = html"""
+    <header class="page-head">
+      <div>
+        <h1 class="page-title">Clients<sup class="page-count">${total_count}</sup></h1>
+        <p class="page-subtitle">mTLS X.509 client identities authorized to invoke read-only MCP tools.</p>
+      </div>
+      <div class="page-actions">
+        <button type="button" class="btn" data-action="refresh-page">Refresh</button>
+        <button type="button" class="btn btn-primary" data-modal-open="modal-register-client">Register Client</button>
+      </div>
+    </header>
+
+    <div class="filter-tabs" role="tablist" aria-label="Filter clients by status">
+      <button type="button" class="filter-tab is-active" role="tab" aria-selected="true" data-filter-group="clients" data-filter-tab="all">All</button>
+      <button type="button" class="filter-tab" role="tab" aria-selected="false" data-filter-group="clients" data-filter-tab="active">Active</button>
+      <button type="button" class="filter-tab" role="tab" aria-selected="false" data-filter-group="clients" data-filter-tab="expiring">Expiring</button>
+      <button type="button" class="filter-tab" role="tab" aria-selected="false" data-filter-group="clients" data-filter-tab="revoked">Revoked</button>
+    </div>
+
+    ${table_html}
+    """
+
+    render_shell(
+        ctx,
+        "Clients",
+        has_drawer,
+        body,
+        render_client_drawer(selected),
+        render_register_client_modal(ctx.csrf_token),
+    )
+}
+
+priv fn render_tool_toggle(upstream_name: str, t: UpstreamToolRow) -> html.Html {
+    let pressed = if t.allowed { "true" } else { "false" }
+    let label = if t.allowed { "Allowed" } else { "Blocked" }
+    html"""
+    <div class="tool-row">
+      <div>
+        <span class="mono">${t.name}</span>
+        <span class="row-sub">${t.description}</span>
+      </div>
+      <button type="button" class="btn btn-sm btn-toggle" data-action="toggle-tool" data-upstream="${upstream_name}" data-tool="${t.name}" aria-pressed="${pressed}">${label}</button>
+    </div>
+    """
+}
+
+pub fn render_upstreams(ctx: PageContext, upstreams: Vec<UpstreamRow>, modules: BuiltinModuleSummary) -> str {
+    let total_count: u64 = upstreams.len()
+    let ts_label = if modules.tailscale_enabled { "Enabled" } else { "Disabled" }
+    let ts_badge = if modules.tailscale_enabled { "badge badge-ok" } else { "badge" }
+
+    let builtin_tools_html = if modules.tools.is_empty() {
+        html"""
+        <p class="empty-state">No built-in tool overrides configured.</p>
+        """
+    } else {
+        html.each(modules.tools) { t =>
+            render_tool_toggle("builtin", t)
+        }
+    }
+
+    let upstreams_html = if upstreams.is_empty() {
+        html"""
+        <p class="empty-state">No external upstream MCP servers configured.</p>
+        """
+    } else {
+        html.each(upstreams) { u =>
+            let tools_list = if u.tools.is_empty() {
+                html"""
+                <p class="row-sub">No tools discovered yet. Click Inspect to enumerate tools on demand.</p>
+                """
+            } else {
+                html.each(u.tools) { t =>
+                    render_tool_toggle(u.name, t)
+                }
+            }
+            html"""
+            <article class="section" data-search-item="${u.name}" data-search-meta="Upstream · ${u.status}">
+              <div class="section-head">
+                <div>
+                  <h3 class="section-title">${u.name} <span class="${status_badge_class(u.status)}"><span class="badge-dot"></span>${u.status}</span></h3>
+                  <p class="row-sub">${u.description}</p>
+                </div>
+                <div class="page-actions">
+                  <span class="section-meta mono">${u.transport} · ${u.timeout_s}s · inspected ${u.last_inspected}</span>
+                  <button type="button" class="btn btn-sm" data-action="inspect-upstream" data-upstream="${u.name}">Inspect</button>
+                </div>
+              </div>
+              <div class="kv-row">
+                <span class="kv-key">Command</span>
+                <span class="kv-val mono">${u.command}</span>
+              </div>
+              ${tools_list}
+            </article>
+            """
+        }
+    }
+
+    let body = html"""
+    <header class="page-head">
+      <div>
+        <h1 class="page-title">Upstreams<sup class="page-count">${total_count}</sup></h1>
+        <p class="page-subtitle">Built-in read-only observability modules and external MCP upstream allowlists.</p>
+      </div>
+      <div class="page-actions">
+        <button type="button" class="btn" data-action="refresh-page">Refresh</button>
+      </div>
+    </header>
+
+    <section class="section" aria-labelledby="builtin-modules-heading">
+      <div class="section-head">
+        <h2 id="builtin-modules-heading" class="section-title">Built-in Modules</h2>
+        <span class="section-meta">Compiled sans-I/O validators + audited host binaries</span>
+      </div>
+      <div class="module-strip">
+        <div class="module-cell">
+          <div class="metric-label">DNS Resolvers</div>
+          <div class="metric-value">${modules.resolvers_count}</div>
+        </div>
+        <div class="module-cell">
+          <div class="metric-label">Prometheus</div>
+          <div class="metric-value">${modules.prometheus_count}</div>
+        </div>
+        <div class="module-cell">
+          <div class="metric-label">Proxmox</div>
+          <div class="metric-value">${modules.proxmox_count}</div>
+        </div>
+        <div class="module-cell">
+          <div class="metric-label">Named Probes</div>
+          <div class="metric-value">${modules.probes_count}</div>
+        </div>
+        <div class="module-cell">
+          <div class="metric-label">Tailscale</div>
+          <div class="metric-note"><span class="${ts_badge}">${ts_label}</span></div>
+        </div>
+      </div>
+      ${builtin_tools_html}
+    </section>
+
+    <section class="section" aria-labelledby="external-upstreams-heading">
+      <div class="section-head">
+        <h2 id="external-upstreams-heading" class="section-title">External Upstreams</h2>
+        <span class="section-meta">Manual on-demand inspection · zero background polling</span>
+      </div>
+      ${upstreams_html}
+    </section>
+    """
+
+    render_shell(ctx, "Upstreams", false, body, html.Html.empty(), html.Html.empty())
+}
+
+pub fn render_iam(ctx: PageContext, roles: Vec<IamRoleRow>, matrix: Vec<IamMatrixRow>) -> str {
+    let roles_count: u64 = roles.len()
+
+    let roles_html = if roles.is_empty() {
+        html"""
+        <p class="empty-state">No IAM roles defined.</p>
+        """
+    } else {
+        let trs = html.each(roles) { r =>
+            let group_tags = html.each(r.groups) { g =>
+                html"""
+                <span class="tag">${g}</span>
+                """
+            }
+            let pattern_tags = html.each(r.tool_patterns) { p =>
+                html"""
+                <span class="tag">${p}</span>
+                """
+            }
+            html"""
+            <tr data-search-item="${r.name}" data-search-meta="IAM Role">
+              <td>
+                <span class="row-link mono">${r.name}</span>
+                <span class="row-sub">${r.description}</span>
+              </td>
+              <td><div class="tag-list">${group_tags}</div></td>
+              <td><div class="tag-list">${pattern_tags}</div></td>
+              <td class="mono">${r.rate_limit_rpm} rpm</td>
+              <td class="mono">${r.member_count}</td>
+            </tr>
+            """
+        }
+        html"""
+        <div class="table-wrap">
+          <table class="editorial-table">
+            <thead>
+              <tr>
+                <th>Role</th>
+                <th>Groups</th>
+                <th>Tool Patterns</th>
+                <th>Rate Limit</th>
+                <th>Members</th>
+              </tr>
+            </thead>
+            <tbody>${trs}</tbody>
+          </table>
+        </div>
+        """
+    }
+
+    let matrix_html = if matrix.is_empty() {
+        html"""
+        <p class="empty-state">No access matrix entries computed.</p>
+        """
+    } else {
+        let trs = html.each(matrix) { m =>
+            html"""
+            <tr data-filter-row="iam" data-filter-value="${filter_value_for(m.decision)}">
+              <td>
+                <span class="mono">${m.principal}</span>
+                <span class="row-sub">${m.principal_kind}</span>
+              </td>
+              <td class="mono">${m.tool_name}</td>
+              <td>${m.upstream}</td>
+              <td><span class="${status_badge_class(m.decision)}"><span class="badge-dot"></span>${m.decision}</span></td>
+              <td>${m.reason}</td>
+            </tr>
+            """
+        }
+        html"""
+        <div class="table-wrap">
+          <table class="editorial-table">
+            <thead>
+              <tr>
+                <th>Principal</th>
+                <th>Tool</th>
+                <th>Upstream</th>
+                <th>Decision</th>
+                <th>Reason</th>
+              </tr>
+            </thead>
+            <tbody>${trs}</tbody>
+          </table>
+        </div>
+        """
+    }
+
+    let body = html"""
+    <header class="page-head">
+      <div>
+        <h1 class="page-title">IAM<sup class="page-count">${roles_count}</sup></h1>
+        <p class="page-subtitle">Default-deny tool authorization, role bindings, and live policy evaluation.</p>
+      </div>
+      <div class="page-actions">
+        <button type="button" class="btn" data-action="refresh-page">Refresh</button>
+      </div>
+    </header>
+
+    <section class="section" aria-labelledby="iam-eval-heading">
+      <div class="section-head">
+        <h2 id="iam-eval-heading" class="section-title">Test as Client</h2>
+        <span class="section-meta">Evaluate effective policy without invoking upstream tools</span>
+      </div>
+      <form id="iam-eval-form" class="eval-grid" method="post" action="/api/v1/iam/evaluate">
+        <input type="hidden" name="csrf_token" value="${ctx.csrf_token}">
+        <div class="field">
+          <label class="field-label" for="eval-client-id">Client ID</label>
+          <input id="eval-client-id" class="input" type="text" name="client_id" placeholder="client-01" required>
+        </div>
+        <div class="field">
+          <label class="field-label" for="eval-tool-name">Tool Name</label>
+          <input id="eval-tool-name" class="input" type="text" name="tool_name" placeholder="dns_lookup" required>
+        </div>
+        <div class="field">
+          <label class="field-label" for="eval-upstream">Upstream</label>
+          <input id="eval-upstream" class="input" type="text" name="upstream" placeholder="builtin" required>
+        </div>
+        <div class="field">
+          <button type="submit" class="btn btn-primary">Evaluate</button>
+        </div>
+      </form>
+      <div id="iam-eval-result" class="eval-result is-hidden" role="status" aria-live="polite"></div>
+    </section>
+
+    <section class="section" aria-labelledby="iam-roles-heading">
+      <div class="section-head">
+        <h2 id="iam-roles-heading" class="section-title">Roles &amp; Groups</h2>
+      </div>
+      ${roles_html}
+    </section>
+
+    <section class="section" aria-labelledby="iam-matrix-heading">
+      <div class="section-head">
+        <h2 id="iam-matrix-heading" class="section-title">Access Matrix</h2>
+      </div>
+      <div class="filter-tabs" role="tablist" aria-label="Filter access matrix">
+        <button type="button" class="filter-tab is-active" role="tab" aria-selected="true" data-filter-group="iam" data-filter-tab="all">All</button>
+        <button type="button" class="filter-tab" role="tab" aria-selected="false" data-filter-group="iam" data-filter-tab="allow">Allow</button>
+        <button type="button" class="filter-tab" role="tab" aria-selected="false" data-filter-group="iam" data-filter-tab="deny">Deny</button>
+      </div>
+      ${matrix_html}
+    </section>
+    """
+
+    render_shell(ctx, "IAM", false, body, html.Html.empty(), html.Html.empty())
+}
+
+pub fn render_auth_providers(ctx: PageContext, auth: AuthProviderData) -> str {
+    let ca_url = safe_local_url(auth.ca_pem_url, "/api/v1/auth/ca.pem")
+    let crl_url = safe_local_url(auth.crl_pem_url, "/api/v1/auth/crl.pem")
+
+    let body = html"""
+    <header class="page-head">
+      <div>
+        <h1 class="page-title">Auth Providers</h1>
+        <p class="page-subtitle">Client certificate authority, revocation list distribution, and future identity federation.</p>
+      </div>
+      <div class="page-actions">
+        <a class="btn" href="${ca_url}" download="ca.pem">Export CA PEM</a>
+        <a class="btn" href="${crl_url}" download="crl.pem">Export CRL PEM</a>
+        <button type="button" class="btn btn-primary" data-action="rotate-crl" data-confirm="Regenerate and publish the Certificate Revocation List?">Refresh CRL</button>
+      </div>
+    </header>
+
+    <section class="section" aria-labelledby="mtls-ca-heading">
+      <div class="section-head">
+        <h2 id="mtls-ca-heading" class="section-title">${auth.active_mode}</h2>
+        <span class="badge badge-ok"><span class="badge-dot"></span>Active</span>
+      </div>
+      <div class="kv-list">
+        <div class="kv-row"><span class="kv-key">CA Subject</span><span class="kv-val mono">${auth.ca_subject}</span></div>
+        <div class="kv-row">
+          <span class="kv-key">CA SHA-256 Fingerprint</span>
+          <span class="kv-val mono">
+            <span id="ca-fingerprint">${auth.ca_fingerprint_sha256}</span>
+            <button type="button" class="btn btn-sm" data-copy-target="ca-fingerprint">Copy</button>
+          </span>
+        </div>
+        <div class="kv-row"><span class="kv-key">Valid From</span><span class="kv-val mono">${auth.ca_not_before}</span></div>
+        <div class="kv-row"><span class="kv-key">Valid Until</span><span class="kv-val mono">${auth.ca_not_after}</span></div>
+        <div class="kv-row"><span class="kv-key">Issued Client Certificates</span><span class="kv-val mono">${auth.issued_certs_count}</span></div>
+        <div class="kv-row"><span class="kv-key">Revoked Certificates</span><span class="kv-val mono">${auth.revoked_certs_count}</span></div>
+        <div class="kv-row"><span class="kv-key">CRL Last Updated</span><span class="kv-val mono">${auth.crl_updated_at}</span></div>
+      </div>
+    </section>
+
+    <section class="section section-disabled" aria-labelledby="oidc-planned-heading" aria-disabled="true">
+      <div class="section-head">
+        <h2 id="oidc-planned-heading" class="section-title">OIDC / OAuth 2.1 (${auth.oidc_status})</h2>
+        <span class="badge">${auth.oidc_status}</span>
+      </div>
+      <p class="page-subtitle">Federated OIDC / OAuth 2.1 token exchange is intentionally disabled until audited host verification is integrated. Current deployments enforce local mTLS client certificates.</p>
+      <div class="page-actions">
+        <button type="button" class="btn" disabled aria-disabled="true">Configure Issuer (${auth.oidc_status})</button>
+      </div>
+    </section>
+    """
+
+    render_shell(ctx, "Auth Providers", false, body, html.Html.empty(), html.Html.empty())
+}
+
+priv fn render_audit_drawer() -> html.Html {
+    html"""
+    <aside id="audit-drawer" class="drawer" aria-hidden="true" aria-label="Audit event detail">
+      <div class="drawer-head">
+        <div>
+          <h2 class="drawer-title">Audit Event</h2>
+          <p id="audit-detail-id" class="drawer-sub mono"></p>
+        </div>
+        <button type="button" class="btn btn-sm" data-drawer-close="true" aria-label="Close audit detail drawer">Close</button>
+      </div>
+      <div class="drawer-body">
+        <div class="kv-list">
+          <div class="kv-row"><span class="kv-key">Timestamp</span><span id="audit-detail-timestamp" class="kv-val mono"></span></div>
+          <div class="kv-row"><span class="kv-key">Client</span><span id="audit-detail-client" class="kv-val"></span></div>
+          <div class="kv-row"><span class="kv-key">Tool</span><span id="audit-detail-tool" class="kv-val mono"></span></div>
+          <div class="kv-row"><span class="kv-key">Upstream</span><span id="audit-detail-upstream" class="kv-val"></span></div>
+          <div class="kv-row"><span class="kv-key">Decision</span><span id="audit-detail-decision" class="kv-val mono"></span></div>
+          <div class="kv-row"><span class="kv-key">Duration</span><span id="audit-detail-duration" class="kv-val mono"></span></div>
+          <div class="kv-row"><span class="kv-key">Summary</span><span id="audit-detail-summary" class="kv-val"></span></div>
+        </div>
+        <div class="code-box">
+          <div class="code-box-head">
+            <span>Redacted Payload</span>
+            <button type="button" class="copy-btn" data-copy-target="audit-detail-payload">Copy</button>
+          </div>
+          <pre id="audit-detail-payload"></pre>
+        </div>
+      </div>
+    </aside>
+    """
+}
+
+pub fn render_audit(ctx: PageContext, rows: Vec<AuditRow>) -> str {
+    let total_count: u64 = rows.len()
+    let trs = html.each(rows) { r =>
+        html"""
+        <tr class="clickable-row" data-audit-row="true" data-filter-row="audit" data-filter-value="${filter_value_for(r.decision)}" data-audit-id="${r.id}" data-audit-timestamp="${r.timestamp}" data-audit-client="${r.client_name}" data-audit-tool="${r.tool_name}" data-audit-upstream="${r.upstream}" data-audit-decision="${r.decision}" data-audit-duration="${r.duration_ms} ms" data-audit-summary="${r.summary}" data-audit-payload="${r.redacted_payload}" data-search-item="${r.tool_name} · ${r.client_name}" data-search-meta="Audit · ${r.decision}">
+          <td class="mono">${r.timestamp}</td>
+          <td>
+            <span>${r.client_name}</span>
+            <span class="row-sub mono">${r.client_id}</span>
+          </td>
+          <td class="mono">${r.tool_name}</td>
+          <td>${r.upstream}</td>
+          <td><span class="${status_badge_class(r.decision)}"><span class="badge-dot"></span>${r.decision}</span></td>
+          <td class="mono">${r.duration_ms} ms</td>
+        </tr>
+        """
+    }
+
+    let empty_note = if rows.is_empty() {
+        html"""
+        <p class="empty-state">No audit events match the active filters.</p>
+        """
+    } else {
+        html.Html.empty()
+    }
+
+    let body = html"""
+    <header class="page-head">
+      <div>
+        <h1 class="page-title">Audit Log<sup class="page-count">${total_count}</sup></h1>
+        <p class="page-subtitle">Secret-redacted tool invocation ledger. Click any row to inspect redacted details.</p>
+      </div>
+      <div class="page-actions">
+        <button type="button" class="btn" data-action="refresh-page">Refresh</button>
+        <button id="audit-sse-toggle" type="button" class="btn btn-toggle" data-action="toggle-audit-sse" aria-pressed="false">Live stream: Off</button>
+      </div>
+    </header>
+
+    <form class="filter-bar" method="get" action="/audit">
+      <input class="input" type="search" name="client" placeholder="Filter by client..." aria-label="Filter by client">
+      <input class="input" type="search" name="tool" placeholder="Filter by tool..." aria-label="Filter by tool">
+      <select class="select" name="decision" aria-label="Filter by decision">
+        <option value="">All decisions</option>
+        <option value="allow">Allow</option>
+        <option value="deny">Deny</option>
+        <option value="error">Error</option>
+      </select>
+      <button type="submit" class="btn">Apply</button>
+    </form>
+
+    <div class="filter-tabs" role="tablist" aria-label="Quick decision filter">
+      <button type="button" class="filter-tab is-active" role="tab" aria-selected="true" data-filter-group="audit" data-filter-tab="all">All</button>
+      <button type="button" class="filter-tab" role="tab" aria-selected="false" data-filter-group="audit" data-filter-tab="allow">Allow</button>
+      <button type="button" class="filter-tab" role="tab" aria-selected="false" data-filter-group="audit" data-filter-tab="deny">Deny</button>
+      <button type="button" class="filter-tab" role="tab" aria-selected="false" data-filter-group="audit" data-filter-tab="error">Error</button>
+    </div>
+
+    <div class="table-wrap">
+      <table class="editorial-table">
+        <thead>
+          <tr>
+            <th>Timestamp</th>
+            <th>Client</th>
+            <th>Tool</th>
+            <th>Upstream</th>
+            <th>Decision</th>
+            <th>Duration</th>
+          </tr>
+        </thead>
+        <tbody id="audit-table-body">${trs}</tbody>
+      </table>
+    </div>
+    ${empty_note}
+    """
+
+    render_shell(ctx, "Audit Log", false, body, render_audit_drawer(), html.Html.empty())
+}

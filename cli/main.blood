@@ -1,18 +1,118 @@
 namespace homelab_obs_mcp
 
-priv fn run_cmd(prog: str, args: [str]) -> str needs { std.sys.Process } fails { homelab_obs_core.ProbeError } {
+priv fn minimal_upstream_env() -> Vec<str> {
+    [
+        "PATH=/usr/local/bin:/usr/bin:/bin",
+        "LANG=C.UTF-8",
+        "LC_ALL=C.UTF-8",
+        "NO_COLOR=1",
+    ]
+}
+
+priv fn run_cmd_bounded(
+    prog: str,
+    args: [str],
+    stdin_data: Option<str>,
+    env: Option<Vec<str>>,
+    timeout_ns: u64,
+    max_bytes: u64,
+) -> str needs { std.sys.Process } fails { homelab_obs_core.ProbeError } {
     let cmd = std.sys.command(prog)
     for a in args {
         cmd.args.push(a.clone())
     }
-    cmd.timeout_ns = 20_000_000_000
-    try {
-        let o = std.sys.Process.run(cmd)?
-        move o.stdout
-    } catch {
-        std.sys.IoError { kind, .. } => fail homelab_obs_core.ProbeError { message: "$prog io error: $kind" }
-        std.sys.Nonzero { .. } => fail homelab_obs_core.ProbeError { message: "$prog exited non-zero" }
+    cmd.timeout_ns = timeout_ns
+    cmd.env = env.clone()
+
+    let stdin_mode = match stdin_data {
+        .Some(_) => std.sys.StdinMode.Pipe
+        .None => std.sys.StdinMode.Null
     }
+    let opts = std.sys.SpawnOptions {
+        stdin: stdin_mode,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+
+    let (ok_exit, captured) = try {
+        let c = std.sys.spawn_io(cmd, opts)?
+        match stdin_data {
+            .Some(data) => {
+                let payload = std.bytes.of_str(data)
+                match try c.write_all(payload.view_of()) {
+                    .Ok(_) => c.close_stdin()
+                    .Err(e) => {
+                        std.sys.IoChild.abort(move c)
+                        fail e
+                    }
+                }
+            }
+            .None => ()
+        }
+        let buf = std.bytes.Bytes.new()
+        let read_err: Option<std.sys.IoKind> = .None
+        let saw_eof = false
+        while buf.len() < max_bytes {
+            match try c.read_stdout_some(mut buf) {
+                .Ok(0) => {
+                    saw_eof = true
+                    break
+                }
+                .Ok(_) => ()
+                .Err(std.sys.IoError { kind, .. }) => {
+                    read_err = .Some(kind)
+                    break
+                }
+            }
+        }
+        if read_err is .Some(kind) {
+            std.sys.IoChild.abort(move c)
+            fail std.sys.IoError { kind, path: "" }
+        }
+        if buf.len() > max_bytes {
+            buf.truncate(max_bytes)
+        }
+        let ok = if saw_eof {
+            match std.sys.IoChild.wait(move c)? {
+                .Code { code: 0 } => true
+                _ => false
+            }
+        } else {
+            // Child exceeded output cap before EOF; abort immediately so it cannot
+            // hang on a full pipe or wait for timeout_ns, and return the bounded prefix.
+            std.sys.IoChild.abort(move c)
+            true
+        }
+        (ok, move buf)
+    } catch {
+        std.sys.IoError { kind, .. } => fail homelab_obs_core.ProbeError { message: "subprocess io error: $kind" }
+    }
+
+    if ok_exit {
+        let text = captured.into_str_lossy()
+        if text.len() > max_bytes {
+            let cut = text.floor_char_boundary(max_bytes)
+            text[0..cut].clone()
+        } else {
+            move text
+        }
+    } else {
+        fail homelab_obs_core.ProbeError { message: "subprocess exited non-zero" }
+    }
+}
+
+priv fn run_cmd(prog: str, args: [str]) -> str needs { std.sys.Process } fails { homelab_obs_core.ProbeError } {
+    run_cmd_bounded(
+        prog,
+        args,
+        .None,
+        .None,
+        20_000_000_000,
+        homelab_obs_core.MAX_SANITIZE_INPUT_BYTES,
+    )?
 }
 
 layer ProbeRunner.Live: homelab_obs_core.ProbeRunner needs { std.sys.Process } {
@@ -74,7 +174,7 @@ layer ProbeRunner.Live: homelab_obs_core.ProbeRunner needs { std.sys.Process } {
     }
 
     fn tailscale_status() -> str fails { homelab_obs_core.ProbeError } {
-        run_cmd("/usr/bin/tailscale", ["status"])?
+        run_cmd("/usr/bin/tailscale", ["status", "--json"])?
     }
 }
 
@@ -84,28 +184,14 @@ priv fn run_cmd_with_stdin(
     stdin_data: str,
     timeout_ns: u64,
 ) -> str needs { std.sys.Process } fails { homelab_obs_core.ProbeError } {
-    let cmd = std.sys.command(prog)
-    for a in args {
-        cmd.args.push(a.clone())
-    }
-    cmd.timeout_ns = timeout_ns
-    let o = try {
-        let c = std.sys.spawn_stdin(cmd)?
-        let payload = std.bytes.of_str(stdin_data)
-        match try c.write_all(payload.view_of()) {
-            .Ok(_) => std.sys.PipeChild.close(move c)?
-            .Err(e) => {
-                std.sys.PipeChild.abort(move c)
-                fail e
-            }
-        }
-    } catch {
-        std.sys.IoError { kind, .. } => fail homelab_obs_core.ProbeError { message: "$prog io error: $kind" }
-    }
-    match o.status {
-        .Code { code: 0 } => move o.stdout
-        _ => fail homelab_obs_core.ProbeError { message: "$prog exited non-zero" }
-    }
+    run_cmd_bounded(
+        prog,
+        args,
+        .Some(stdin_data.clone()),
+        .Some(minimal_upstream_env()),
+        timeout_ns,
+        homelab_obs_core.MAX_SANITIZE_INPUT_BYTES,
+    )?
 }
 
 layer UpstreamRunner.Live: homelab_obs_core.UpstreamRunner needs { std.sys.Process } {
