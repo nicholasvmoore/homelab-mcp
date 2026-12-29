@@ -53,7 +53,23 @@ priv fn trim_ascii_whitespace(s: str) -> str {
     s[start..end].clone()
 }
 
-priv fn validate_path(path: str, label: str) -> () fails { ConnectError } {
+priv fn scrub_error_message(raw: str, max_bytes: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(if raw.len() > max_bytes { max_bytes } else { raw.len() })
+    for i in 0..raw.len() {
+        if out.len() >= max_bytes {
+            break
+        }
+        let b = raw.byte(i)
+        if b < 0x20 || b == 0x7F {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    trim_ascii_whitespace(out.to_str() ?? "")
+}
+
+priv fn validate_path(path: str, label: str, forbid_colon: bool) -> () fails { ConnectError } {
     if path.is_empty() || path.len() > 1024 {
         fail ConnectError { message: "$label must be 1..=1024 bytes" }
     }
@@ -62,6 +78,9 @@ priv fn validate_path(path: str, label: str) -> () fails { ConnectError } {
     }
     if has_control_char(path) {
         fail ConnectError { message: "$label contains control characters" }
+    }
+    if forbid_colon && path.contains(":") {
+        fail ConnectError { message: "$label must not contain ':'" }
     }
 }
 
@@ -83,9 +102,9 @@ pub fn validate_connect_config(cfg: ConnectConfig) -> () fails { ConnectError } 
         }
     }
 
-    validate_path(cfg.cert_path, "cert_path")?
-    validate_path(cfg.key_path, "key_path")?
-    validate_path(cfg.ca_path, "ca_path")?
+    validate_path(cfg.cert_path, "cert_path", true)?
+    validate_path(cfg.key_path, "key_path", true)?
+    validate_path(cfg.ca_path, "ca_path", false)?
 
     if cfg.timeout_s < 1 || cfg.timeout_s > 120 {
         fail ConnectError { message: "timeout_s must be in 1..=120" }
@@ -96,7 +115,7 @@ pub fn validate_connect_config(cfg: ConnectConfig) -> () fails { ConnectError } 
 }
 
 pub fn check_key_permissions(key_path: str) -> () needs { std.sys.Fs } fails { ConnectError } {
-    validate_path(key_path, "key_path")?
+    validate_path(key_path, "key_path", true)?
     let resolved = try {
         std.sys.Fs.resolve(key_path)?
     } catch {
@@ -179,6 +198,83 @@ pub fn extract_response_json(raw_body: str) -> str fails { ConnectError } {
     move last_json
 }
 
+priv fn minimal_curl_env() -> Vec<str> {
+    ["PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C"]
+}
+
+pub fn run_bounded_io(
+    cmd: std.sys.Command,
+    stdin_data: str,
+    max_stdout_bytes: u64,
+) -> str needs { std.sys.Process } fails { ConnectError } {
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let c = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ConnectError { message: "subprocess spawn error: $kind" }
+    }
+
+    let payload = std.bytes.of_str(stdin_data)
+    match try c.write_all(payload.view_of()) {
+        .Ok(_) => ()
+        .Err(e) => {
+            std.sys.IoChild.abort(move c)
+            fail ConnectError { message: "subprocess stdin write error: ${e.kind}" }
+        }
+    }
+    c.close_stdin()
+
+    let out_buf = std.bytes.Bytes.new()
+    let cap_limit = max_stdout_bytes + 1
+    loop {
+        match try c.read_stdout_some(mut out_buf) {
+            .Ok(0) => break
+            .Ok(_) => {
+                if out_buf.len() >= cap_limit {
+                    std.sys.IoChild.abort(move c)
+                    fail ConnectError { message: "remote MCP response exceeds max_message_bytes" }
+                }
+            }
+            .Err(e) => {
+                std.sys.IoChild.abort(move c)
+                if e.kind == .TimedOut {
+                    fail ConnectError { message: "mTLS POST timed out" }
+                }
+                fail ConnectError { message: "subprocess stdout read error: ${e.kind}" }
+            }
+        }
+    }
+
+    let status = match try std.sys.IoChild.close_exit(move c) {
+        .Ok(st) => st
+        .Err(e) => {
+            if e.kind == .TimedOut {
+                fail ConnectError { message: "mTLS POST timed out" }
+            }
+            fail ConnectError { message: "subprocess wait error: ${e.kind}" }
+        }
+    }
+
+    match status {
+        .Code { code: 0 } => ()
+        .Code { code } => fail ConnectError { message: "curl mTLS POST failed with exit code $code" }
+        _ => fail ConnectError { message: "curl mTLS POST terminated abnormally" }
+    }
+
+    try {
+        out_buf.to_str()?
+    } catch {
+        std.Malformed { .. } => fail ConnectError { message: "remote MCP response is not valid UTF-8" }
+    }
+}
+
 pub fn post_mcp_mtls(
     cfg: ConnectConfig,
     json_body: str,
@@ -191,6 +287,7 @@ pub fn post_mcp_mtls(
 
     let cmd = std.sys.command(CURL_BIN)
     let args: [str] = [
+        "-q",
         "-fsS",
         "--globoff",
         "--proto",
@@ -200,8 +297,12 @@ pub fn post_mcp_mtls(
         "${cfg.timeout_s}",
         "--cacert",
         cfg.ca_path.clone(),
+        "--cert-type",
+        "PEM",
         "--cert",
         cfg.cert_path.clone(),
+        "--key-type",
+        "PEM",
         "--key",
         cfg.key_path.clone(),
         "-H",
@@ -212,48 +313,17 @@ pub fn post_mcp_mtls(
         "Mcp-Protocol-Version: 2025-11-25",
         "--data-binary",
         "@-",
+        "--",
         cfg.url.clone(),
     ]
     for a in args {
         cmd.args.push(a.clone())
     }
+    cmd.env = .Some(minimal_curl_env())
     cmd.timeout_ns = (cfg.timeout_s + 5) * 1_000_000_000
 
-    let o = try {
-        let c = std.sys.spawn_stdin(cmd)?
-        let payload = std.bytes.of_str(json_body)
-        match try c.write_all(payload.view_of()) {
-            .Ok(_) => std.sys.PipeChild.close(move c)?
-            .Err(e) => {
-                std.sys.PipeChild.abort(move c)
-                fail e
-            }
-        }
-    } catch {
-        std.sys.IoError { kind, .. } => fail ConnectError { message: "curl io error: $kind" }
-    }
-
-    if o.timed_out {
-        fail ConnectError { message: "mTLS POST timed out" }
-    }
-    match o.status {
-        .Code { code: 0 } => ()
-        _ => {
-            let detail = trim_ascii_whitespace(o.stderr)
-            if detail.is_empty() {
-                fail ConnectError { message: "curl mTLS POST exited non-zero" }
-            } else {
-                let cut = if detail.len() > 256 { detail.floor_char_boundary(256) } else { detail.len() }
-                let snippet = detail[0..cut]
-                fail ConnectError { message: "curl mTLS POST failed: $snippet" }
-            }
-        }
-    }
-
-    if o.stdout.len() > cfg.max_message_bytes {
-        fail ConnectError { message: "remote MCP response exceeds max_message_bytes" }
-    }
-    extract_response_json(o.stdout)?
+    let stdout = run_bounded_io(cmd, json_body, cfg.max_message_bytes)?
+    extract_response_json(stdout)?
 }
 
 priv fn forward_frame(
@@ -343,7 +413,8 @@ pub fn run_stdio_bridge(cfg: ConnectConfig) -> u8 needs { std.sys.Stdio, std.sys
         0
     } catch {
         ConnectError { message } => {
-            std.sys.Stdio.eprintln("homelab-obs-connect: $message")
+            let safe_msg = scrub_error_message(message, 512)
+            std.sys.Stdio.eprintln("homelab-obs-connect: $safe_msg")
             1
         }
     }

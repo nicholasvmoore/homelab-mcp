@@ -202,12 +202,15 @@ test "generate_crl_pem emits valid X509 CRL with revoked serials" {
         let crl_file = td.join("out.crl.pem")?
         let _ = init_local_ca("CRL Test CA", ca_cert, ca_key, 30)?
 
-        let empty_crl = generate_crl_pem(ca_cert, ca_key, [])?
+        let empty_crl = generate_crl_pem(ca_cert, ca_key, [], 1)?
         assert empty_crl.contains("-----BEGIN X509 CRL-----")
         assert empty_crl.contains("-----END X509 CRL-----")
 
+        // crl_number == 0 must be rejected.
+        assert (try generate_crl_pem(ca_cert, ca_key, [], 0)) is .Err(_)
+
         let serials: Vec<str> = ["0123456789abcdef", "deadbeef"]
-        let crl_pem = generate_crl_pem(ca_cert, ca_key, serials)?
+        let crl_pem = generate_crl_pem(ca_cert, ca_key, serials, 42)?
         assert crl_pem.contains("-----BEGIN X509 CRL-----")
         assert crl_pem.contains("-----END X509 CRL-----")
 
@@ -215,8 +218,10 @@ test "generate_crl_pem emits valid X509 CRL with revoked serials" {
         let crl_text = run_test_openssl(["crl", "-in", crl_file, "-text", "-noout"])?
         assert crl_text.contains("0123456789ABCDEF")
         assert crl_text.contains("DEADBEEF")
+        assert crl_text.contains("42")
 
-        // Duplicate serials (including case and 0x-prefix variants) are deduplicated cleanly.
+        // Duplicate serials (including case and 0x-prefix variants) are deduplicated cleanly,
+        // and multi-byte even-length hex CRL numbers (256 = 0x0100) work properly.
         let dup_serials: Vec<str> = [
             "0123456789abcdef",
             "0x0123456789ABCDEF",
@@ -224,7 +229,7 @@ test "generate_crl_pem emits valid X509 CRL with revoked serials" {
             "DEADBEEF",
             "0x00deadbeef",
         ]
-        let dup_crl = generate_crl_pem(ca_cert, ca_key, dup_serials)?
+        let dup_crl = generate_crl_pem(ca_cert, ca_key, dup_serials, 256)?
         assert dup_crl.contains("-----BEGIN X509 CRL-----")
         assert dup_crl.contains("-----END X509 CRL-----")
         let dup_file = td.join("dup.crl.pem")?
@@ -232,7 +237,66 @@ test "generate_crl_pem emits valid X509 CRL with revoked serials" {
         let dup_text = run_test_openssl(["crl", "-in", dup_file, "-text", "-noout"])?
         assert dup_text.contains("0123456789ABCDEF")
         assert dup_text.contains("DEADBEEF")
+        assert dup_text.contains("256")
 
+        // Reject excessive CRL entry counts (> 4096).
+        let huge: Vec<str> = []
+        for _ in 0..4097 {
+            huge.push("01")
+        }
+        assert (try generate_crl_pem(ca_cert, ca_key, huge, 257)) is .Err(_)
+    }
+}
+
+test "inspect_cert_pem cannot be spoofed by crafted SAN with embedded newlines" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.new_in("/tmp", "homelab-pki-san-spoof-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let key_path = td.join("spoof.key")?
+        let cnf_path = td.join("spoof.cnf")?
+        let cert_path = td.join("spoof.crt")?
+
+        let _ = run_test_openssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key_path.clone()])?
+        let cnf = "[req]\ndistinguished_name = dn\nx509_extensions = ext\nprompt = no\n[dn]\nCN = alice\n[ext]\nbasicConstraints = critical,CA:FALSE\nextendedKeyUsage = clientAuth\nsubjectAltName = @san\n[san]\nURI.1 = ASN1:FORMAT:UTF8,IA5STRING:urn:evil\\nserial=DEADBEEF\\nX509v3 Basic Constraints:\\n    CA:TRUE\n"
+        std.sys.write_text(cnf_path, cnf)?
+        let _ = run_test_openssl([
+            "req",
+            "-new",
+            "-x509",
+            "-key",
+            key_path,
+            "-sha256",
+            "-days",
+            "10",
+            "-config",
+            cnf_path,
+            "-out",
+            cert_path.clone(),
+        ])?
+
+        let crafted_pem = std.sys.Fs.read_text(cert_path)?
+        // inspect_cert_pem must reject the cert with embedded newlines in SAN rather than returning spoofed metadata.
+        assert (try inspect_cert_pem(crafted_pem)) is .Err(_)
+
+        // Verify the isolated identity and BC/EKU parsers are completely unaffected by the crafted SAN.
+        let id_out = run_test_openssl([
+            "x509", "-noout", "-serial", "-fingerprint", "-sha256", "-dates", "-in", cert_path.clone(),
+        ])?
+        let (serial_hex, _, _, _, _) = parse_x509_identity_output(id_out)?
+        assert serial_hex != "deadbeef"
+
+        let bc_out = run_test_openssl([
+            "x509", "-noout", "-ext", "basicConstraints,extendedKeyUsage", "-in", cert_path,
+        ])?
+        let (is_ca, has_client_auth) = parse_x509_bc_eku_output(bc_out)?
+        assert !is_ca
+        assert has_client_auth
+
+        // Duplicate fields in identity output and control characters in SAN output are rejected.
+        let dup_id = "serial=01\nserial=DEADBEEF\nsha256 Fingerprint=00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00\nnotBefore=Jan 1 00:00:00 2026 GMT\nnotAfter=Jan 1 00:00:00 2027 GMT\n"
+        assert (try parse_x509_identity_output(dup_id)) is .Err(_)
+        assert (try parse_x509_san_output("X509v3 Subject Alternative Name:\n    URI:urn:evil\tctrl\n")) is .Err(_)
+        assert (try parse_x509_san_output("X509v3 Subject Alternative Name:\n    URI:urn:evil\nserial=DEADBEEF\n")) is .Err(_)
     }
 }
 

@@ -51,6 +51,15 @@ test "validate_connect_config accepts valid HTTPS config and rejects invalid inp
     c_dash_cert.cert_path = "-k"
     assert (try validate_connect_config(c_dash_cert)) is .Err(_)
 
+    // Reject ':' in cert_path and key_path (prevents curl engine/passphrase syntax)
+    let c_colon_cert = valid_cfg()
+    c_colon_cert.cert_path = "pkcs11:object=client"
+    assert (try validate_connect_config(c_colon_cert)) is .Err(_)
+
+    let c_colon_key = valid_cfg()
+    c_colon_key.key_path = "/tmp/client.key:pass"
+    assert (try validate_connect_config(c_colon_key)) is .Err(_)
+
     // Reject out-of-range timeouts
     let c_t0 = valid_cfg()
     c_t0.timeout_s = 0
@@ -112,7 +121,24 @@ test "check_key_permissions refuses 0644 and 0640 and accepts 0600" {
 
         // Directory is also rejected
         assert (try check_key_permissions(td.path())) is .Err(_)
+    }
+}
 
+test "run_bounded_io reads within cap and aborts child on stdout overflow" {
+    provide { std.sys.SystemProcess } {
+        let cmd_ok = std.sys.command("/usr/bin/cat")
+        cmd_ok.timeout_ns = 10_000_000_000
+        let echoed = run_bounded_io(cmd_ok, "{\"ok\":true}", 64)?
+        assert echoed == "{\"ok\":true}"
+
+        let cmd_over = std.sys.command("/usr/bin/cat")
+        cmd_over.timeout_ns = 10_000_000_000
+        let big = std.bytes.Bytes.with_capacity(2048)
+        for _ in 0..2048 {
+            big.push_byte('a')
+        }
+        let big_str = big.to_str() ?? ""
+        assert (try run_bounded_io(cmd_over, big_str, 512)) is .Err(_)
     }
 }
 
