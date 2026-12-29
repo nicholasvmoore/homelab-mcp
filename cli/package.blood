@@ -1,10 +1,15 @@
 Package {
     name: "homelab_obs_mcp"
     entry: "homelab_obs_mcp.main"
-    caps: [.Stdio, .Process, .Env, .Fs]
+    caps: [.Stdio, .Process, .Env, .Fs, .Clock, .Random]
     deps: [
         Dep { name: "homelab_obs_core", source: .Path { path: "../core" }, caps: [] }
+        Dep { name: "homelab_obs_store", source: .Path { path: "../store" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "homelab_obs_pki", source: .Path { path: "../pki" }, caps: [.Process, .Fs, .Random] }
+        Dep { name: "homelab_obs_connect", source: .Path { path: "../connect" }, caps: [.Stdio, .Process, .Fs] }
         Dep { name: "mcp", source: .Blood }
         Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
 }

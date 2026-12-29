@@ -1,0 +1,55 @@
+# Reference Caddy configuration for homelab-mcp.
+# Splits mTLS MCP traffic (mcp.example.internal) from the browser Admin UI
+# (admin-mcp.example.internal) so neither plane shares an entry point.
+#
+# Prerequisites:
+#   - Set PROXY_SECRET in Caddy's environment (chmod 0600 drop-in).
+#   - Place the trusted client CA bundle at /etc/caddy/ca.crt.
+#   - Bind homelab-mcp to loopback (127.0.0.1:8080) only.
+
+mcp.example.internal {
+	tls {
+		client_auth {
+			mode require_and_verify
+			trust_pool file /etc/caddy/ca.crt
+		}
+	}
+
+	@mcp path /mcp
+	handle @mcp {
+		reverse_proxy 127.0.0.1:8080 {
+			# Strip any client-supplied trust headers before injecting verified values.
+			header_up -Client-Cert
+			header_up -X-Proxy-Secret
+			header_up Client-Cert ":{http.request.tls.client.certificate_der_base64}:"
+			header_up X-Proxy-Secret "{$PROXY_SECRET}"
+		}
+	}
+
+	handle {
+		respond "Not Found" 404
+	}
+}
+
+admin-mcp.example.internal {
+	tls internal
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+	}
+
+	@mcp path /mcp
+	handle @mcp {
+		respond "Not Found" 404
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:8080 {
+			header_up -Client-Cert
+			header_up -X-Proxy-Secret
+			header_up X-Proxy-Secret "{$PROXY_SECRET}"
+		}
+	}
+}
