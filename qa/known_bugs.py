@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Opt-in probes for known shipped bugs tracked in Forgejo issue #16.
+"""Opt-in probes for Forgejo issue #16 (fixed on master).
 
-Invoked via `./qa/run.sh --check-known-bugs`. Reports whether each tracked bug
-is still OPEN or has been FIXED (ready to promote into the mandatory QA gate).
-Exits 0 so default QA runs stay green while #16 is open.
+Invoked via `./qa/run.sh --check-known-bugs`. Verifies each #16 fix still holds
+and reports PASS/FIXED status. Exits 0 (informational) but prints OPEN if a
+regression is detected so it can be promoted back into the mandatory gate.
 """
 
 from __future__ import annotations
@@ -72,6 +72,7 @@ def ensure_binary(tmpdir: pathlib.Path) -> pathlib.Path:
         check=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        timeout=120,
     )
     return out_bin
 
@@ -103,7 +104,7 @@ def call_tool_once(binary: pathlib.Path, config_path: pathlib.Path, tool_name: s
 
 
 def main() -> int:
-    print("== Known Bug Probes (Forgejo issue #16) ==")
+    print("== Known Bug Probes (Forgejo issue #16 — fixed on master) ==")
     open_count = 0
     fixed_count = 0
 
@@ -111,10 +112,10 @@ def main() -> int:
         nonlocal open_count, fixed_count
         if still_open:
             open_count += 1
-            print(f"  [OPEN  {bug_id}] {detail}")
+            print(f"  [OPEN  {bug_id}] REGRESSION: {detail}")
         else:
             fixed_count += 1
-            print(f"  [FIXED {bug_id}] {detail} -> promote to mandatory regression gate")
+            print(f"  [PASS  {bug_id}] FIXED: {detail}")
 
     with tempfile.TemporaryDirectory(prefix="homelab-mcp-bug16-") as tmp:
         tmpdir = pathlib.Path(tmp)
@@ -180,7 +181,8 @@ def main() -> int:
             f"sanitize_output JSON gaps (multiline_leaked={ml_leaked}, double_escaped_leaked={dbl_leaked})",
         )
 
-    print(f"Known-bug probe summary: {open_count} open, {fixed_count} fixed (informational; exit 0)")
+    status = "ALL FIXED" if open_count == 0 else "REGRESSIONS DETECTED"
+    print(f"Known-bug probe summary: {status} ({fixed_count} pass, {open_count} open; informational, exit 0)")
     return 0
 
 
