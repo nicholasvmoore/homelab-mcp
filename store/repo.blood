@@ -1319,14 +1319,10 @@ pub fn checkpoint_and_backup(out_path: str) -> sql.sqlite.CheckpointStatus needs
         fail .InvalidInput
     }
     // Call lstat directly (never Fs.exists) so dangling symlinks and directories are rejected.
-    let bad_existing = try {
-        match try std.sys.Fs.lstat(out_path) {
-            .Ok(st) => (st.kind is .Symlink) || (st.kind is .Dir)
-            .Err(std.sys.IoError { kind: .NotFound, .. }) => false
-            .Err(_) => true
-        }
-    } catch {
-        _ => true
+    let bad_existing = match try std.sys.Fs.lstat(out_path) {
+        .Ok(st) => (st.kind is .Symlink) || (st.kind is .Dir)
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => false
+        .Err(_) => true
     }
     if bad_existing {
         fail .InvalidInput
