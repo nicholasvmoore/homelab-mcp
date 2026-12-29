@@ -1,0 +1,940 @@
+namespace homelab_obs_core
+
+priv fn repeat_ascii(ch: u8, count: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(count)
+    for _ in 0..count {
+        b.push_byte(ch)
+    }
+    b.to_str() ?? ""
+}
+
+priv fn qa_result_text(r: mcp.Tool.Result) -> str {
+    if r.content.is_empty() { return "" }
+    match r.content[0] {
+        .Text(t) => t.clone()
+        _ => ""
+    }
+}
+
+priv fn qa_full_config() -> ObsConfig {
+    ObsConfig {
+        server_name: "homelab-obs-qa",
+        max_output_bytes: 65_536,
+        resolvers: [
+            ResolverConfig { name: "lan_dns", ip: "192.0.2.1" },
+            ResolverConfig { name: "quad9", ip: "9.9.9.9" },
+        ],
+        prometheus: [
+            PrometheusConfig { name: "primary", ssh_target: "ops@192.0.2.10", url: "http://127.0.0.1:9090" },
+            PrometheusConfig { name: "secondary", ssh_target: "ops@198.51.100.10", url: "https://prom.example.internal:8443/prom" },
+        ],
+        proxmox: [
+            ProxmoxConfig { name: "pve1", ssh_target: "monitor@192.0.2.20" },
+            ProxmoxConfig { name: "pve2", ssh_target: "monitor@198.51.100.20" },
+        ],
+        probes: [
+            NamedProbeConfig {
+                name: "route_ok",
+                description: "Verify site A route",
+                ssh_target: "monitor@192.0.2.1",
+                command: "ip route get 198.51.100.10",
+                expect_contains: .Some("via 192.0.2.4"),
+            },
+            NamedProbeConfig {
+                name: "no_expect",
+                description: "Probe without expect_contains",
+                ssh_target: "monitor@192.0.2.1",
+                command: "uname -s",
+                expect_contains: .None,
+            },
+            NamedProbeConfig {
+                name: "expect_miss",
+                description: "Probe whose assertion fails",
+                ssh_target: "monitor@198.51.100.1",
+                command: "ip rule show",
+                expect_contains: .Some("MUST_BE_PRESENT"),
+            },
+        ],
+        upstreams: [
+            UpstreamConfig {
+                name: "forgejo",
+                description: "Read-only Forgejo MCP",
+                command: "/usr/local/bin/forgejo-mcp",
+                args: ["--read-only"],
+                allowed_tools: ["list_prs", "get_file"],
+                timeout_s: 10,
+            },
+            UpstreamConfig {
+                name: "metrics",
+                description: "",
+                command: "/usr/local/bin/metrics-mcp",
+                args: [],
+                allowed_tools: ["status"],
+                timeout_s: 5,
+            },
+        ],
+        tailscale_enabled: true,
+    }
+}
+
+// --- Dedicated QA layers ---
+
+layer ProbeRunner.QaHealthy: ProbeRunner {
+    fn prom_query(ssh_target: str, base_url: str, expr: str, timeout_s: u64) -> str fails { ProbeError } {
+        "{\"target\":\"$ssh_target\",\"url\":\"$base_url\",\"expr\":\"$expr\",\"timeout\":$timeout_s,\"auth\":\"Bearer prom_secret_xyz\"}"
+    }
+    fn dns_dig(name: str, resolver_ip: str, rtype: DnsType) -> str fails { ProbeError } {
+        if resolver_ip == "9.9.9.9" {
+            ";; ->>HEADER<<- opcode: QUERY, status: NXDOMAIN, id: 77\n;; flags: qr rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 1\n"
+        } else {
+            ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 77\n;; flags: qr aa rd ra; QUERY: 1, ANSWER: 2, AUTHORITY: 0, ADDITIONAL: 1\n$name. 60 IN ${rtype.as_str()} 192.0.2.10\n$name. 60 IN ${rtype.as_str()} 192.0.2.11\n"
+        }
+    }
+    fn ssh_exec(ssh_target: str, command: str) -> str fails { ProbeError } {
+        if command.contains("ip route get") {
+            "198.51.100.10 via 192.0.2.4 dev eth0 token=probe_leak_99"
+        } else if command.contains("uname -s") {
+            "Linux"
+        } else if command.contains("ip rule show") {
+            "0: from all lookup local"
+        } else if command.contains("pvesh get") {
+            "{\"node\":\"$ssh_target\",\"scope\":\"resources\",\"auth\":\"PVEAPIToken=monitor@pam!ro=pve_secret_1\"}"
+        } else if command.contains("pvesm status") {
+            "node=$ssh_target local active"
+        } else if command.contains("zpool list") {
+            "node=$ssh_target rpool 100G 20G 80G ONLINE"
+        } else {
+            "ok"
+        }
+    }
+    fn tailscale_status() -> str fails { ProbeError } {
+        "{\"BackendState\":\"Running\",\"access_token\":\"ts_secret_abc\"}"
+    }
+}
+
+layer ProbeRunner.QaFailing: ProbeRunner {
+    fn prom_query(_ssh_target: str, _base_url: str, _expr: str, _timeout_s: u64) -> str fails { ProbeError } {
+        fail ProbeError { message: "ssh connection refused" }
+    }
+    fn dns_dig(_name: str, _resolver_ip: str, _rtype: DnsType) -> str fails { ProbeError } {
+        fail ProbeError { message: "dig timed out" }
+    }
+    fn ssh_exec(_ssh_target: str, _command: str) -> str fails { ProbeError } {
+        fail ProbeError { message: "ssh host key verification failed" }
+    }
+    fn tailscale_status() -> str fails { ProbeError } {
+        fail ProbeError { message: "tailscaled not running" }
+    }
+}
+
+layer ProbeRunner.QaLongProbe: ProbeRunner {
+    fn prom_query(_ssh_target: str, _base_url: str, _expr: str, _timeout_s: u64) -> str fails { ProbeError } {
+        "ok"
+    }
+    fn dns_dig(_name: str, _resolver_ip: str, _rtype: DnsType) -> str fails { ProbeError } {
+        ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n"
+    }
+    fn ssh_exec(_ssh_target: str, _command: str) -> str fails { ProbeError } {
+        let pad = repeat_ascii('A', 3000)
+        "Bearer long_probe_secret $pad"
+    }
+    fn tailscale_status() -> str fails { ProbeError } {
+        "{}"
+    }
+}
+
+layer UpstreamRunner.QaTruncateAndRedact: UpstreamRunner {
+    fn call_tool(
+        _command: str,
+        _args: Vec<str>,
+        _timeout_s: u64,
+        tool_name: str,
+        _args_json: str,
+    ) -> str fails { ProbeError } {
+        let pad = repeat_ascii('Z', 1500)
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tool\":\"$tool_name\",\"secret\":\"Bearer up_big_tok\",\"pad\":\"$pad\"}}"
+    }
+}
+
+layer UpstreamRunner.QaLargeError: UpstreamRunner {
+    fn call_tool(
+        _command: str,
+        _args: Vec<str>,
+        _timeout_s: u64,
+        _tool_name: str,
+        _args_json: str,
+    ) -> str fails { ProbeError } {
+        let pad = repeat_ascii('E', 1500)
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"Basic big_basic_secret $pad\"}}"
+    }
+}
+
+// --- 1. validate_config and field validation boundaries ---
+
+test "qa: validate_config enforces exact max_output_bytes and upstream timeout_s bounds" {
+    assert (try validate_config(ObsConfig { max_output_bytes: 1023 })).is_err()
+    validate_config(ObsConfig { max_output_bytes: 1024 })?
+    validate_config(ObsConfig { max_output_bytes: 262_144 })?
+    assert (try validate_config(ObsConfig { max_output_bytes: 262_145 })).is_err()
+
+    assert (try validate_config(ObsConfig {
+        upstreams: [UpstreamConfig { name: "u1", command: "/bin/true", timeout_s: 0 }],
+    })).is_err()
+    validate_config(ObsConfig {
+        upstreams: [UpstreamConfig { name: "u1", command: "/bin/true", timeout_s: 1 }],
+    })?
+    validate_config(ObsConfig {
+        upstreams: [UpstreamConfig { name: "u1", command: "/bin/true", timeout_s: 20 }],
+    })?
+    assert (try validate_config(ObsConfig {
+        upstreams: [UpstreamConfig { name: "u1", command: "/bin/true", timeout_s: 21 }],
+    })).is_err()
+}
+
+test "qa: validate_ident enforces length 1..=64, no leading dash, and allowed charset" {
+    assert (try validate_ident("")).is_err()
+    validate_ident("a")?
+    validate_ident("A_0-z")?
+    validate_ident(repeat_ascii('x', 64))?
+    assert (try validate_ident(repeat_ascii('x', 65))).is_err()
+    assert (try validate_ident("-leading")).is_err()
+    assert (try validate_ident("has space")).is_err()
+    assert (try validate_ident("has.dot")).is_err()
+    assert (try validate_ident("has/slash")).is_err()
+    assert (try validate_ident("has;semi")).is_err()
+
+    // Server name validated via validate_ident
+    assert (try validate_config(ObsConfig { server_name: "" })).is_err()
+    assert (try validate_config(ObsConfig { server_name: "-bad" })).is_err()
+    assert (try validate_config(ObsConfig { server_name: repeat_ascii('s', 65) })).is_err()
+}
+
+test "qa: validate_config rejects duplicate names across all collections" {
+    assert (try validate_config(ObsConfig {
+        resolvers: [
+            ResolverConfig { name: "dns1", ip: "192.0.2.1" },
+            ResolverConfig { name: "dns1", ip: "192.0.2.2" },
+        ],
+    })).is_err()
+
+    assert (try validate_config(ObsConfig {
+        prometheus: [
+            PrometheusConfig { name: "p1", ssh_target: "ops@192.0.2.10" },
+            PrometheusConfig { name: "p1", ssh_target: "ops@192.0.2.11" },
+        ],
+    })).is_err()
+
+    assert (try validate_config(ObsConfig {
+        proxmox: [
+            ProxmoxConfig { name: "n1", ssh_target: "monitor@192.0.2.20" },
+            ProxmoxConfig { name: "n1", ssh_target: "monitor@192.0.2.21" },
+        ],
+    })).is_err()
+
+    assert (try validate_config(ObsConfig {
+        probes: [
+            NamedProbeConfig { name: "pr1", ssh_target: "monitor@192.0.2.1", command: "uptime" },
+            NamedProbeConfig { name: "pr1", ssh_target: "monitor@192.0.2.2", command: "uname -a" },
+        ],
+    })).is_err()
+
+    assert (try validate_config(ObsConfig {
+        upstreams: [
+            UpstreamConfig { name: "up1", command: "/bin/true", allowed_tools: ["t1"] },
+            UpstreamConfig { name: "up1", command: "/bin/true", allowed_tools: ["t2"] },
+        ],
+    })).is_err()
+
+    assert (try validate_config(ObsConfig {
+        upstreams: [
+            UpstreamConfig { name: "up1", command: "/bin/true", allowed_tools: ["dup", "dup"] },
+        ],
+    })).is_err()
+
+    // Same allowed tool name on two distinct upstreams is valid.
+    validate_config(ObsConfig {
+        upstreams: [
+            UpstreamConfig { name: "up1", command: "/bin/true", allowed_tools: ["status"] },
+            UpstreamConfig { name: "up2", command: "/bin/true", allowed_tools: ["status"] },
+        ],
+    })?
+}
+
+test "qa: validate_config enforces probe and upstream command, description, and arg limits" {
+    let ok_512 = repeat_ascii('a', 512)
+    let bad_513 = repeat_ascii('a', 513)
+    let ok_256 = repeat_ascii('d', 256)
+    let bad_257 = repeat_ascii('d', 257)
+
+    validate_config(ObsConfig {
+        probes: [NamedProbeConfig {
+            name: "p_max",
+            description: ok_256.clone(),
+            ssh_target: "monitor@192.0.2.1",
+            command: ok_512.clone(),
+        }],
+    })?
+    assert (try validate_config(ObsConfig {
+        probes: [NamedProbeConfig { name: "p_empty", ssh_target: "monitor@192.0.2.1", command: "" }],
+    })).is_err()
+    assert (try validate_config(ObsConfig {
+        probes: [NamedProbeConfig { name: "p_long_cmd", ssh_target: "monitor@192.0.2.1", command: bad_513.clone() }],
+    })).is_err()
+    assert (try validate_config(ObsConfig {
+        probes: [NamedProbeConfig { name: "p_ctrl_cmd", ssh_target: "monitor@192.0.2.1", command: "uptime\nid" }],
+    })).is_err()
+    assert (try validate_config(ObsConfig {
+        probes: [NamedProbeConfig { name: "p_long_desc", description: bad_257.clone(), ssh_target: "monitor@192.0.2.1", command: "uptime" }],
+    })).is_err()
+    assert (try validate_config(ObsConfig {
+        probes: [NamedProbeConfig { name: "p_ctrl_desc", description: "bad\tdesc", ssh_target: "monitor@192.0.2.1", command: "uptime" }],
+    })).is_err()
+
+    validate_config(ObsConfig {
+        upstreams: [UpstreamConfig {
+            name: "u_max",
+            description: ok_256,
+            command: ok_512.clone(),
+            args: [ok_512],
+            allowed_tools: ["check"],
+            timeout_s: 10,
+        }],
+    })?
+    assert (try validate_config(ObsConfig {
+        upstreams: [UpstreamConfig { name: "u_long_cmd", command: bad_513.clone() }],
+    })).is_err()
+    assert (try validate_config(ObsConfig {
+        upstreams: [UpstreamConfig { name: "u_ctrl_cmd", command: "/bin/true\n" }],
+    })).is_err()
+    assert (try validate_config(ObsConfig {
+        upstreams: [UpstreamConfig { name: "u_long_desc", description: bad_257, command: "/bin/true" }],
+    })).is_err()
+    assert (try validate_config(ObsConfig {
+        upstreams: [UpstreamConfig { name: "u_ctrl_desc", description: "line1\rline2", command: "/bin/true" }],
+    })).is_err()
+    assert (try validate_config(ObsConfig {
+        upstreams: [UpstreamConfig { name: "u_long_arg", command: "/bin/true", args: [bad_513] }],
+    })).is_err()
+    assert (try validate_config(ObsConfig {
+        upstreams: [UpstreamConfig { name: "u_ctrl_arg", command: "/bin/true", args: ["--flag\n--evil"] }],
+    })).is_err()
+}
+
+test "qa: validate_http_url and validate_ssh_target enforce syntax and bounds" {
+    validate_http_url("http://127.0.0.1:9090")?
+    validate_http_url("https://prom.example.internal:8443/v1/prom")?
+    validate_http_url("http://[::1]:9090")?
+    validate_http_url("http://${repeat_ascii('a', 249)}")?
+    assert (try validate_http_url("http://${repeat_ascii('a', 250)}")).is_err()
+
+    assert (try validate_http_url("ftp://192.0.2.1")).is_err()
+    assert (try validate_http_url("http://")).is_err()
+    assert (try validate_http_url("https://")).is_err()
+    assert (try validate_http_url("http://127.0.0.1:9090/")).is_err()
+    assert (try validate_http_url("https://prom.example.internal/")).is_err()
+    assert (try validate_http_url("http://127.0.0.1:9090?a=1")).is_err()
+    assert (try validate_http_url("http://127.0.0.1:9090#frag")).is_err()
+    assert (try validate_http_url("http://127.0.0.1:9090 space")).is_err()
+
+    validate_ssh_target("ops@192.0.2.10")?
+    validate_ssh_target("monitor_1@pve-1.example.internal")?
+    validate_ssh_target("ops@2001:db8::1")?
+    validate_ssh_target(repeat_ascii('h', 128))?
+    assert (try validate_ssh_target(repeat_ascii('h', 129))).is_err()
+    assert (try validate_ssh_target("")).is_err()
+    assert (try validate_ssh_target("-oProxyCommand=id")).is_err()
+    assert (try validate_ssh_target("ops@192.0.2.10 id")).is_err()
+    assert (try validate_ssh_target("ops@192.0.2.10;id")).is_err()
+    assert (try validate_ssh_target("ops@192.0.2.10/path")).is_err()
+}
+
+test "qa: validate_hostname and validate_query exact RFC 1123 and length boundaries" {
+    let _ = validate_hostname("a")?
+    let lbl63 = repeat_ascii('a', 63)
+    let _ = validate_hostname(lbl63.clone())?
+    assert (try validate_hostname(repeat_ascii('a', 64))).is_err()
+
+    // 63 + 1 + 63 + 1 + 63 + 1 + 61 = 253 bytes (valid RFC 1123 max).
+    let fqdn253 = "$lbl63.$lbl63.$lbl63.${repeat_ascii('b', 61)}"
+    assert fqdn253.len() == 253
+    let _ = validate_hostname(fqdn253)?
+    let fqdn254 = "$lbl63.$lbl63.$lbl63.${repeat_ascii('b', 62)}"
+    assert fqdn254.len() == 254
+    assert (try validate_hostname(fqdn254)).is_err()
+
+    assert (try validate_hostname(".example.internal")).is_err()
+    assert (try validate_hostname("example.internal.")).is_err()
+    assert (try validate_hostname("a-.example.internal")).is_err()
+    assert (try validate_hostname("a.-b.example.internal")).is_err()
+    assert (try validate_hostname("host-")).is_err()
+
+    let _ = validate_query("a", MAX_QUERY_BYTES)?
+    let _ = validate_query(repeat_ascii('q', MAX_QUERY_BYTES), MAX_QUERY_BYTES)?
+    assert (try validate_query(repeat_ascii('q', MAX_QUERY_BYTES + 1), MAX_QUERY_BYTES)).is_err()
+}
+
+// --- 2. @std.Json(deny_unknown_fields) coverage ---
+
+test "qa: deny_unknown_fields rejects unknown keys on ObsConfig and nested structs" {
+    assert (try std.json.decode<ObsConfig>(r#"{"unknown_top":1}"#)).is_err()
+    assert (try std.json.decode<ObsConfig>(r#"{"resolvers":[{"name":"r1","ip":"192.0.2.1","extra":true}]}"#)).is_err()
+    assert (try std.json.decode<ObsConfig>(r#"{"prometheus":[{"name":"p1","ssh_target":"ops@192.0.2.10","extra":true}]}"#)).is_err()
+    assert (try std.json.decode<ObsConfig>(r#"{"proxmox":[{"name":"n1","ssh_target":"monitor@192.0.2.20","extra":true}]}"#)).is_err()
+    assert (try std.json.decode<ObsConfig>(r#"{"probes":[{"name":"pr1","ssh_target":"monitor@192.0.2.1","command":"uptime","extra":1}]}"#)).is_err()
+    assert (try std.json.decode<ObsConfig>(r#"{"upstreams":[{"name":"u1","command":"/bin/true","extra":1}]}"#)).is_err()
+}
+
+test "qa: deny_unknown_fields rejects unknown keys on all 5 built-in tool argument structs" {
+    assert (try std.json.decode<DnsProbeArgs>(r#"{"name":"a.example.internal","resolver":"lan_dns","extra":1}"#)).is_err()
+    assert (try std.json.decode<PromQueryArgs>(r#"{"expr":"up","extra":1}"#)).is_err()
+    assert (try std.json.decode<ProxmoxInventoryArgs>(r#"{"scope":"resources","extra":1}"#)).is_err()
+    assert (try std.json.decode<RunProbeArgs>(r#"{"name":"route_ok","extra":1}"#)).is_err()
+    assert (try std.json.decode<TailnetStatusArgs>(r#"{"extra":1}"#)).is_err()
+
+    let cfg = qa_full_config()
+    provide { ProbeRunner.QaHealthy, UpstreamRunner.QaTruncateAndRedact } {
+        assert dispatch_raw(cfg, "dns_probe", r#"{"name":"a.example.internal","resolver":"lan_dns","extra":1}"#).status == .Error
+        assert dispatch_raw(cfg, "prom_query", r#"{"expr":"up","extra":1}"#).status == .Error
+        assert dispatch_raw(cfg, "proxmox_inventory", r#"{"scope":"resources","extra":1}"#).status == .Error
+        assert dispatch_raw(cfg, "run_probe", r#"{"extra":1}"#).status == .Error
+        assert dispatch_raw(cfg, "tailnet_status", r#"{"extra":1}"#).status == .Error
+    }
+}
+
+// --- 3. Deep built-in tool coverage ---
+
+test "qa: dns_probe covers all DnsType variants, case insensitivity, errors, and parse_dig_output" {
+    let cfg = qa_full_config()
+    provide { ProbeRunner.QaHealthy, UpstreamRunner.QaTruncateAndRedact } {
+        let cases: [(str, str)] = [
+            ("A", "A"),
+            ("a", "A"),
+            ("AAAA", "AAAA"),
+            ("aaaa", "AAAA"),
+            ("CNAME", "CNAME"),
+            ("cname", "CNAME"),
+            ("TXT", "TXT"),
+            ("txt", "TXT"),
+            ("PTR", "PTR"),
+            ("ptr", "PTR"),
+        ]
+        for i in 0..cases.len() {
+            let (raw_type, expected_type) = cases[i]
+            let args = "{\"name\":\"app.example.internal\",\"resolver\":\"lan_dns\",\"rtype\":\"$raw_type\"}"
+            let r = dispatch_raw(cfg, "dns_probe", args)
+            assert r.status == .Ok
+            let t = qa_result_text(r)
+            assert t.contains("\"rcode\":\"NOERROR\"")
+            assert t.contains("\"answer_count\":2")
+            assert t.contains(" IN $expected_type ")
+        }
+
+        assert dispatch_raw(cfg, "dns_probe", r#"{"name":"app.example.internal","resolver":"lan_dns","rtype":"MX"}"#).status == .Error
+        assert dispatch_raw(cfg, "dns_probe", r#"{"name":"app.example.internal","resolver":"lan_dns","rtype":"ANY"}"#).status == .Error
+        assert dispatch_raw(cfg, "dns_probe", r#"{"name":"app.example.internal","resolver":"missing"}"#).status == .Error
+    }
+
+    provide { ProbeRunner.QaFailing, UpstreamRunner.QaTruncateAndRedact } {
+        let r = dispatch_raw(cfg, "dns_probe", r#"{"name":"app.example.internal","resolver":"lan_dns"}"#)
+        assert r.status == .Error
+        assert qa_result_text(r).contains("dns_dig failed: dig timed out")
+    }
+
+    let empty = parse_dig_output("")
+    assert empty.rcode == "UNKNOWN"
+    assert empty.answer_count == 0
+    assert empty.answers.is_empty()
+
+    let servfail = parse_dig_output(";; ->>HEADER<<- opcode: QUERY, status: SERVFAIL, id: 9\n;; flags: qr rd ra; QUERY: 1, ANSWER: 0\n;ignored comment\n")
+    assert servfail.rcode == "SERVFAIL"
+    assert servfail.answer_count == 0
+    assert servfail.answers.is_empty()
+}
+
+test "qa: prom_query handles default vs explicit instance, timeout bounds, redaction, and errors" {
+    let cfg = qa_full_config()
+    provide { ProbeRunner.QaHealthy, UpstreamRunner.QaTruncateAndRedact } {
+        // Default instance uses index 0 and default timeout_s = 15.
+        let r_def = dispatch_raw(cfg, "prom_query", r#"{"expr":"up"}"#)
+        assert r_def.status == .Ok
+        let t_def = qa_result_text(r_def)
+        assert t_def.contains("ops@192.0.2.10")
+        assert t_def.contains("timeout\\\":15")
+        assert !t_def.contains("prom_secret_xyz")
+        assert t_def.contains("[REDACTED]")
+
+        // Explicit second instance and boundary timeouts 1 and 20.
+        let r_sec = dispatch_raw(cfg, "prom_query", r#"{"expr":"up","instance":"secondary","timeout_s":1}"#)
+        assert r_sec.status == .Ok
+        let t_sec = qa_result_text(r_sec)
+        assert t_sec.contains("ops@198.51.100.10")
+        assert t_sec.contains("timeout\\\":1")
+
+        let r_max = dispatch_raw(cfg, "prom_query", r#"{"expr":"up","timeout_s":20}"#)
+        assert r_max.status == .Ok
+
+        // Out-of-bounds timeouts, unknown instance, unconfigured service, oversized expr.
+        assert dispatch_raw(cfg, "prom_query", r#"{"expr":"up","timeout_s":0}"#).status == .Error
+        assert dispatch_raw(cfg, "prom_query", r#"{"expr":"up","timeout_s":21}"#).status == .Error
+        assert dispatch_raw(cfg, "prom_query", r#"{"expr":"up","instance":"ghost"}"#).status == .Error
+        assert dispatch_raw(ObsConfig {}, "prom_query", r#"{"expr":"up"}"#).status == .Error
+        let long_expr = "{\"expr\":\"${repeat_ascii('x', MAX_QUERY_BYTES + 1)}\"}"
+        assert dispatch_raw(cfg, "prom_query", long_expr).status == .Error
+    }
+
+    provide { ProbeRunner.QaFailing, UpstreamRunner.QaTruncateAndRedact } {
+        let r = dispatch_raw(cfg, "prom_query", r#"{"expr":"up"}"#)
+        assert r.status == .Error
+        assert qa_result_text(r).contains("prom_query failed: ssh connection refused")
+    }
+}
+
+test "qa: proxmox_inventory covers all 3 scopes, node selection, redaction, and errors" {
+    let cfg = qa_full_config()
+    provide { ProbeRunner.QaHealthy, UpstreamRunner.QaTruncateAndRedact } {
+        let r_res = dispatch_raw(cfg, "proxmox_inventory", r#"{"scope":"resources"}"#)
+        assert r_res.status == .Ok
+        let t_res = qa_result_text(r_res)
+        assert t_res.contains("monitor@192.0.2.20")
+        assert t_res.contains("resources")
+        assert !t_res.contains("pve_secret_1")
+        assert t_res.contains("[REDACTED]")
+
+        let r_sto = dispatch_raw(cfg, "proxmox_inventory", r#"{"scope":"storage","node":"pve2"}"#)
+        assert r_sto.status == .Ok
+        let t_sto = qa_result_text(r_sto)
+        assert t_sto.contains("monitor@198.51.100.20")
+        assert t_sto.contains("local active")
+
+        let r_zp = dispatch_raw(cfg, "proxmox_inventory", r#"{"scope":"zpools","node":"pve1"}"#)
+        assert r_zp.status == .Ok
+        assert qa_result_text(r_zp).contains("rpool")
+
+        assert dispatch_raw(cfg, "proxmox_inventory", r#"{"scope":"invalid"}"#).status == .Error
+        assert dispatch_raw(cfg, "proxmox_inventory", r#"{"scope":"RESOURCES"}"#).status == .Error
+        assert dispatch_raw(cfg, "proxmox_inventory", r#"{"scope":"resources","node":"missing"}"#).status == .Error
+        assert dispatch_raw(ObsConfig {}, "proxmox_inventory", r#"{"scope":"resources"}"#).status == .Error
+    }
+
+    provide { ProbeRunner.QaFailing, UpstreamRunner.QaTruncateAndRedact } {
+        let r = dispatch_raw(cfg, "proxmox_inventory", r#"{"scope":"zpools"}"#)
+        assert r.status == .Error
+        assert qa_result_text(r).contains("proxmox_inventory failed: ssh host key verification failed")
+    }
+}
+
+test "qa: run_probe covers single probe, expect_contains pass/fail, redaction, 2048 cap, and ProbeError" {
+    let cfg = qa_full_config()
+    provide { ProbeRunner.QaHealthy, UpstreamRunner.QaTruncateAndRedact } {
+        let r_ok = dispatch_raw(cfg, "run_probe", r#"{"name":"route_ok"}"#)
+        assert r_ok.status == .Ok
+        let t_ok = qa_result_text(r_ok)
+        assert t_ok.contains("\"all_ok\":true")
+        assert !t_ok.contains("probe_leak_99")
+        assert t_ok.contains("[REDACTED]")
+
+        let r_none = dispatch_raw(cfg, "run_probe", r#"{"name":"no_expect"}"#)
+        assert r_none.status == .Ok
+        assert qa_result_text(r_none).contains("\"all_ok\":true")
+
+        let r_miss = dispatch_raw(cfg, "run_probe", r#"{"name":"expect_miss"}"#)
+        assert r_miss.status == .Ok
+        let t_miss = qa_result_text(r_miss)
+        assert t_miss.contains("\"all_ok\":false")
+        assert t_miss.contains("\"ok\":false")
+
+        let r_all = dispatch_raw(cfg, "run_probe", r#"{}"#)
+        assert r_all.status == .Ok
+        let t_all = qa_result_text(r_all)
+        assert t_all.contains("\"all_ok\":false")
+        assert t_all.contains("\"route_ok\"")
+        assert t_all.contains("\"no_expect\"")
+        assert t_all.contains("\"expect_miss\"")
+
+        assert dispatch_raw(ObsConfig {}, "run_probe", r#"{}"#).status == .Error
+    }
+
+    provide { ProbeRunner.QaFailing, UpstreamRunner.QaTruncateAndRedact } {
+        let r_fail = dispatch_raw(cfg, "run_probe", r#"{"name":"route_ok"}"#)
+        assert r_fail.status == .Ok
+        let t_fail = qa_result_text(r_fail)
+        assert t_fail.contains("\"all_ok\":false")
+        assert t_fail.contains("ERROR: ssh host key verification failed")
+    }
+
+    provide { ProbeRunner.QaLongProbe, UpstreamRunner.QaTruncateAndRedact } {
+        let r_long = dispatch_raw(cfg, "run_probe", r#"{"name":"no_expect"}"#)
+        assert r_long.status == .Ok
+        let parsed = std.json.decode<RunProbesResponse>(qa_result_text(r_long))?
+        assert parsed.results.len() == 1
+        assert parsed.results[0].output.len() <= 2048
+        assert !parsed.results[0].output.contains("long_probe_secret")
+    }
+}
+
+test "qa: tailnet_status handles healthy redaction, disabled config, and ProbeError" {
+    let cfg = qa_full_config()
+    provide { ProbeRunner.QaHealthy, UpstreamRunner.QaTruncateAndRedact } {
+        let r = dispatch_raw(cfg, "tailnet_status", r#"{}"#)
+        assert r.status == .Ok
+        let t = qa_result_text(r)
+        assert t.contains("Running")
+        assert !t.contains("ts_secret_abc")
+        assert t.contains("[REDACTED]")
+
+        let disabled = ObsConfig { tailscale_enabled: false }
+        let r_dis = dispatch_raw(disabled, "tailnet_status", r#"{}"#)
+        assert r_dis.status == .Error
+        assert qa_result_text(r_dis).contains("disabled")
+    }
+
+    provide { ProbeRunner.QaFailing, UpstreamRunner.QaTruncateAndRedact } {
+        let r_err = dispatch_raw(cfg, "tailnet_status", r#"{}"#)
+        assert r_err.status == .Error
+        assert qa_result_text(r_err).contains("tailnet_status failed: tailscaled not running")
+    }
+}
+
+// --- 4. build_catalog modular combinations and annotations ---
+
+test "qa: build_catalog exposes exact modular subsets and read-only annotations" {
+    assert build_catalog(ObsConfig {})?.tools().len() == 0
+
+    assert build_catalog(ObsConfig {
+        resolvers: [ResolverConfig { name: "r1", ip: "192.0.2.1" }],
+    })?.tools().len() == 1
+
+    assert build_catalog(ObsConfig {
+        prometheus: [PrometheusConfig { name: "p1", ssh_target: "ops@192.0.2.10" }],
+    })?.tools().len() == 1
+
+    assert build_catalog(ObsConfig {
+        proxmox: [ProxmoxConfig { name: "n1", ssh_target: "monitor@192.0.2.20" }],
+    })?.tools().len() == 1
+
+    assert build_catalog(ObsConfig {
+        probes: [NamedProbeConfig { name: "pr1", ssh_target: "monitor@192.0.2.1", command: "uptime" }],
+    })?.tools().len() == 1
+
+    assert build_catalog(ObsConfig { tailscale_enabled: true })?.tools().len() == 1
+
+    // Upstream with empty allowed_tools exposes 0 tools.
+    assert build_catalog(ObsConfig {
+        upstreams: [UpstreamConfig { name: "empty_up", command: "/bin/true", allowed_tools: [] }],
+    })?.tools().len() == 0
+
+    // Upstreams only: 2 + 1 = 3 tools.
+    let up_only = ObsConfig {
+        upstreams: qa_full_config().upstreams,
+    }
+    let cat_up = build_catalog(up_only)?
+    assert cat_up.tools().len() == 3
+
+    // Full combined config: 5 built-in + 3 upstream = 8 tools, all read-only & non-destructive.
+    let cat_full = build_catalog(qa_full_config())?
+    let tools = cat_full.tools()
+    assert tools.len() == 8
+    let saw_forgejo_desc = false
+    let saw_metrics_desc = false
+    for i in 0..tools.len() {
+        if tools[i].name == "forgejo__list_prs" {
+            match tools[i].description {
+                .Some(d) => {
+                    assert d == "Read-only Forgejo MCP (list_prs)"
+                    saw_forgejo_desc = true
+                }
+                .None => assert false
+            }
+        } else if tools[i].name == "metrics__status" {
+            match tools[i].description {
+                .Some(d) => {
+                    assert d == "Proxied read-only tool 'status' from upstream MCP 'metrics'."
+                    saw_metrics_desc = true
+                }
+                .None => assert false
+            }
+        }
+        match tools[i].annotations {
+            .Some(ann) => {
+                assert ann.read_only_hint == .Some(true)
+                assert ann.destructive_hint == .Some(false)
+                assert ann.idempotent_hint == .Some(true)
+                assert ann.open_world_hint == .Some(false)
+            }
+            .None => assert false
+        }
+    }
+    assert saw_forgejo_desc
+    assert saw_metrics_desc
+}
+
+test "qa: sanitize_output preserves valid UTF-8 on multi-byte truncation boundaries" {
+    // Each e-acute is 2 UTF-8 bytes; 10 bytes total. Cutting at 5 must floor to 4 bytes.
+    let s = sanitize_output("ééééé", 5)
+    assert s.truncated
+    assert !s.redacted
+    assert s.text == "éé"
+    assert s.text.len() == 4
+}
+
+// --- 5. Aggregator deep tests ---
+
+test "qa: split_upstream_tool handles adversarial names and length boundaries" {
+    assert split_upstream_tool("").is_none()
+    assert split_upstream_tool("__").is_none()
+    assert split_upstream_tool("__tool").is_none()
+    assert split_upstream_tool("up__").is_none()
+    assert split_upstream_tool("up__-flag").is_none()
+    assert split_upstream_tool("-up__tool").is_none()
+    assert split_upstream_tool("up__bad.tool").is_none()
+    assert split_upstream_tool("up__bad/tool").is_none()
+
+    // Triple underscore splits at first `__`; `_b` is a valid ident (still blocked by allowlist).
+    match split_upstream_tool("a___b") {
+        .Some((u, t)) => {
+            assert u == "a"
+            assert t == "_b"
+        }
+        .None => assert false
+    }
+
+    match split_upstream_tool("Up-1__Tool-2_Z") {
+        .Some((u, t)) => {
+            assert u == "Up-1"
+            assert t == "Tool-2_Z"
+        }
+        .None => assert false
+    }
+
+    let ok64 = repeat_ascii('a', 64)
+    let bad65 = repeat_ascii('a', 65)
+    assert split_upstream_tool("${ok64}__${ok64}").is_some()
+    assert split_upstream_tool("${bad65}__tool").is_none()
+    assert split_upstream_tool("up__${bad65}").is_none()
+}
+
+test "qa: validate_upstream_args enforces exact 16384 byte boundary, nested JSON, and rejections" {
+    assert validate_upstream_args("")? == "{}"
+    assert validate_upstream_args("   ")? == "{}"
+
+    // Exact 16_384 bytes: `{"a":"` (6) + 16_376 'x' + `"}` (2) = 16_384.
+    let exact_ok = "{\"a\":\"${repeat_ascii('x', 16_376)}\"}"
+    assert exact_ok.len() == MAX_UPSTREAM_ARGS_BYTES
+    let enc_ok = validate_upstream_args(exact_ok)?
+    assert enc_ok.len() == MAX_UPSTREAM_ARGS_BYTES
+
+    let over_by_one = "{\"a\":\"${repeat_ascii('x', 16_377)}\"}"
+    assert over_by_one.len() == MAX_UPSTREAM_ARGS_BYTES + 1
+    assert (try validate_upstream_args(over_by_one)).is_err()
+
+    let nested = validate_upstream_args(r#"{"a":{"b":[1,true,false,null,"hi \"q\""]}}"#)?
+    assert nested.starts_with("{")
+    assert nested.contains("\"hi \\\"q\\\"\"")
+
+    // Non-object JSON values rejected.
+    assert (try validate_upstream_args("123")).is_err()
+    assert (try validate_upstream_args("true")).is_err()
+    assert (try validate_upstream_args("false")).is_err()
+    assert (try validate_upstream_args("null")).is_err()
+    assert (try validate_upstream_args("[1,2,3]")).is_err()
+
+    // Control characters rejected.
+    assert (try validate_upstream_args("{\"a\":\"x\ty\"}")).is_err()
+    let del_buf = std.bytes.Bytes.new()
+    del_buf.push_str("{\"a\":\"")
+    del_buf.push_byte(0x7F)
+    del_buf.push_str("\"}")
+    let del_str = del_buf.to_str() ?? ""
+    assert (try validate_upstream_args(del_str)).is_err()
+}
+
+test "qa: build_mcp_call_envelope emits valid 3-line NDJSON protocol sequence" {
+    let env = build_mcp_call_envelope("list_prs", r#"{"repo":"homelab-mcp"}"#)
+    assert env.ends_with("\n")
+    let lines: Vec<str> = []
+    for line in env.lines() {
+        if !line.is_empty() {
+            lines.push(line.clone())
+        }
+    }
+    assert lines.len() == 3
+    let v1 = std.json.decode<std.json.Value>(lines[0])?
+    let v2 = std.json.decode<std.json.Value>(lines[1])?
+    let v3 = std.json.decode<std.json.Value>(lines[2])?
+    assert std.json.encode(v1).contains("\"method\":\"initialize\"")
+    assert std.json.encode(v1).contains("\"id\":1")
+    assert std.json.encode(v2).contains("\"method\":\"notifications/initialized\"")
+    assert std.json.encode(v3).contains("\"method\":\"tools/call\"")
+    assert std.json.encode(v3).contains("\"id\":2")
+    assert std.json.encode(v3).contains("\"name\":\"list_prs\"")
+    assert std.json.encode(v3).contains("\"repo\":\"homelab-mcp\"")
+}
+
+test "qa: extract_mcp_call_response rejects string id 2 and handles noise and error responses" {
+    // String "2" is NOT numeric 2.
+    assert extract_mcp_call_response("{\"jsonrpc\":\"2.0\",\"id\":\"2\",\"result\":{\"bad\":true}}\n").is_none()
+    // Wrong jsonrpc version.
+    assert extract_mcp_call_response("{\"jsonrpc\":\"1.0\",\"id\":2,\"result\":{}}\n").is_none()
+    // Neither result nor error.
+    assert extract_mcp_call_response("{\"jsonrpc\":\"2.0\",\"id\":2}\n").is_none()
+    // JSON array ignored.
+    assert extract_mcp_call_response("[1,2,3]\n").is_none()
+
+    // Error response with noise before and second id:2 after -> picks first valid id:2.
+    let noisy = "boot log\n\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":\"2\",\"result\":{\"str\":true}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32602,\"message\":\"first\"}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"second\":true}}\n"
+    match extract_mcp_call_response(noisy) {
+        .Some(line) => {
+            assert line.contains("\"first\"")
+            assert !line.contains("\"second\"")
+        }
+        .None => assert false
+    }
+}
+
+test "qa: handle_upstream_call bounds and redacts oversized ok and JSON-RPC error outputs" {
+    let cfg = ObsConfig {
+        max_output_bytes: 1024,
+        upstreams: [
+            UpstreamConfig {
+                name: "forgejo",
+                command: "/bin/true",
+                allowed_tools: ["list_prs"],
+                timeout_s: 10,
+            },
+        ],
+    }
+
+    provide { ProbeRunner.QaHealthy, UpstreamRunner.QaTruncateAndRedact } {
+        let r = dispatch_raw(cfg, "forgejo__list_prs", r#"{}"#)
+        assert r.status == .Ok
+        let out = std.json.decode<SanitizedOutput>(qa_result_text(r))?
+        assert out.truncated
+        assert out.redacted
+        assert out.text.len() <= 1024
+        assert !out.text.contains("up_big_tok")
+        assert out.text.contains("[REDACTED]")
+    }
+
+    provide { ProbeRunner.QaHealthy, UpstreamRunner.QaLargeError } {
+        let r = dispatch_raw(cfg, "forgejo__list_prs", r#"{}"#)
+        assert r.status == .Error
+        let msg = qa_result_text(r)
+        assert !msg.contains("big_basic_secret")
+        assert msg.contains("[REDACTED]")
+        // Error prefix + sanitized payload <= prefix + 1024.
+        assert msg.len() <= 1024 + 80
+    }
+}
+
+// --- 6. Randomized property tests ---
+
+test "qa: prop percent_encode encodes all ASCII bytes strictly to RFC 3986 safe chars" (seed: u64, mut random: std.Tape) {
+    let b = std.bytes.Bytes.new()
+    let len = 1 + random.pick(64)
+    for _ in 0..len {
+        let ch: u8 = random.pick(128).to_u8()
+        b.push_byte(ch)
+    }
+    let payload = b.to_str() ?? ""
+    let enc = percent_encode(payload)
+    let i: u64 = 0
+    while i < enc.len() {
+        let c = enc.byte(i)
+        if c == '%' {
+            assert i + 2 < enc.len()
+            let h1 = enc.byte(i + 1)
+            let h2 = enc.byte(i + 2)
+            let ok1 = (h1 >= '0' && h1 <= '9') || (h1 >= 'A' && h1 <= 'F')
+            let ok2 = (h2 >= '0' && h2 <= '9') || (h2 >= 'A' && h2 <= 'F')
+            assert ok1 && ok2
+            i += 3
+        } else {
+            let unreserved = (c >= 'a' && c <= 'z')
+                || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9')
+                || c == '-'
+                || c == '_'
+                || c == '.'
+                || c == '~'
+            assert unreserved
+            i += 1
+        }
+    }
+}
+
+test "qa: prop sanitize_output redacts case-insensitive header and key prefixes under any cap" (seed: u64, mut random: std.Tape) {
+    let prefixes = [
+        "bearer ",
+        "BEARER ",
+        "Bearer   ",
+        "basic ",
+        "BASIC ",
+        "pveapitoken=",
+        "PVEAPIToken=",
+        "token=",
+        "TOKEN=",
+    ]
+    let pref = prefixes[random.pick(prefixes.len())]
+    let cap = 8 + random.pick(248)
+    let secret = "sEcReT_qa_${seed}_tok"
+    let raw = "hdr=${pref}${secret} tail_data_0123456789"
+    let out = sanitize_output(raw, cap)
+    assert out.redacted
+    assert out.text.len() <= cap
+    assert !out.text.contains(secret)
+}
+
+test "qa: prop sanitize_output redacts JSON and wire-escaped secret keys under any cap" (seed: u64, mut random: std.Tape) {
+    let keys = ["token", "TOKEN", "access_token", "ACCESS_TOKEN", "refresh_token", "Refresh_Token"]
+    let k = keys[random.pick(keys.len())]
+    let escaped = random.pick(2) == 1
+    let spaced = random.pick(2) == 1
+    let cap = 12 + random.pick(244)
+    let secret = "json_qa_${seed}_val"
+    let sep = if spaced { " : " } else { ":" }
+    let raw = if escaped {
+        "{\\\"$k\\\"$sep\\\"$secret\\\",\\\"ok\\\":true}"
+    } else {
+        "{\"$k\"$sep\"$secret\",\"ok\":true}"
+    }
+    let out = sanitize_output(raw, cap)
+    assert out.redacted
+    assert out.text.len() <= cap
+    assert !out.text.contains(secret)
+}
+
+test "qa: prop validate_config rejects all ASCII control characters in commands and args" (seed: u64, mut random: std.Tape) {
+    let ctrl: u8 = if random.pick(33) == 32 { 0x7F } else { random.pick(32).to_u8() }
+    let b = std.bytes.Bytes.new()
+    b.push_str("cmd_")
+    b.push_byte(ctrl)
+    b.push_str("_end")
+    let bad = b.to_str() ?? "\n"
+
+    assert (try validate_config(ObsConfig {
+        probes: [NamedProbeConfig { name: "p1", ssh_target: "monitor@192.0.2.1", command: bad.clone() }],
+    })).is_err()
+    assert (try validate_config(ObsConfig {
+        probes: [NamedProbeConfig { name: "p1", description: bad.clone(), ssh_target: "monitor@192.0.2.1", command: "uptime" }],
+    })).is_err()
+    assert (try validate_config(ObsConfig {
+        upstreams: [UpstreamConfig { name: "u1", command: bad.clone() }],
+    })).is_err()
+    assert (try validate_config(ObsConfig {
+        upstreams: [UpstreamConfig { name: "u1", description: bad.clone(), command: "/bin/true" }],
+    })).is_err()
+    assert (try validate_config(ObsConfig {
+        upstreams: [UpstreamConfig { name: "u1", command: "/bin/true", args: [bad] }],
+    })).is_err()
+}
+
+test "qa: prop validate_http_url rejects shell and query metacharacters" (seed: u64, mut random: std.Tape) {
+    let bad_chars: [u8] = [' ', ';', '|', '&', '$', '`', '\'', '"', '?', '#', '\\', '<', '>', '(', ')', '{', '}']
+    let pick = bad_chars[random.pick(bad_chars.len())]
+    let b = std.bytes.Bytes.new()
+    b.push_str("http://127.0.0.1:9090/path")
+    b.push_byte(pick)
+    b.push_str("end")
+    let bad_url = b.to_str() ?? "http://bad space"
+    assert (try validate_http_url(bad_url)).is_err()
+}
