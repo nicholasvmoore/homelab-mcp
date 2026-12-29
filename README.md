@@ -24,15 +24,28 @@ A modular, strictly **read-only** Model Context Protocol (MCP) server for homela
 1. Install [Blood](https://github.com/anomalyco/blood) (`0.0.24`+) and Clang 16+.
 2. Build and test:
    ```sh
-   blood pkg lock
+   blood pkg fetch
    blood test
    blood check
-   blood build homelab_obs_mcp.main -o ./homelab-obs-mcp
+   blood build homelab_obs_mcp.main -o ./homelab-mcp
    ```
 3. Copy `config.example.json` to `~/.config/homelab-obs-mcp/config.json` and customize your resolvers, Prometheus/Proxmox hosts, and read-only probes.
 4. Register in your MCP client (e.g., T3 Code or OpenCode) as a stdio server:
-   - **Command:** `/path/to/homelab-obs-mcp`
+   - **Command:** `/path/to/homelab-mcp` (invoked with zero arguments or `stdio --config /path/to/config.json`)
    - **Env:** `HOMELAB_OBS_CONFIG=/path/to/config.json`
+
+## Administrative CLI and deployment
+
+The single `homelab-mcp` binary also includes local administration, PKI, IAM, and mTLS client bridge subcommands. Pass `--json` for structured output or `--help` on any command group:
+
+- `bootstrap` and `break-glass`: initialize or recover the local admin account using a `0600` password file hashed via `/usr/bin/openssl passwd -6 -stdin`.
+- `config import|export|validate`: validate and sync `ObsConfig` JSON with the SQLite store.
+- `ca show|import|init-local|crl`: import an existing CA certificate, create a local EC P-256 CA, and export CRLs.
+- `client`, `cert`, `role`, and `iam evaluate`: manage principals, sign CSRs or issue `0600` PKCS#12 bundles, manage RBAC policies with last-admin protection, and evaluate policy decisions.
+- `upstream`, `module`, `audit list`, and `backup`: configure external upstreams, built-in observability modules, inspect the audit ring buffer, and create atomic `0600` SQLite backups.
+- `connect`: bridge a local stdio MCP client to a remote mTLS gateway over `/usr/bin/curl`.
+
+See [ops/DEPLOYMENT.md](ops/DEPLOYMENT.md) for the single-binary release build, hardened `systemd` unit ([ops/homelab-mcp.service](ops/homelab-mcp.service)), Caddy mTLS split-vhost configuration ([ops/Caddyfile.example](ops/Caddyfile.example)), and backup/restore steps.
 
 ## Extending
 
