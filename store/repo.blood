@@ -1275,6 +1275,39 @@ pub fn get_overview_counts() -> OverviewCounts needs { sql.Db, sql.sqlite.Sqlite
     }
 }
 
+priv fn resolve_backup_dest(out_path: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    if out_path.ends_with("/") {
+        fail .InvalidInput
+    }
+    let last_slash: Option<u64> = .None
+    for i in 0..out_path.len() {
+        if out_path.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    let (parent_raw, file_name) = match last_slash {
+        .Some(pos) => {
+            let p = if pos == 0 { "/" } else { out_path[0..pos].clone() }
+            let f = out_path[(pos + 1)..out_path.len()].clone()
+            (move p, move f)
+        }
+        .None => (".", out_path.clone())
+    }
+    if file_name.is_empty() || file_name == "." || file_name == ".." {
+        fail .InvalidInput
+    }
+    let parent_resolved = try {
+        std.sys.Fs.resolve(parent_raw)?
+    } catch {
+        std.sys.IoError { .. } => fail StoreError.InvalidInput
+    }
+    if parent_resolved == "/" {
+        "/$file_name"
+    } else {
+        "$parent_resolved/$file_name"
+    }
+}
+
 /// Checkpoint the WAL (`TRUNCATE`) and atomically copy the consistent main
 /// database file to `out_path` with mode `0600` under an immediate write-lock guard.
 pub fn checkpoint_and_backup(out_path: str) -> sql.sqlite.CheckpointStatus needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { StoreError } {
@@ -1285,17 +1318,17 @@ pub fn checkpoint_and_backup(out_path: str) -> sql.sqlite.CheckpointStatus needs
     {
         fail .InvalidInput
     }
-    let out_is_symlink = try {
-        if std.sys.Fs.exists(out_path)? {
-            let st = std.sys.Fs.lstat(out_path)?
-            st.kind is .Symlink
-        } else {
-            false
+    // Call lstat directly (never Fs.exists) so dangling symlinks and directories are rejected.
+    let bad_existing = try {
+        match try std.sys.Fs.lstat(out_path) {
+            .Ok(st) => (st.kind is .Symlink) || (st.kind is .Dir)
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => false
+            .Err(_) => true
         }
     } catch {
-        std.sys.IoError { .. } => fail StoreError.InvalidInput
+        _ => true
     }
-    if out_is_symlink {
+    if bad_existing {
         fail .InvalidInput
     }
 
@@ -1331,11 +1364,7 @@ pub fn checkpoint_and_backup(out_path: str) -> sql.sqlite.CheckpointStatus needs
     } catch {
         std.sys.IoError { .. } => fail StoreError.Io
     }
-    let out_resolved = try {
-        std.sys.Fs.resolve(out_path)?
-    } catch {
-        std.sys.IoError { .. } => fail StoreError.InvalidInput
-    }
+    let out_resolved = resolve_backup_dest(out_path)?
     let wal_path = "${src_resolved}-wal"
     let shm_path = "${src_resolved}-shm"
     if out_resolved == src_resolved || out_resolved == wal_path || out_resolved == shm_path {

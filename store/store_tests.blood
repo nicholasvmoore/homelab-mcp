@@ -726,17 +726,32 @@ test "store: real file WAL DB has zero idle disk writes and checkpoint_and_backu
                 _ => assert false
             }
 
-            // Pre-create backup_path with default 0644 permissions so we prove atomic replacement
+            // 1. Checkpoint and create a brand-new backup at a non-existent destination path.
+            let fresh_backup_path = "${tmp.path()}/fresh-backup.db"
+            assert !std.sys.Fs.exists(fresh_backup_path)?
+            let ckpt_fresh = checkpoint_and_backup(fresh_backup_path)?
+            assert ckpt_fresh.busy == 0
+            let fresh_st = std.sys.Fs.stat(fresh_backup_path)?
+            assert (fresh_st.mode & 0o777u16) == 0o600u16
+
+            // 2. Pre-create backup_path with default 0644 permissions so we prove atomic replacement
             // strictly enforces 0600 even when overwriting an existing file.
             let pre_fd = std.sys.Fs.open(backup_path, .Truncate)?
             std.sys.Fs.close_quiet(move pre_fd)
 
-            // Checkpoint and create standalone backup.
+            // Checkpoint and overwrite existing backup atomically with mode 0600.
             let ckpt = checkpoint_and_backup(backup_path)?
             assert ckpt.busy == 0
         }
 
-        // Open the backup file independently (without any -wal/-shm sidecars), verify 0600 mode & contents.
+        // Open both the fresh backup and overwritten backup independently, verifying 0600 mode & contents.
+        let fresh_backup_check = "${tmp.path()}/fresh-backup.db"
+        assert std.sys.Fs.exists(fresh_backup_check)?
+        provide { sql.sqlite.Open(fresh_backup_check, readers: 0, busy_ms: 2_000) } {
+            assert init_schema()? == 0
+            let restored_fresh = export_obs_config()?
+            assert restored_fresh == cfg
+        }
         assert std.sys.Fs.exists(backup_path)?
         let backup_st = std.sys.Fs.stat(backup_path)?
         assert (backup_st.mode & 0o777u16) == 0o600u16
