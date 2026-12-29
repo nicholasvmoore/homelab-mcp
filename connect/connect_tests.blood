@@ -1,0 +1,209 @@
+namespace homelab_obs_connect
+
+priv fn valid_cfg() -> ConnectConfig {
+    ConnectConfig {
+        url: "https://mcp.example.internal/mcp",
+        cert_path: "/etc/homelab-mcp/client.crt",
+        key_path: "/etc/homelab-mcp/client.key",
+        ca_path: "/etc/homelab-mcp/ca.crt",
+        timeout_s: 30,
+        max_message_bytes: 262_144,
+    }
+}
+
+priv fn run_chmod(mode: str, path: str) -> () needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/usr/bin/chmod")
+    cmd.args.push(mode.clone())
+    cmd.args.push("--")
+    cmd.args.push(path.clone())
+    cmd.timeout_ns = 10_000_000_000
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "validate_connect_config accepts valid HTTPS config and rejects invalid inputs" {
+    assert (try validate_connect_config(valid_cfg())) is .Ok(_)
+
+    // Reject http:// (plaintext)
+    let c_http = valid_cfg()
+    c_http.url = "http://mcp.example.internal/mcp"
+    assert (try validate_connect_config(c_http)) is .Err(_)
+
+    // Reject missing host
+    let c_nohost = valid_cfg()
+    c_nohost.url = "https://"
+    assert (try validate_connect_config(c_nohost)) is .Err(_)
+
+    // Reject whitespace and control characters
+    let c_space = valid_cfg()
+    c_space.url = "https://mcp.example.internal/mcp --insecure"
+    assert (try validate_connect_config(c_space)) is .Err(_)
+
+    let c_nl = valid_cfg()
+    c_nl.url = "https://mcp.example.internal/mcp\n"
+    assert (try validate_connect_config(c_nl)) is .Err(_)
+
+    // Reject empty or option-like paths
+    let c_empty_key = valid_cfg()
+    c_empty_key.key_path = ""
+    assert (try validate_connect_config(c_empty_key)) is .Err(_)
+
+    let c_dash_cert = valid_cfg()
+    c_dash_cert.cert_path = "-k"
+    assert (try validate_connect_config(c_dash_cert)) is .Err(_)
+
+    // Reject ':' in cert_path and key_path (prevents curl engine/passphrase syntax)
+    let c_colon_cert = valid_cfg()
+    c_colon_cert.cert_path = "pkcs11:object=client"
+    assert (try validate_connect_config(c_colon_cert)) is .Err(_)
+
+    let c_colon_key = valid_cfg()
+    c_colon_key.key_path = "/tmp/client.key:pass"
+    assert (try validate_connect_config(c_colon_key)) is .Err(_)
+
+    // Reject out-of-range timeouts
+    let c_t0 = valid_cfg()
+    c_t0.timeout_s = 0
+    assert (try validate_connect_config(c_t0)) is .Err(_)
+
+    let c_t121 = valid_cfg()
+    c_t121.timeout_s = 121
+    assert (try validate_connect_config(c_t121)) is .Err(_)
+
+    // Reject out-of-range max_message_bytes
+    let c_small = valid_cfg()
+    c_small.max_message_bytes = 512
+    assert (try validate_connect_config(c_small)) is .Err(_)
+}
+
+test "extract_response_json handles direct JSON, SSE frames, and empty bodies" {
+    // Empty body (202 Accepted for JSON-RPC notification)
+    assert extract_response_json("")? == ""
+    assert extract_response_json("   \r\n  ")? == ""
+
+    // Direct JSON (compact and pretty-printed)
+    let direct = extract_response_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}")?
+    assert direct == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}"
+
+    let pretty = extract_response_json("{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 2,\n  \"result\": {}\n}")?
+    assert !pretty.contains("\n")
+    assert pretty == "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}"
+
+    // SSE frame with event header and comments
+    let sse = ": keepalive\r\nevent: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[]}}\r\n\r\n"
+    let from_sse = extract_response_json(sse)?
+    assert from_sse == "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[]}}"
+
+    // Multi-event SSE (notification followed by response)
+    let multi_sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"done\":true}}\n\n"
+    let from_multi = extract_response_json(multi_sse)?
+    assert from_multi == "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"done\":true}}"
+
+    // Non-JSON / SSE without data fails
+    assert (try extract_response_json("event: ping\n\n")) is .Err(_)
+    assert (try extract_response_json("not json at all")) is .Err(_)
+}
+
+test "check_key_permissions refuses 0644 and 0640 and accepts 0600" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.new_in("/tmp", "homelab-connect-perms-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let key_file = td.join("client.key")?
+        std.sys.write_text(key_file, "placeholder-key-material-for-perm-test\n")?
+
+        run_chmod("0644", key_file)?
+        assert (try check_key_permissions(key_file)) is .Err(_)
+
+        run_chmod("0640", key_file)?
+        assert (try check_key_permissions(key_file)) is .Err(_)
+
+        run_chmod("0600", key_file)?
+        assert (try check_key_permissions(key_file)) is .Ok(_)
+
+        // Directory is also rejected
+        assert (try check_key_permissions(td.path())) is .Err(_)
+    }
+}
+
+test "run_bounded_io reads within cap and aborts child on stdout overflow" {
+    provide { std.sys.SystemProcess } {
+        let cmd_ok = std.sys.command("/usr/bin/cat")
+        cmd_ok.timeout_ns = 10_000_000_000
+        let echoed = run_bounded_io(cmd_ok, "{\"ok\":true}", 64)?
+        assert echoed == "{\"ok\":true}"
+
+        let cmd_over = std.sys.command("/usr/bin/cat")
+        cmd_over.timeout_ns = 10_000_000_000
+        let big = std.bytes.Bytes.with_capacity(2048)
+        for _ in 0..2048 {
+            big.push_byte('a')
+        }
+        let big_str = big.to_str() ?? ""
+        assert (try run_bounded_io(cmd_over, big_str, 512)) is .Err(_)
+    }
+}
+
+test "run_stdio_bridge handles EOF cleanly and rejects invalid config or loose key" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let td = std.r#test.TempDir.new_in("/tmp", "homelab-connect-bridge-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let key_file = td.join("client.key")?
+        std.sys.write_text(key_file, "placeholder\n")?
+        run_chmod("0600", key_file)?
+
+        let cfg = ConnectConfig {
+            url: "https://mcp.example.internal/mcp",
+            cert_path: td.join("client.crt")?,
+            key_path: key_file.clone(),
+            ca_path: td.join("ca.crt")?,
+        }
+        // Empty stdin (immediate EOF) exits 0 cleanly.
+        assert run_stdio_bridge(cfg) == 0
+
+        // Plaintext HTTP URL is rejected upfront with exit 1.
+        let bad_cfg = ConnectConfig {
+            url: "http://mcp.example.internal/mcp",
+            cert_path: td.join("client.crt")?,
+            key_path: key_file.clone(),
+            ca_path: td.join("ca.crt")?,
+        }
+        assert run_stdio_bridge(bad_cfg) == 1
+
+        // Loose key permissions (0644) are rejected upfront with exit 1.
+        run_chmod("0644", key_file)?
+        assert run_stdio_bridge(cfg) == 1
+
+    }
+}
+
+test "ConnectConfig JSON decoding rejects unknown fields" {
+    let good = "{\"url\":\"https://mcp.example.internal/mcp\",\"cert_path\":\"/tmp/c.crt\",\"key_path\":\"/tmp/c.key\",\"ca_path\":\"/tmp/ca.crt\"}"
+    let parsed = std.json.decode<ConnectConfig>(good)?
+    assert parsed.timeout_s == 30
+    assert parsed.max_message_bytes == 262_144
+
+    let bad = "{\"url\":\"https://mcp.example.internal/mcp\",\"cert_path\":\"/tmp/c.crt\",\"key_path\":\"/tmp/c.key\",\"ca_path\":\"/tmp/ca.crt\",\"insecure\":true}"
+    assert (try std.json.decode<ConnectConfig>(bad)) is .Err(_)
+}
+
+test "property: validate_connect_config rejects non-https URLs and control chars" {
+    verify.property(seed: 202, trials: 200) { mut t =>
+        let len = t.uint_span(1, 24)
+        let buf = std.bytes.Bytes.with_capacity(len)
+        let has_bad = false
+        for _ in 0..len {
+            let b = t.uint_span(0, 127).to_u8()
+            if b <= 0x20 || b == 0x7F {
+                has_bad = true
+            }
+            buf.push_byte(b)
+        }
+        let tail = buf.to_str() ?? ""
+        let cfg = valid_cfg()
+        cfg.url = "https://mcp.example.internal/$tail"
+        if has_bad {
+            (try validate_connect_config(cfg)) is .Err(_)
+        } else {
+            true
+        }
+    }
+}

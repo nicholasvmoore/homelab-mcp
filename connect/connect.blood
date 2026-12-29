@@ -1,0 +1,421 @@
+namespace homelab_obs_connect
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ConnectError {
+    pub message: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ConnectConfig {
+    pub url: str
+    pub cert_path: str
+    pub key_path: str
+    pub ca_path: str
+    pub timeout_s: u64 = 30
+    pub max_message_bytes: u64 = 262_144
+}
+
+priv const CURL_BIN: str = "/usr/bin/curl"
+priv const READ_CHUNK_BYTES: u64 = 65_536
+
+priv fn has_control_char(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7F {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trim_ascii_whitespace(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n {
+        let b = s.byte(start)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            start += 1
+        } else {
+            break
+        }
+    }
+    let end = n
+    while end > start {
+        let b = s.byte(end - 1)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    s[start..end].clone()
+}
+
+priv fn scrub_error_message(raw: str, max_bytes: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(if raw.len() > max_bytes { max_bytes } else { raw.len() })
+    for i in 0..raw.len() {
+        if out.len() >= max_bytes {
+            break
+        }
+        let b = raw.byte(i)
+        if b < 0x20 || b == 0x7F {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    trim_ascii_whitespace(out.to_str() ?? "")
+}
+
+priv fn validate_path(path: str, label: str, forbid_colon: bool) -> () fails { ConnectError } {
+    if path.is_empty() || path.len() > 1024 {
+        fail ConnectError { message: "$label must be 1..=1024 bytes" }
+    }
+    if path.byte(0) == '-' {
+        fail ConnectError { message: "$label must not start with '-'" }
+    }
+    if has_control_char(path) {
+        fail ConnectError { message: "$label contains control characters" }
+    }
+    if forbid_colon && path.contains(":") {
+        fail ConnectError { message: "$label must not contain ':'" }
+    }
+}
+
+pub fn validate_connect_config(cfg: ConnectConfig) -> () fails { ConnectError } {
+    if !cfg.url.starts_with("https://") {
+        fail ConnectError { message: "connect URL must start with https://" }
+    }
+    if cfg.url.len() <= 8 || cfg.url.len() > 2048 {
+        fail ConnectError { message: "connect URL length out of bounds" }
+    }
+    let first_host_byte = cfg.url.byte(8)
+    if first_host_byte == '/' || first_host_byte == ':' || first_host_byte == '?' || first_host_byte == '#' {
+        fail ConnectError { message: "connect URL must include a valid host" }
+    }
+    for i in 0..cfg.url.len() {
+        let b = cfg.url.byte(i)
+        if b <= 0x20 || b >= 0x7F {
+            fail ConnectError { message: "connect URL must contain only printable ASCII without whitespace" }
+        }
+    }
+
+    validate_path(cfg.cert_path, "cert_path", true)?
+    validate_path(cfg.key_path, "key_path", true)?
+    validate_path(cfg.ca_path, "ca_path", false)?
+
+    if cfg.timeout_s < 1 || cfg.timeout_s > 120 {
+        fail ConnectError { message: "timeout_s must be in 1..=120" }
+    }
+    if cfg.max_message_bytes < 1024 || cfg.max_message_bytes > 4_194_304 {
+        fail ConnectError { message: "max_message_bytes must be in 1024..=4194304" }
+    }
+}
+
+pub fn check_key_permissions(key_path: str) -> () needs { std.sys.Fs } fails { ConnectError } {
+    validate_path(key_path, "key_path", true)?
+    let resolved = try {
+        std.sys.Fs.resolve(key_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ConnectError { message: "cannot resolve key_path $key_path: $kind" }
+    }
+    let st = try {
+        std.sys.Fs.stat(resolved)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ConnectError { message: "cannot stat key_path $key_path: $kind" }
+    }
+    if st.kind != .File {
+        fail ConnectError { message: "key_path $key_path must be a regular file" }
+    }
+    if st.mode == 0u16 {
+        fail ConnectError { message: "cannot verify POSIX file permissions for key_path $key_path" }
+    }
+    if (st.mode & 63u16) != 0u16 {
+        fail ConnectError { message: "private key $key_path has insecure permissions (group/world bits set; chmod 0600 required)" }
+    }
+}
+
+priv fn compact_json_line(payload: str) -> str fails { ConnectError } {
+    let doc = try {
+        std.json.Doc.parse(payload)?
+    } catch {
+        std.json.Bad { .. } => fail ConnectError { message: "response payload is not valid JSON" }
+    }
+    doc.encode()
+}
+
+pub fn extract_response_json(raw_body: str) -> str fails { ConnectError } {
+    let trimmed = trim_ascii_whitespace(raw_body)
+    if trimmed.is_empty() {
+        return ""
+    }
+    let first = trimmed.byte(0)
+    if first == '{' || first == '[' {
+        return compact_json_line(trimmed)?
+    }
+
+    // Parse SSE (text/event-stream) frames and extract the last JSON-RPC `data:` payload.
+    let cur = std.bytes.Bytes.new()
+    let has_data = false
+    let last_json = ""
+
+    for line in raw_body.lines() {
+        let clean = if line.ends_with("\r") { line[0..(line.len() - 1)] } else { line }
+        if clean.is_empty() {
+            if has_data {
+                let event_text = trim_ascii_whitespace(cur.to_str() ?? "")
+                if !event_text.is_empty() {
+                    last_json = compact_json_line(event_text)?
+                }
+                cur.clear()
+                has_data = false
+            }
+            continue
+        }
+        if clean.starts_with("data:") {
+            let rest = clean[5..clean.len()]
+            let payload = if rest.starts_with(" ") { rest[1..rest.len()] } else { rest }
+            if has_data {
+                cur.push_byte('\n')
+            }
+            cur.push_str(payload)
+            has_data = true
+        }
+    }
+
+    if has_data {
+        let event_text = trim_ascii_whitespace(cur.to_str() ?? "")
+        if !event_text.is_empty() {
+            last_json = compact_json_line(event_text)?
+        }
+    }
+
+    if last_json.is_empty() {
+        fail ConnectError { message: "HTTP response did not contain JSON or SSE data frame" }
+    }
+    move last_json
+}
+
+priv fn minimal_curl_env() -> Vec<str> {
+    ["PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C"]
+}
+
+pub fn run_bounded_io(
+    cmd: std.sys.Command,
+    stdin_data: str,
+    max_stdout_bytes: u64,
+) -> str needs { std.sys.Process } fails { ConnectError } {
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let c = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ConnectError { message: "subprocess spawn error: $kind" }
+    }
+
+    let payload = std.bytes.of_str(stdin_data)
+    match try c.write_all(payload.view_of()) {
+        .Ok(_) => ()
+        .Err(e) => {
+            std.sys.IoChild.abort(move c)
+            fail ConnectError { message: "subprocess stdin write error: ${e.kind}" }
+        }
+    }
+    c.close_stdin()
+
+    let out_buf = std.bytes.Bytes.new()
+    let cap_limit = max_stdout_bytes + 1
+    loop {
+        match try c.read_stdout_some(mut out_buf) {
+            .Ok(0) => break
+            .Ok(_) => {
+                if out_buf.len() >= cap_limit {
+                    std.sys.IoChild.abort(move c)
+                    fail ConnectError { message: "remote MCP response exceeds max_message_bytes" }
+                }
+            }
+            .Err(e) => {
+                std.sys.IoChild.abort(move c)
+                if e.kind == .TimedOut {
+                    fail ConnectError { message: "mTLS POST timed out" }
+                }
+                fail ConnectError { message: "subprocess stdout read error: ${e.kind}" }
+            }
+        }
+    }
+
+    let status = match try std.sys.IoChild.close_exit(move c) {
+        .Ok(st) => st
+        .Err(e) => {
+            if e.kind == .TimedOut {
+                fail ConnectError { message: "mTLS POST timed out" }
+            }
+            fail ConnectError { message: "subprocess wait error: ${e.kind}" }
+        }
+    }
+
+    match status {
+        .Code { code: 0 } => ()
+        .Code { code } => fail ConnectError { message: "curl mTLS POST failed with exit code $code" }
+        _ => fail ConnectError { message: "curl mTLS POST terminated abnormally" }
+    }
+
+    try {
+        out_buf.to_str()?
+    } catch {
+        std.Malformed { .. } => fail ConnectError { message: "remote MCP response is not valid UTF-8" }
+    }
+}
+
+pub fn post_mcp_mtls(
+    cfg: ConnectConfig,
+    json_body: str,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { ConnectError } {
+    validate_connect_config(cfg)?
+    check_key_permissions(cfg.key_path)?
+    if json_body.len() > cfg.max_message_bytes {
+        fail ConnectError { message: "outbound JSON-RPC payload exceeds max_message_bytes" }
+    }
+
+    let cmd = std.sys.command(CURL_BIN)
+    let args: [str] = [
+        "-q",
+        "-fsS",
+        "--globoff",
+        "--proto",
+        "=https",
+        "--tlsv1.2",
+        "--max-time",
+        "${cfg.timeout_s}",
+        "--cacert",
+        cfg.ca_path.clone(),
+        "--cert-type",
+        "PEM",
+        "--cert",
+        cfg.cert_path.clone(),
+        "--key-type",
+        "PEM",
+        "--key",
+        cfg.key_path.clone(),
+        "-H",
+        "Content-Type: application/json",
+        "-H",
+        "Accept: application/json, text/event-stream",
+        "-H",
+        "Mcp-Protocol-Version: 2025-11-25",
+        "--data-binary",
+        "@-",
+        "--",
+        cfg.url.clone(),
+    ]
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    cmd.env = .Some(minimal_curl_env())
+    cmd.timeout_ns = (cfg.timeout_s + 5) * 1_000_000_000
+
+    let stdout = run_bounded_io(cmd, json_body, cfg.max_message_bytes)?
+    extract_response_json(stdout)?
+}
+
+priv fn forward_frame(
+    cfg: ConnectConfig,
+    line_bytes: [u8],
+) -> () needs { std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { ConnectError } {
+    let frame = try {
+        std.bytes.to_str(line_bytes)?
+    } catch {
+        std.Malformed { .. } => fail ConnectError { message: "stdin frame is not valid UTF-8" }
+    }
+    let resp = post_mcp_mtls(cfg, frame)?
+    if !resp.is_empty() {
+        let out = std.bytes.Bytes.with_capacity(resp.len() + 1)
+        out.push_str(resp)
+        out.push_byte('\n')
+        try {
+            std.sys.Stdio.write_out_no_sigpipe(out.view_of())?
+        } catch {
+            std.sys.IoError { kind, .. } => fail ConnectError { message: "stdout write failed: $kind" }
+        }
+    }
+}
+
+priv fn bridge_loop(
+    cfg: ConnectConfig,
+) -> () needs { std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { ConnectError } {
+    validate_connect_config(cfg)?
+    check_key_permissions(cfg.key_path)?
+
+    let framer = try {
+        mcp.LineFramer.new(cfg.max_message_bytes)?
+    } catch {
+        mcp.Error { message, .. } => fail ConnectError { message }
+    }
+    let read_buf = std.bytes.Bytes.new()
+    let line_buf = std.bytes.Bytes.new()
+    let read_pos: u64 = 0
+
+    loop {
+        if read_pos < read_buf.len() {
+            let step = framer.feed(
+                read_buf.view_range(read_pos, read_buf.len()),
+                mut line_buf,
+            )
+            match step {
+                .Line { consumed } => {
+                    read_pos += consumed
+                    if read_pos >= read_buf.len() {
+                        read_buf.clear()
+                        read_pos = 0
+                    }
+                    forward_frame(cfg, line_buf.view_of())?
+                    continue
+                }
+                .TooLong { .. } => {
+                    fail ConnectError { message: "stdin JSON-RPC frame exceeds max_message_bytes" }
+                }
+                .NeedMore => {
+                    read_buf.clear()
+                    read_pos = 0
+                }
+            }
+        }
+
+        read_buf.clear()
+        read_pos = 0
+        let n = try {
+            std.sys.Stdio.read_in_max(mut read_buf, READ_CHUNK_BYTES)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail ConnectError { message: "stdin read error: $kind" }
+        }
+        if n == 0 {
+            match framer.finish_into(mut line_buf) {
+                .Line => forward_frame(cfg, line_buf.view_of())?
+                .TooLong => fail ConnectError { message: "trailing stdin JSON-RPC frame exceeds max_message_bytes" }
+                .Empty => ()
+            }
+            return ()
+        }
+    }
+}
+
+pub fn run_stdio_bridge(cfg: ConnectConfig) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs } {
+    try {
+        bridge_loop(cfg)?
+        0
+    } catch {
+        ConnectError { message } => {
+            let safe_msg = scrub_error_message(message, 512)
+            std.sys.Stdio.eprintln("homelab-obs-connect: $safe_msg")
+            1
+        }
+    }
+}

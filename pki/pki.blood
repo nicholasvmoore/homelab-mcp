@@ -1,0 +1,1188 @@
+namespace homelab_obs_pki
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PkiError {
+    pub message: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CertMetadata {
+    pub serial_hex: str
+    pub sha256_hex: str
+    pub sha256_b64url: str
+    pub subject_dn: str
+    pub issuer_dn: str
+    pub san_uri: Option<str>
+    pub not_before: str
+    pub not_after: str
+    pub is_ca: bool
+    pub has_client_auth_eku: bool
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CaInfo {
+    pub subject_dn: str
+    pub sha256_hex: str
+    pub not_before: str
+    pub not_after: str
+    pub cert_pem: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SignedCertResult {
+    pub cert_pem: str
+    pub chain_pem: str
+    pub metadata: CertMetadata
+}
+
+priv const OPENSSL_BIN: str = "/usr/bin/openssl"
+priv const CHMOD_BIN: str = "/usr/bin/chmod"
+priv const INSTALL_BIN: str = "/usr/bin/install"
+priv const OPENSSL_TIMEOUT_NS: u64 = 30_000_000_000
+priv const MAX_PEM_BYTES: u64 = 262_144
+priv const MAX_CRL_ENTRIES: u64 = 4096
+priv const DIR_MODE_0700: u32 = 448u32
+
+@derive(Copy, Eq, Show)
+priv enum BcEkuSection {
+    None
+    BasicConstraints
+    ExtendedKeyUsage
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32 } else { b }
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn starts_with_ci(s: str, prefix_lower: str) -> bool {
+    let m = prefix_lower.len()
+    if s.len() < m { return false }
+    for i in 0..m {
+        if ascii_lower_byte(s.byte(i)) != prefix_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_ascii_whitespace(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n {
+        let b = s.byte(start)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            start += 1
+        } else {
+            break
+        }
+    }
+    let end = n
+    while end > start {
+        let b = s.byte(end - 1)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    s[start..end].clone()
+}
+
+priv fn has_control_char(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7F {
+            return true
+        }
+    }
+    false
+}
+
+pub fn validate_cn(cn: str) -> () fails { PkiError } {
+    let n = cn.len()
+    if n == 0 || n > 64 {
+        fail PkiError { message: "CN must be 1..=64 bytes" }
+    }
+    if cn.byte(0) == ' ' || cn.byte(n - 1) == ' ' {
+        fail PkiError { message: "CN must not start or end with whitespace" }
+    }
+    for i in 0..n {
+        let b = cn.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+            || b == ' '
+        if !ok {
+            fail PkiError { message: "CN contains disallowed character" }
+        }
+    }
+}
+
+pub fn validate_san_uri(uri: str) -> () fails { PkiError } {
+    let n = uri.len()
+    if n == 0 || n > 256 {
+        fail PkiError { message: "SAN URI must be 1..=256 bytes" }
+    }
+    let colon_idx = match try uri.find(":") {
+        .Ok(idx) => idx
+        .Err(_) => fail PkiError { message: "SAN URI must include a scheme followed by ':'" }
+    }
+    if colon_idx == 0 || colon_idx + 1 >= n {
+        fail PkiError { message: "SAN URI scheme and value must be non-empty" }
+    }
+    let first = uri.byte(0)
+    if !(first >= 'a' && first <= 'z') {
+        fail PkiError { message: "SAN URI scheme must start with lowercase ASCII letter" }
+    }
+    for i in 1..colon_idx {
+        let b = uri.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '+'
+            || b == '-'
+            || b == '.'
+        if !ok {
+            fail PkiError { message: "SAN URI scheme contains disallowed character" }
+        }
+    }
+    for i in (colon_idx + 1)..n {
+        let b = uri.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+            || b == '~'
+            || b == ':'
+            || b == '/'
+            || b == '+'
+        if !ok {
+            fail PkiError { message: "SAN URI contains disallowed character" }
+        }
+    }
+}
+
+priv fn validate_path(path: str, label: str) -> () fails { PkiError } {
+    if path.is_empty() || path.len() > 1024 {
+        fail PkiError { message: "$label path must be 1..=1024 bytes" }
+    }
+    if path.byte(0) == '-' {
+        fail PkiError { message: "$label path must not start with '-'" }
+    }
+    if has_control_char(path) {
+        fail PkiError { message: "$label path contains control characters" }
+    }
+}
+
+priv fn normalize_serial_hex(raw: str, uppercase_even: bool) -> str fails { PkiError } {
+    let trimmed = trim_ascii_whitespace(raw)
+    let start: u64 = if trimmed.starts_with("0x") || trimmed.starts_with("0X") { 2 } else { 0 }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() + 1)
+    for i in start..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == ':' {
+            continue
+        }
+        if !is_hex_byte(b) {
+            fail PkiError { message: "invalid hex character in certificate serial" }
+        }
+        out.push_byte(if uppercase_even { ascii_upper_byte(b) } else { ascii_lower_byte(b) })
+    }
+    let hex = out.to_str() ?? ""
+    if hex.is_empty() || hex.len() > 64 {
+        fail PkiError { message: "certificate serial hex must be 1..=64 hex characters" }
+    }
+    if uppercase_even {
+        let first_nz: u64 = 0
+        while first_nz < hex.len() && hex.byte(first_nz) == '0' {
+            first_nz += 1
+        }
+        if first_nz == hex.len() {
+            return "00"
+        }
+        let stripped = hex[first_nz..hex.len()].clone()
+        if stripped.len() % 2 == 1 {
+            "0$stripped"
+        } else {
+            move stripped
+        }
+    } else {
+        move hex
+    }
+}
+
+priv fn normalize_sha256_hex(raw: str) -> str fails { PkiError } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == ':' || b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            continue
+        }
+        if !is_hex_byte(b) {
+            fail PkiError { message: "invalid hex character in SHA-256 fingerprint" }
+        }
+        out.push_byte(ascii_lower_byte(b))
+    }
+    let hex = out.to_str() ?? ""
+    if hex.len() != 64 {
+        fail PkiError { message: "expected 64 hex chars in SHA-256 fingerprint" }
+    }
+    move hex
+}
+
+priv fn split_csv(s: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let n = s.len()
+    let start: u64 = 0
+    for i in 0..n {
+        if s.byte(i) == ',' {
+            let item = trim_ascii_whitespace(s[start..i])
+            if !item.is_empty() {
+                parts.push(move item)
+            }
+            start = i + 1
+        }
+    }
+    if start <= n {
+        let item = trim_ascii_whitespace(s[start..n])
+        if !item.is_empty() {
+            parts.push(move item)
+        }
+    }
+    move parts
+}
+
+priv fn scrub_error_snippet(raw: str, max_bytes: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(if raw.len() > max_bytes { max_bytes } else { raw.len() })
+    for i in 0..raw.len() {
+        if out.len() >= max_bytes {
+            break
+        }
+        let b = raw.byte(i)
+        if b < 0x20 || b == 0x7F {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    trim_ascii_whitespace(out.to_str() ?? "")
+}
+
+priv fn u64_to_even_upper_hex(n: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    let rev = std.bytes.Bytes.with_capacity(16)
+    let v = n
+    if v == 0 {
+        return "00"
+    }
+    while v > 0 {
+        let nib = v % 16
+        rev.push_byte(digits.byte(nib))
+        v = v / 16
+    }
+    if rev.len() % 2 == 1 {
+        rev.push_byte('0')
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(rev.byte(i))
+    }
+    out.to_str() ?? "00"
+}
+
+pub fn parse_x509_identity_output(raw: str) -> (str, str, str, str, str) fails { PkiError } {
+    let serial_hex = ""
+    let sha256_hex = ""
+    let not_before = ""
+    let not_after = ""
+    let seen_serial = false
+    let seen_fp = false
+    let seen_nb = false
+    let seen_na = false
+
+    for line in raw.lines() {
+        let clean = if line.ends_with("\r") { line[0..(line.len() - 1)] } else { line }
+        if has_control_char(clean) {
+            fail PkiError { message: "control character in X.509 identity output" }
+        }
+        let trimmed = trim_ascii_whitespace(clean)
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed.starts_with("serial=") {
+            if seen_serial {
+                fail PkiError { message: "duplicate serial field in X.509 identity output" }
+            }
+            seen_serial = true
+            serial_hex = normalize_serial_hex(trimmed[7..trimmed.len()], false)?
+        } else if starts_with_ci(trimmed, "sha256 fingerprint=") {
+            if seen_fp {
+                fail PkiError { message: "duplicate fingerprint field in X.509 identity output" }
+            }
+            seen_fp = true
+            sha256_hex = normalize_sha256_hex(trimmed[19..trimmed.len()])?
+        } else if trimmed.starts_with("notBefore=") {
+            if seen_nb {
+                fail PkiError { message: "duplicate notBefore field in X.509 identity output" }
+            }
+            seen_nb = true
+            not_before = trim_ascii_whitespace(trimmed[10..trimmed.len()])
+        } else if trimmed.starts_with("notAfter=") {
+            if seen_na {
+                fail PkiError { message: "duplicate notAfter field in X.509 identity output" }
+            }
+            seen_na = true
+            not_after = trim_ascii_whitespace(trimmed[9..trimmed.len()])
+        } else {
+            fail PkiError { message: "unexpected line in X.509 identity output" }
+        }
+    }
+
+    if !seen_serial || !seen_fp || !seen_nb || !seen_na || not_before.is_empty() || not_after.is_empty() {
+        fail PkiError { message: "missing required X.509 identity or validity field" }
+    }
+
+    let digest_bytes = try {
+        std.enc.hex_decode_vec(sha256_hex)?
+    } catch {
+        std.Malformed { .. } => fail PkiError { message: "invalid SHA-256 hex digest" }
+    }
+    if digest_bytes.len() != 32 {
+        fail PkiError { message: "SHA-256 digest must be 32 bytes" }
+    }
+    let sha256_b64url = std.enc.base64_str(digest_bytes, .UrlNoPad)
+
+    (move serial_hex, move sha256_hex, move sha256_b64url, move not_before, move not_after)
+}
+
+pub fn parse_single_prefixed_line(raw: str, prefix: str, label: str) -> str fails { PkiError } {
+    let found = ""
+    let count: u64 = 0
+    for line in raw.lines() {
+        let clean = if line.ends_with("\r") { line[0..(line.len() - 1)] } else { line }
+        if has_control_char(clean) {
+            fail PkiError { message: "control character in X.509 $label output" }
+        }
+        let trimmed = trim_ascii_whitespace(clean)
+        if trimmed.is_empty() {
+            continue
+        }
+        count += 1
+        if count > 1 {
+            fail PkiError { message: "unexpected multiple lines in X.509 $label output" }
+        }
+        if !trimmed.starts_with(prefix) {
+            fail PkiError { message: "missing expected prefix in X.509 $label output" }
+        }
+        found = trim_ascii_whitespace(trimmed[prefix.len()..trimmed.len()])
+    }
+    if count != 1 || found.is_empty() {
+        fail PkiError { message: "missing X.509 $label field" }
+    }
+    move found
+}
+
+pub fn parse_x509_bc_eku_output(raw: str) -> (bool, bool) fails { PkiError } {
+    let whole = trim_ascii_whitespace(raw)
+    if whole.is_empty() || whole == "No extensions in certificate" {
+        return (false, false)
+    }
+    let is_ca = false
+    let has_client_auth_eku = false
+    let section: BcEkuSection = .None
+
+    for line in raw.lines() {
+        let clean = if line.ends_with("\r") { line[0..(line.len() - 1)] } else { line }
+        if has_control_char(clean) {
+            fail PkiError { message: "control character in X.509 BasicConstraints/EKU output" }
+        }
+        let trimmed = trim_ascii_whitespace(clean)
+        if trimmed.is_empty() {
+            continue
+        }
+        let indented = clean.byte(0) == ' ' || clean.byte(0) == '\t'
+        if !indented {
+            if trimmed.starts_with("X509v3 Basic Constraints:") {
+                section = .BasicConstraints
+            } else if trimmed.starts_with("X509v3 Extended Key Usage:") {
+                section = .ExtendedKeyUsage
+            } else {
+                fail PkiError { message: "unexpected section in X.509 BasicConstraints/EKU output" }
+            }
+        } else {
+            match section {
+                .BasicConstraints => {
+                    for tok in split_csv(trimmed) {
+                        if tok == "CA:TRUE" {
+                            is_ca = true
+                        }
+                    }
+                }
+                .ExtendedKeyUsage => {
+                    for tok in split_csv(trimmed) {
+                        if tok == "TLS Web Client Authentication"
+                            || tok == "clientAuth"
+                            || tok == "1.3.6.1.5.5.7.3.2"
+                        {
+                            has_client_auth_eku = true
+                        }
+                    }
+                }
+                .None => fail PkiError { message: "unexpected indented line in X.509 BasicConstraints/EKU output" }
+            }
+        }
+    }
+    (is_ca, has_client_auth_eku)
+}
+
+pub fn parse_x509_san_output(raw: str) -> Option<str> fails { PkiError } {
+    // Reject any control char other than LF (and CR immediately preceding LF).
+    let n = raw.len()
+    for i in 0..n {
+        let b = raw.byte(i)
+        if b == '\n' {
+            continue
+        }
+        if b == '\r' && i + 1 < n && raw.byte(i + 1) == '\n' {
+            continue
+        }
+        if b < 0x20 || b == 0x7F {
+            fail PkiError { message: "SAN extension contains disallowed control character" }
+        }
+    }
+
+    let whole = trim_ascii_whitespace(raw)
+    if whole.is_empty() || whole == "No extensions in certificate" {
+        return .None
+    }
+
+    let lines: Vec<str> = []
+    for line in raw.lines() {
+        let clean = if line.ends_with("\r") { line[0..(line.len() - 1)] } else { line }
+        if trim_ascii_whitespace(clean).is_empty() {
+            continue
+        }
+        lines.push(clean.clone())
+    }
+
+    // OpenSSL prints exactly 2 lines for Subject Alternative Name: header + single indented value line.
+    // Any extra line indicates an embedded newline inside a SAN entry.
+    if lines.len() != 2 {
+        fail PkiError { message: "SAN extension contains embedded newline or unexpected line count" }
+    }
+    let header = trim_ascii_whitespace(lines[0])
+    if !header.starts_with("X509v3 Subject Alternative Name:") {
+        fail PkiError { message: "unexpected header in X.509 SAN output" }
+    }
+    let value_line = lines[1]
+    if value_line.is_empty() || (value_line.byte(0) != ' ' && value_line.byte(0) != '\t') {
+        fail PkiError { message: "malformed value line in X.509 SAN output" }
+    }
+    if has_control_char(value_line) {
+        fail PkiError { message: "SAN extension value contains control character" }
+    }
+
+    let trimmed_val = trim_ascii_whitespace(value_line)
+    for tok in split_csv(trimmed_val) {
+        if tok.starts_with("URI:") {
+            let val = trim_ascii_whitespace(tok[4..tok.len()])
+            if !val.is_empty() {
+                if has_control_char(val) {
+                    fail PkiError { message: "SAN URI contains control character" }
+                }
+                return .Some(move val)
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_leading_u64(s: str) -> Option<u64> {
+    let end: u64 = 0
+    while end < s.len() {
+        let b = s.byte(end)
+        if b >= '0' && b <= '9' {
+            end += 1
+        } else {
+            break
+        }
+    }
+    if end == 0 { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(s[0..end])
+    parsed
+}
+
+pub fn check_csr_key_strength(req_text: str) -> () fails { PkiError } {
+    let in_spki = false
+    let algo = ""
+    let bits: u64 = 0
+    let strong_ec_curve = false
+
+    for line in req_text.lines() {
+        let trimmed = trim_ascii_whitespace(line)
+        if trimmed == "Subject Public Key Info:" {
+            in_spki = true
+            continue
+        }
+        if !in_spki {
+            continue
+        }
+        if trimmed.starts_with("Attributes:")
+            || trimmed.starts_with("Requested Extensions:")
+            || trimmed.starts_with("Signature Algorithm:")
+        {
+            break
+        }
+        if trimmed.starts_with("Public Key Algorithm:") && algo.is_empty() {
+            algo = trim_ascii_whitespace(trimmed[21..trimmed.len()])
+        } else if trimmed.starts_with("Public-Key:") {
+            match try trimmed.find("(") {
+                .Ok(idx) => {
+                    let rest = trimmed[(idx + 1)..trimmed.len()]
+                    match parse_leading_u64(rest) {
+                        .Some(b) => { bits = b }
+                        .None => ()
+                    }
+                }
+                .Err(_) => ()
+            }
+        } else if trimmed.starts_with("ASN1 OID:") {
+            let oid = trim_ascii_whitespace(trimmed[9..trimmed.len()])
+            if oid == "prime256v1" || oid == "secp384r1" || oid == "secp521r1" {
+                strong_ec_curve = true
+            }
+        } else if trimmed.starts_with("NIST CURVE:") {
+            let curve = trim_ascii_whitespace(trimmed[11..trimmed.len()])
+            if curve == "P-256" || curve == "P-384" || curve == "P-521" {
+                strong_ec_curve = true
+            }
+        }
+    }
+
+    if algo == "ED25519" || algo == "id-Ed25519" || algo == "ED448" || algo == "id-Ed448" {
+        return ()
+    }
+    if algo == "id-ecPublicKey" {
+        if bits >= 256 && strong_ec_curve {
+            return ()
+        }
+        fail PkiError { message: "CSR EC key must be NIST P-256 or stronger (got ${bits} bits)" }
+    }
+    if algo == "rsaEncryption" || algo == "id-RSASSA-PSS" {
+        if bits >= 2048 {
+            return ()
+        }
+        fail PkiError { message: "CSR RSA key must be at least 2048 bits (got ${bits} bits)" }
+    }
+    fail PkiError { message: "unsupported CSR public key algorithm: $algo" }
+}
+
+priv fn make_temp_dir(prefix: str) -> str needs { std.sys.Fs, std.sys.Random } fails { PkiError } {
+    let rand_bytes = try {
+        std.sys.Random.bytes(16)?
+    } catch {
+        std.os.Errno { code } => fail PkiError { message: "CSPRNG failure (errno $code)" }
+    }
+    let suffix = std.enc.hex_str(rand_bytes)
+    let dir = "/tmp/${prefix}-${suffix}"
+    try {
+        std.sys.Fs.create_dir_mode(dir, DIR_MODE_0700)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail PkiError { message: "failed to create 0700 temp dir: $kind" }
+    }
+    move dir
+}
+
+priv fn cleanup_dir(dir: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+priv fn write_file_text(path: str, content: str) -> () needs { std.sys.Fs } fails { PkiError } {
+    try {
+        std.sys.write_text(path, content)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail PkiError { message: "failed to write $path: $kind" }
+    }
+}
+
+priv fn write_file_bytes(path: str, data: Vec<u8>) -> () needs { std.sys.Fs } fails { PkiError } {
+    try {
+        std.sys.Fs.write(path, data)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail PkiError { message: "failed to write $path: $kind" }
+    }
+}
+
+priv fn read_file_text(path: str) -> str needs { std.sys.Fs } fails { PkiError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail PkiError { message: "failed to read $path: $kind" }
+        std.Malformed { .. } => fail PkiError { message: "file $path is not valid UTF-8" }
+    }
+}
+
+priv fn read_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { PkiError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail PkiError { message: "failed to read $path: $kind" }
+    }
+}
+
+priv fn minimal_subprocess_env() -> Vec<str> {
+    ["PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C"]
+}
+
+priv fn run_cmd(prog: str, args: [str]) -> str needs { std.sys.Process } fails { PkiError } {
+    let cmd = std.sys.command(prog)
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    cmd.env = .Some(minimal_subprocess_env())
+    cmd.timeout_ns = OPENSSL_TIMEOUT_NS
+    try {
+        let o = std.sys.Process.run(cmd)?
+        move o.stdout
+    } catch {
+        std.sys.IoError { kind, .. } => fail PkiError { message: "$prog io error: $kind" }
+        std.sys.Nonzero { output } => {
+            let snippet = scrub_error_snippet(output.stderr, 256)
+            if snippet.is_empty() {
+                fail PkiError { message: "$prog exited non-zero" }
+            } else {
+                fail PkiError { message: "$prog failed: $snippet" }
+            }
+        }
+    }
+}
+
+priv fn run_cmd_status(prog: str, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { PkiError } {
+    let cmd = std.sys.command(prog)
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    cmd.env = .Some(minimal_subprocess_env())
+    cmd.timeout_ns = OPENSSL_TIMEOUT_NS
+    try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail PkiError { message: "$prog io error: $kind" }
+    }
+}
+
+priv fn chmod_0600(path: str) -> () needs { std.sys.Process } fails { PkiError } {
+    let _ = run_cmd(CHMOD_BIN, ["0600", "--", path.clone()])?
+}
+
+priv fn random_positive_serial_hex() -> str needs { std.sys.Random } fails { PkiError } {
+    let bytes = try {
+        std.sys.Random.bytes(16)?
+    } catch {
+        std.os.Errno { code } => fail PkiError { message: "CSPRNG failure generating serial (errno $code)" }
+    }
+    // Clear MSB so ASN.1 INTEGER is strictly positive, set LSB of first byte so serial is non-zero
+    // and never loses leading zero bytes in OpenSSL serialization.
+    bytes[0] = (bytes[0] & 0x7Fu8) | 0x01u8
+    std.enc.hex_str(bytes)
+}
+
+priv fn run_x509_query(
+    cert_path: str,
+    is_der: bool,
+    extra_args: [str],
+) -> str needs { std.sys.Process } fails { PkiError } {
+    let args: Vec<str> = ["x509"]
+    if is_der {
+        args.push("-inform")
+        args.push("DER")
+    }
+    args.push("-noout")
+    for a in extra_args {
+        args.push(a.clone())
+    }
+    args.push("-in")
+    args.push(cert_path.clone())
+    run_cmd(OPENSSL_BIN, args)?
+}
+
+priv fn inspect_cert_file(cert_path: str, is_der: bool) -> CertMetadata needs { std.sys.Process } fails { PkiError } {
+    // 1. Cryptographic identity & validity dates (strictly isolated from subject/issuer/extensions).
+    let id_out = run_x509_query(
+        cert_path,
+        is_der,
+        ["-serial", "-fingerprint", "-sha256", "-dates"],
+    )?
+    let (serial_hex, sha256_hex, sha256_b64url, not_before, not_after) =
+        parse_x509_identity_output(id_out)?
+
+    // 2. Subject & Issuer DNs extracted separately with RFC2253,esc_ctrl so control chars are escaped.
+    let subj_out = run_x509_query(
+        cert_path,
+        is_der,
+        ["-subject", "-nameopt", "RFC2253,esc_ctrl"],
+    )?
+    let subject_dn = parse_single_prefixed_line(subj_out, "subject=", "subject")?
+
+    let iss_out = run_x509_query(
+        cert_path,
+        is_der,
+        ["-issuer", "-nameopt", "RFC2253,esc_ctrl"],
+    )?
+    let issuer_dn = parse_single_prefixed_line(iss_out, "issuer=", "issuer")?
+
+    // 3. BasicConstraints & ExtendedKeyUsage extracted separately from SAN.
+    let bc_eku_out = run_x509_query(
+        cert_path,
+        is_der,
+        ["-ext", "basicConstraints,extendedKeyUsage"],
+    )?
+    let (is_ca, has_client_auth_eku) = parse_x509_bc_eku_output(bc_eku_out)?
+
+    // 4. SubjectAltName extracted in isolation; control chars and embedded newlines are rejected.
+    let san_out = run_x509_query(
+        cert_path,
+        is_der,
+        ["-ext", "subjectAltName"],
+    )?
+    let san_uri = parse_x509_san_output(san_out)?
+
+    CertMetadata {
+        serial_hex,
+        sha256_hex,
+        sha256_b64url,
+        subject_dn,
+        issuer_dn,
+        san_uri,
+        not_before,
+        not_after,
+        is_ca,
+        has_client_auth_eku,
+    }
+}
+
+pub fn inspect_cert_pem(cert_pem: str) -> CertMetadata needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { PkiError } {
+    if cert_pem.is_empty() || cert_pem.len() > MAX_PEM_BYTES {
+        fail PkiError { message: "certificate PEM must be 1..=${MAX_PEM_BYTES} bytes" }
+    }
+    let tmp_dir = make_temp_dir("homelab-obs-pki-inspect")?
+    defer cleanup_dir(tmp_dir)
+    let cert_path = "$tmp_dir/cert.pem"
+    write_file_text(cert_path, cert_pem)?
+    inspect_cert_file(cert_path, false)?
+}
+
+pub fn inspect_cert_der_b64(der_b64: str) -> CertMetadata needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { PkiError } {
+    if der_b64.is_empty() || der_b64.len() > MAX_PEM_BYTES {
+        fail PkiError { message: "DER base64 must be 1..=${MAX_PEM_BYTES} bytes" }
+    }
+    let compact = std.bytes.Bytes.with_capacity(der_b64.len())
+    for i in 0..der_b64.len() {
+        let b = der_b64.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            continue
+        }
+        compact.push_byte(b)
+    }
+    if compact.len() == 0 {
+        fail PkiError { message: "DER base64 input is empty after stripping whitespace" }
+    }
+    let der_bytes = try {
+        std.enc.base64_decode_vec_with(compact.view_of(), .Standard, .Lenient)?
+    } catch {
+        std.Malformed { .. } => fail PkiError { message: "invalid base64 in DER certificate input" }
+    }
+    if der_bytes.is_empty() {
+        fail PkiError { message: "decoded DER certificate is empty" }
+    }
+
+    let tmp_dir = make_temp_dir("homelab-obs-pki-der")?
+    defer cleanup_dir(tmp_dir)
+    let der_path = "$tmp_dir/cert.der"
+    write_file_bytes(der_path, der_bytes)?
+    inspect_cert_file(der_path, true)?
+}
+
+pub fn inspect_ca_cert_file(ca_cert_path: str) -> CaInfo needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { PkiError } {
+    validate_path(ca_cert_path, "CA certificate")?
+    let cert_pem = read_file_text(ca_cert_path)?
+    let meta = inspect_cert_pem(cert_pem)?
+    if !meta.is_ca {
+        fail PkiError { message: "certificate at $ca_cert_path does not have BasicConstraints CA:TRUE" }
+    }
+    CaInfo {
+        subject_dn: move meta.subject_dn,
+        sha256_hex: move meta.sha256_hex,
+        not_before: move meta.not_before,
+        not_after: move meta.not_after,
+        cert_pem,
+    }
+}
+
+pub fn verify_cert_against_ca(cert_pem: str, ca_bundle_path: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { PkiError } {
+    validate_path(ca_bundle_path, "CA bundle")?
+    if cert_pem.is_empty() || cert_pem.len() > MAX_PEM_BYTES {
+        fail PkiError { message: "certificate PEM must be 1..=${MAX_PEM_BYTES} bytes" }
+    }
+    let tmp_dir = make_temp_dir("homelab-obs-pki-verify")?
+    defer cleanup_dir(tmp_dir)
+    let cert_path = "$tmp_dir/cert.pem"
+    write_file_text(cert_path, cert_pem)?
+    let out = run_cmd_status(
+        OPENSSL_BIN,
+        [
+            "verify",
+            "-no-CApath",
+            "-no-CAstore",
+            "-CAfile",
+            ca_bundle_path.clone(),
+            cert_path,
+        ],
+    )?
+    if out.timed_out {
+        fail PkiError { message: "openssl verify timed out" }
+    }
+    match out.status {
+        .Code { code: 0 } => true
+        _ => false
+    }
+}
+
+pub fn init_local_ca(
+    cn: str,
+    cert_out_path: str,
+    key_out_path: str,
+    days: u64,
+) -> CaInfo needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { PkiError } {
+    validate_cn(cn)?
+    validate_path(cert_out_path, "CA certificate output")?
+    validate_path(key_out_path, "CA key output")?
+    if days < 1 || days > 3650 {
+        fail PkiError { message: "CA validity days must be in 1..=3650" }
+    }
+
+    let tmp_dir = make_temp_dir("homelab-obs-pki-init-ca")?
+    defer cleanup_dir(tmp_dir)
+    let tmp_key = "$tmp_dir/ca.key"
+    let tmp_cnf = "$tmp_dir/ca.cnf"
+    let tmp_cert = "$tmp_dir/ca.crt"
+
+    let _ = run_cmd(
+        OPENSSL_BIN,
+        ["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", tmp_key.clone()],
+    )?
+    chmod_0600(tmp_key)?
+
+    let cnf = "[req]\ndistinguished_name = dn\nx509_extensions = v3_ca\nprompt = no\n[dn]\nCN = $cn\n[v3_ca]\nbasicConstraints = critical,CA:TRUE,pathlen:0\nkeyUsage = critical,keyCertSign,cRLSign\nsubjectKeyIdentifier = hash\n"
+    write_file_text(tmp_cnf, cnf)?
+
+    let _ = run_cmd(
+        OPENSSL_BIN,
+        [
+            "req",
+            "-new",
+            "-x509",
+            "-key",
+            tmp_key.clone(),
+            "-sha256",
+            "-days",
+            "$days",
+            "-config",
+            tmp_cnf,
+            "-out",
+            tmp_cert.clone(),
+        ],
+    )?
+
+    let _ = run_cmd(
+        INSTALL_BIN,
+        ["-m", "0600", "-T", "--", tmp_key, key_out_path.clone()],
+    )?
+    let key_st = try {
+        std.sys.Fs.stat(key_out_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail PkiError { message: "failed to stat installed CA key $key_out_path: $kind" }
+    }
+    if key_st.kind != .File || key_st.mode == 0u16 || (key_st.mode & 63u16) != 0u16 {
+        fail PkiError { message: "installed CA key $key_out_path failed 0600 permission check" }
+    }
+
+    let cert_bytes = read_file_bytes(tmp_cert)?
+    write_file_bytes(cert_out_path, cert_bytes)?
+
+    inspect_ca_cert_file(cert_out_path)?
+}
+
+pub fn sign_client_csr(
+    csr_pem: str,
+    ca_cert_path: str,
+    ca_key_path: str,
+    assigned_cn: str,
+    assigned_san_uri: str,
+    ttl_days: u64,
+) -> SignedCertResult needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { PkiError } {
+    validate_cn(assigned_cn)?
+    validate_san_uri(assigned_san_uri)?
+    validate_path(ca_cert_path, "CA certificate")?
+    validate_path(ca_key_path, "CA key")?
+    if ttl_days < 1 || ttl_days > 365 {
+        fail PkiError { message: "client certificate ttl_days must be in 1..=365" }
+    }
+    if csr_pem.is_empty() || csr_pem.len() > MAX_PEM_BYTES {
+        fail PkiError { message: "CSR PEM must be 1..=${MAX_PEM_BYTES} bytes" }
+    }
+
+    let tmp_dir = make_temp_dir("homelab-obs-pki-sign")?
+    defer cleanup_dir(tmp_dir)
+    let csr_path = "$tmp_dir/req.csr"
+    let ext_path = "$tmp_dir/client.ext"
+    let cert_path = "$tmp_dir/client.crt"
+
+    write_file_text(csr_path, csr_pem)?
+
+    // 1. Verify CSR proof-of-possession signature.
+    let _ = run_cmd(OPENSSL_BIN, ["req", "-verify", "-noout", "-in", csr_path.clone()])?
+
+    // 2. Enforce minimum public key strength (Ed25519, EC P-256+, or RSA >= 2048).
+    let req_text = run_cmd(OPENSSL_BIN, ["req", "-text", "-noout", "-in", csr_path.clone()])?
+    check_csr_key_strength(req_text)?
+
+    // 3. Generate CSPRNG 128-bit positive serial and authoritative client-only X.509 extensions.
+    let serial_hex = random_positive_serial_hex()?
+    let serial_arg = "0x$serial_hex"
+    let ext_body = "basicConstraints = critical, CA:FALSE\nkeyUsage = critical, digitalSignature\nextendedKeyUsage = clientAuth\nsubjectAltName = URI:$assigned_san_uri\nsubjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid,issuer\n"
+    write_file_text(ext_path, ext_body)?
+
+    // 4. Sign while stripping/ignoring ALL CSR-requested Subject, SAN, and X.509 extensions.
+    let _ = run_cmd(
+        OPENSSL_BIN,
+        [
+            "x509",
+            "-req",
+            "-in",
+            csr_path,
+            "-CA",
+            ca_cert_path.clone(),
+            "-CAkey",
+            ca_key_path.clone(),
+            "-set_serial",
+            serial_arg,
+            "-days",
+            "$ttl_days",
+            "-sha256",
+            "-subj",
+            "/CN=$assigned_cn",
+            "-copy_extensions",
+            "none",
+            "-extfile",
+            ext_path,
+            "-out",
+            cert_path.clone(),
+        ],
+    )?
+
+    let cert_pem = read_file_text(cert_path)?
+    let ca_pem = read_file_text(ca_cert_path)?
+    let chain_pem = if cert_pem.ends_with("\n") {
+        "${cert_pem}${ca_pem}"
+    } else {
+        "${cert_pem}\n${ca_pem}"
+    }
+    let metadata = inspect_cert_pem(cert_pem)?
+    if metadata.is_ca || !metadata.has_client_auth_eku {
+        fail PkiError { message: "signed client certificate failed post-sign invariant check" }
+    }
+    SignedCertResult {
+        cert_pem,
+        chain_pem,
+        metadata,
+    }
+}
+
+pub fn issue_client_p12(
+    ca_cert_path: str,
+    ca_key_path: str,
+    assigned_cn: str,
+    assigned_san_uri: str,
+    ttl_days: u64,
+    export_pass: str,
+) -> (Vec<u8>, CertMetadata) needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { PkiError } {
+    validate_cn(assigned_cn)?
+    validate_san_uri(assigned_san_uri)?
+    validate_path(ca_cert_path, "CA certificate")?
+    validate_path(ca_key_path, "CA key")?
+    if ttl_days < 1 || ttl_days > 365 {
+        fail PkiError { message: "client certificate ttl_days must be in 1..=365" }
+    }
+    if export_pass.is_empty() || export_pass.len() > 256 {
+        fail PkiError { message: "PKCS#12 export password must be 1..=256 bytes" }
+    }
+    for i in 0..export_pass.len() {
+        let b = export_pass.byte(i)
+        if b == 0 || b == '\r' || b == '\n' {
+            fail PkiError { message: "PKCS#12 export password must not contain NUL or newline" }
+        }
+    }
+
+    let tmp_dir = make_temp_dir("homelab-obs-pki-p12")?
+    defer cleanup_dir(tmp_dir)
+    let key_path = "$tmp_dir/client.key"
+    let csr_path = "$tmp_dir/client.csr"
+    let cert_path = "$tmp_dir/client.crt"
+    let pass_path = "$tmp_dir/pass.txt"
+    let p12_path = "$tmp_dir/client.p12"
+
+    let _ = run_cmd(
+        OPENSSL_BIN,
+        ["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key_path.clone()],
+    )?
+    chmod_0600(key_path)?
+
+    let _ = run_cmd(
+        OPENSSL_BIN,
+        [
+            "req",
+            "-new",
+            "-key",
+            key_path.clone(),
+            "-subj",
+            "/CN=$assigned_cn",
+            "-out",
+            csr_path.clone(),
+        ],
+    )?
+
+    let csr_pem = read_file_text(csr_path)?
+    let signed = sign_client_csr(
+        csr_pem,
+        ca_cert_path,
+        ca_key_path,
+        assigned_cn,
+        assigned_san_uri,
+        ttl_days,
+    )?
+    write_file_text(cert_path, signed.cert_pem)?
+    write_file_text(pass_path, "${export_pass}\n")?
+    chmod_0600(pass_path)?
+
+    let _ = run_cmd(
+        OPENSSL_BIN,
+        [
+            "pkcs12",
+            "-export",
+            "-certpbe",
+            "AES-256-CBC",
+            "-keypbe",
+            "AES-256-CBC",
+            "-macalg",
+            "sha256",
+            "-inkey",
+            key_path,
+            "-in",
+            cert_path,
+            "-certfile",
+            ca_cert_path.clone(),
+            "-passout",
+            "file:$pass_path",
+            "-out",
+            p12_path.clone(),
+        ],
+    )?
+
+    let p12_bytes = read_file_bytes(p12_path)?
+    if p12_bytes.is_empty() {
+        fail PkiError { message: "generated PKCS#12 bundle is empty" }
+    }
+    (move p12_bytes, move signed.metadata)
+}
+
+pub fn generate_crl_pem(
+    ca_cert_path: str,
+    ca_key_path: str,
+    revoked_serials_hex: Vec<str>,
+    crl_number: u64,
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { PkiError } {
+    validate_path(ca_cert_path, "CA certificate")?
+    validate_path(ca_key_path, "CA key")?
+    if crl_number < 1 {
+        fail PkiError { message: "crl_number must be >= 1" }
+    }
+    if revoked_serials_hex.len() > MAX_CRL_ENTRIES {
+        fail PkiError { message: "revoked_serials_hex exceeds maximum of ${MAX_CRL_ENTRIES} entries" }
+    }
+
+    let index_buf = std.bytes.Bytes.new()
+    let seen: Vec<str> = []
+    for i in 0..revoked_serials_hex.len() {
+        let serial = normalize_serial_hex(revoked_serials_hex[i], true)?
+        let dup = false
+        for j in 0..seen.len() {
+            if seen[j] == serial {
+                dup = true
+                break
+            }
+        }
+        if dup {
+            continue
+        }
+        index_buf.push_str("R\t991231235959Z\t260101000000Z\t")
+        index_buf.push_str(serial)
+        index_buf.push_str("\tunknown\t/CN=revoked\n")
+        seen.push(move serial)
+    }
+    let index_text = index_buf.to_str() ?? ""
+
+    let tmp_dir = make_temp_dir("homelab-obs-pki-crl")?
+    defer cleanup_dir(tmp_dir)
+    let index_path = "$tmp_dir/index.txt"
+    let crlnum_path = "$tmp_dir/crlnumber"
+    let cnf_path = "$tmp_dir/crl.cnf"
+    let crl_path = "$tmp_dir/ca.crl.pem"
+
+    write_file_text(index_path, index_text)?
+    let crl_num_hex = u64_to_even_upper_hex(crl_number)
+    write_file_text(crlnum_path, "${crl_num_hex}\n")?
+
+    let cnf = "[ca]\ndefault_ca = CA_default\n[CA_default]\ndatabase = $index_path\ncrlnumber = $crlnum_path\ndefault_md = sha256\ndefault_crl_days = 7\n"
+    write_file_text(cnf_path, cnf)?
+
+    let _ = run_cmd(
+        OPENSSL_BIN,
+        [
+            "ca",
+            "-config",
+            cnf_path,
+            "-cert",
+            ca_cert_path.clone(),
+            "-keyfile",
+            ca_key_path.clone(),
+            "-gencrl",
+            "-out",
+            crl_path.clone(),
+        ],
+    )?
+
+    let crl_pem = read_file_text(crl_path)?
+    if !crl_pem.contains("-----BEGIN X509 CRL-----") {
+        fail PkiError { message: "generated CRL does not contain X509 CRL PEM header" }
+    }
+    move crl_pem
+}
