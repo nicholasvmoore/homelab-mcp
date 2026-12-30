@@ -29,6 +29,7 @@ pub struct GatewayState {
     pub proxy_secret: str
     pub started_at_s: i64
     pub cert_cache: std.sync.Shared<std.sync.Mutex<Map<str, homelab_obs_pki.CertMetadata>>>
+    pub cert_trust_cache: std.sync.Shared<std.sync.Mutex<Map<str, bool>>>
     pub login_limiter: std.sync.Shared<std.sync.Mutex<ratelimit.KeyedLimiter<str>>>
     pub auth_fail_audit_limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>
     pub crl_number: std.sync.Shared<std.sync.Mutex<u64>>
@@ -128,6 +129,7 @@ pub fn GatewayState.new(cfg: GatewayConfig, proxy_secret: str) -> GatewayState n
         proxy_secret: proxy_secret.clone(),
         started_at_s: now_s,
         cert_cache: std.sync.Shared.new_mutex<Map<str, homelab_obs_pki.CertMetadata>>(Map.new<str, homelab_obs_pki.CertMetadata>()),
+        cert_trust_cache: std.sync.Shared.new_mutex<Map<str, bool>>(Map.new<str, bool>()),
         login_limiter: std.sync.Shared.new_mutex<ratelimit.KeyedLimiter<str>>(move login_lim),
         auth_fail_audit_limiter: std.sync.Shared.new_mutex<ratelimit.Limiter>(move auth_fail_lim),
         crl_number: std.sync.Shared.new_mutex<u64>(1u64),
@@ -141,12 +143,14 @@ pub fn GatewayState.release(move s: GatewayState) {
         proxy_secret: _,
         started_at_s: _,
         cert_cache,
+        cert_trust_cache,
         login_limiter,
         auth_fail_audit_limiter,
         crl_number,
         crl_updated_at,
     } = move s
     std.sync.Shared.release_mutex<Map<str, homelab_obs_pki.CertMetadata>>(move cert_cache)
+    std.sync.Shared.release_mutex<Map<str, bool>>(move cert_trust_cache)
     std.sync.Shared.release_mutex<ratelimit.KeyedLimiter<str>>(move login_limiter)
     std.sync.Shared.release_mutex<ratelimit.Limiter>(move auth_fail_audit_limiter)
     std.sync.Shared.release_mutex<u64>(move crl_number)

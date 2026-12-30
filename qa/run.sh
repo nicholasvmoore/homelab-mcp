@@ -17,8 +17,9 @@ Options:
   --fast              Skip slower multi-seed sweeps and timeout sleep checks.
   --suite <name>      Run a single matching suite (for example: 01_static_security,
                       02_blood_core, or 03_e2e_stdio).
-  --check-known-bugs  Run opt-in probes for tracked Forgejo issue #16 bugs and
-                      report OPEN/FIXED status without failing the baseline run.
+  --check-known-bugs  Run opt-in regression probes for the fixed Forgejo issue
+                      #16 and report PASS/FIXED or OPEN status without failing the baseline
+                      run.
   -h, --help          Show this help text.
 EOF
 }

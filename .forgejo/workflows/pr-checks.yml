@@ -31,14 +31,22 @@ jobs:
           set -euo pipefail
           export PATH="$HOME/.blood/bin:/usr/local/bin:$PATH"
           if command -v blood >/dev/null 2>&1; then
-            blood pkg fetch
-            git diff --exit-code package.lock
-            blood test
+            blood pkg lock --frozen
             blood check
+            blood test
           else
             echo "::error::blood toolchain not installed on runner labeled 'blood'"
             exit 1
           fi
+      - name: Build release binary and smoke-test standalone execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:/usr/local/bin:$PATH"
+          blood build homelab_obs_mcp.main --release --opt 2 -o /tmp/homelab-mcp
+          rm -rf /tmp/empty-smoke
+          mkdir -p /tmp/empty-smoke
+          (cd /tmp/empty-smoke && /tmp/homelab-mcp version && /tmp/homelab-mcp help >/dev/null)
       - name: Trigger T3 Code PR reviewer (if configured)
         shell: bash
         env:
@@ -95,18 +103,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # 1. Verify core remains sans-I/O (caps: [])
-          grep -q 'caps: \[\]' core/package.blood
-          # 2. Verify no unaudited Blood TLS/crypto packages
-          if grep -rnE '"(tls|http\.tls|jwt)"' core/package.blood cli/package.blood; then
-            echo "::error::Unaudited Blood TLS/crypto dependency detected"
-            exit 1
-          fi
-          # 3. Verify no private IPs or secrets leaked
-          if git --no-pager grep -IEn 'BEGIN.*PRIVATE KEY|192\.168\.|100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.' -- ':!.agents/rules/*' ':!.opencode/*' ':!.forgejo/*'; then
-            echo "::error::Potential private IP or secret key found in public repo"
-            exit 1
-          fi
+          bash qa/suites/01_static_security.sh
       - name: Trigger T3 Security Reviewer (if configured)
         shell: bash
         env:

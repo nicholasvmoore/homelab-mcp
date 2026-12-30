@@ -324,7 +324,7 @@ pub fn import_obs_config(cfg: homelab_obs_core.ObsConfig, now_ts: str) needs { s
                             upstream_id, tool_name, allowlisted, access_class,
                             description, input_schema_json, schema_hash, last_refreshed_at
                         ) VALUES (
-                            ${u.name}, ${tool_name}, 1, 'read_only',
+                            ${u.name}, ${tool_name}, 1, 'mutating',
                             '', '{}', '', NULL
                         )
                         ON CONFLICT(upstream_id, tool_name) DO UPDATE SET
@@ -739,6 +739,13 @@ pub fn get_upstream(id: str) -> Option<UpstreamRecord> needs { sql.Db, sql.sqlit
 // --- Tools ---
 
 pub fn upsert_tool(t: ToolRecord) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    match try homelab_obs_core.validate_ident(t.tool_name) {
+        .Ok(_) => ()
+        .Err(e) => fail .Config(e)
+    }
+    if t.tool_name.contains("__") {
+        fail .Config(.InvalidName)
+    }
     let _ = exec_q(sql"""
         INSERT INTO tools (
             upstream_id, tool_name, allowlisted, access_class,
@@ -865,6 +872,30 @@ pub fn list_principal_group_ids(principal_id: str) -> Vec<str> needs { sql.Db, s
         FROM principal_groups
         WHERE principal_id = $principal_id
         ORDER BY group_id ASC
+    """)?
+    let out: Vec<str> = []
+    for r in rows { out.push(r.val.clone()) }
+    out
+}
+
+pub fn list_group_role_ids(group_id: str) -> Vec<str> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let rows = query_all_q<SingleStrRow>(sql"""
+        SELECT role_id AS val
+        FROM group_roles
+        WHERE group_id = $group_id
+        ORDER BY role_id ASC
+    """)?
+    let out: Vec<str> = []
+    for r in rows { out.push(r.val.clone()) }
+    out
+}
+
+pub fn list_group_principal_ids(group_id: str) -> Vec<str> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let rows = query_all_q<SingleStrRow>(sql"""
+        SELECT principal_id AS val
+        FROM principal_groups
+        WHERE group_id = $group_id
+        ORDER BY principal_id ASC
     """)?
     let out: Vec<str> = []
     for r in rows { out.push(r.val.clone()) }
@@ -1047,12 +1078,33 @@ pub fn list_effective_role_ids(principal_id: str) -> Vec<str> needs { sql.Db, sq
 
 // --- Admin Auth ---
 
-pub fn has_admin_iam_principal() -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+/// A policy target list is unrestricted only when absent, empty, or an empty JSON array.
+/// Any non-empty target scope fails closed and does not count as an unrestricted admin grant.
+priv fn unrestricted_admin_targets(raw: Option<str>) -> bool {
+    match raw {
+        .None => true
+        .Some(s) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() {
+                return true
+            }
+            match try std.json.decode<Vec<str>>(trimmed) {
+                .Ok(targets) => targets.len() == 0
+                .Err(_) => false
+            }
+        }
+    }
+}
+
+/// Count enabled principals that hold an unrestricted admin:iam:manage-equivalent
+/// allow rule with no matching explicit deny across their direct and inherited roles.
+pub fn count_effective_admins() -> u64 needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
     try {
-        sql.tx_with(sql.TxMode.ReadOnly, |mut tx: sql.Tx| -> bool {
+        sql.tx_with(sql.TxMode.ReadOnly, |mut tx: sql.Tx| -> u64 {
             let enabled = tx.query_as<SingleStrRow>(sql"""
                 SELECT id AS val FROM principals WHERE enabled = 1 ORDER BY id ASC
             """)?
+            let count: u64 = 0
             for row in enabled {
                 let role_rows = tx.query_as<SingleStrRow>(sql"""
                     SELECT role_id AS val FROM principal_roles WHERE principal_id = ${row.val}
@@ -1080,19 +1132,25 @@ pub fn has_admin_iam_principal() -> bool needs { sql.Db, sql.sqlite.Sqlite } fai
                             || pol.action == "admin:*"
                         if matches {
                             if pol.effect == "deny" { has_deny = true }
-                            if pol.effect == "allow" { has_allow = true }
+                            if pol.effect == "allow" && unrestricted_admin_targets(pol.allowed_targets_json) {
+                                has_allow = true
+                            }
                         }
                     }
                 }
                 if has_allow && !has_deny {
-                    return true
+                    count += 1
                 }
             }
-            false
+            count
         })?
     } catch {
         e => fail map_sql_error(e)
     }
+}
+
+pub fn has_admin_iam_principal() -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    count_effective_admins()? > 0
 }
 
 pub fn upsert_admin_credential(c: AdminCredentialRecord) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {

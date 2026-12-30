@@ -718,6 +718,43 @@ priv fn ensure_parent_dir(path: str) -> () needs { std.sys.Fs } fails { CliError
     }
 }
 
+priv fn chmod_sqlite_path_if_exists(path: str) needs { std.sys.Fs, std.sys.Process } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(_) => {
+            let cmd = std.sys.command("/usr/bin/chmod")
+            cmd.args = ["0600", "--", path.clone()]
+            cmd.timeout_ns = 10_000_000_000
+            let _ = try std.sys.Process.run_status(cmd)
+        }
+        .Err(_) => ()
+    }
+}
+
+priv fn verify_sqlite_path_0600_or_absent(path: str) needs { std.sys.Fs } fails { CliError } {
+    let st = match try std.sys.Fs.stat(path) {
+        .Ok(s) => move s
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return ()
+        .Err(std.sys.IoError { kind, .. }) => fail cli_err("cannot stat SQLite file $path: $kind")
+    }
+    if st.kind != .File || (st.mode & 0o777u16) != 0o600u16 {
+        fail cli_err("SQLite file $path failed 0600 permission check")
+    }
+}
+
+priv fn enforce_sqlite_db_mode_0600(db_path: str) -> () needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    if db_path == ":memory:" || db_path.starts_with("file::memory:") {
+        return ()
+    }
+    let wal_path = "${db_path}-wal"
+    let shm_path = "${db_path}-shm"
+    chmod_sqlite_path_if_exists(db_path)
+    chmod_sqlite_path_if_exists(wal_path)
+    chmod_sqlite_path_if_exists(shm_path)
+    verify_sqlite_path_0600_or_absent(db_path)?
+    verify_sqlite_path_0600_or_absent(wal_path)?
+    verify_sqlite_path_0600_or_absent(shm_path)?
+}
+
 priv fn validate_output_path(path: str, label: str) -> () fails { CliError } {
     validate_path_arg(path, label)?
     if has_dotdot_segment(path) {
@@ -924,7 +961,7 @@ priv fn emit_cli_audit(
     target: Option<str>,
     decision: str,
     outcome: str,
-) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { CliError } {
+) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { CliError } {
     let ev = homelab_obs_store.AuditEventInput {
         ts: now_rfc3339(),
         event_id: random_id("evt", 8)?,
@@ -940,9 +977,15 @@ priv fn emit_cli_audit(
         rule_id: .None,
         outcome: outcome.clone(),
     }
+    let fallback = ev.clone()
     match try homelab_obs_store.append_audit_event(ev) {
-        .Ok(_) => ()
-        .Err(e) => fail map_store_err("audit", e)
+        .Ok(rec) => {
+            std.sys.Stdio.eprintln(std.json.encode(rec))
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln(std.json.encode(fallback))
+            fail map_store_err("audit", e)
+        }
     }
 }
 
@@ -950,6 +993,22 @@ priv fn emit_cli_audit(
 
 priv fn action_matches_admin_iam(action: str) -> bool {
     action == "admin:iam:manage" || action == "admin:iam:*" || action == "admin:*"
+}
+
+priv fn unrestricted_admin_targets(raw: Option<str>) -> bool {
+    match raw {
+        .None => true
+        .Some(s) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() {
+                return true
+            }
+            match try std.json.decode<Vec<str>>(trimmed) {
+                .Ok(targets) => targets.len() == 0
+                .Err(_) => false
+            }
+        }
+    }
 }
 
 priv fn has_admin_iam_excluding(
@@ -978,7 +1037,9 @@ priv fn has_admin_iam_excluding(
             for pol in pols {
                 if action_matches_admin_iam(pol.action) {
                     if pol.effect == "deny" { has_deny = true }
-                    if pol.effect == "allow" { has_allow = true }
+                    if pol.effect == "allow" && unrestricted_admin_targets(pol.allowed_targets_json.clone()) {
+                        has_allow = true
+                    }
                 }
             }
         }
@@ -1003,7 +1064,7 @@ pub fn bootstrap_in_db(
     password_hash: str,
     server_name_opt: Option<str>,
     db_path_label: str,
-) -> BootstrapOutput needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { CliError } {
+) -> BootstrapOutput needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { CliError } {
     if (try homelab_obs_core.validate_ident(admin_user)).is_err() {
         fail usage_err("invalid --admin-user '$admin_user': must be 1..=64 ASCII [A-Za-z0-9_-] and not start with '-'")
     }
@@ -1155,7 +1216,7 @@ pub fn break_glass_in_db(
     admin_user: str,
     password_hash: str,
     db_path_label: str,
-) -> BreakGlassOutput needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { CliError } {
+) -> BreakGlassOutput needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { CliError } {
     if (try homelab_obs_core.validate_ident(admin_user)).is_err() {
         fail usage_err("invalid --admin-user '$admin_user'")
     }
@@ -1218,7 +1279,10 @@ pub fn break_glass_in_db(
                 }
                 let has_allow = false
                 for pol in pols {
-                    if pol.effect == "allow" && action_matches_admin_iam(pol.action) {
+                    if pol.effect == "allow"
+                        && action_matches_admin_iam(pol.action)
+                        && unrestricted_admin_targets(pol.allowed_targets_json.clone())
+                    {
                         has_allow = true
                         break
                     }
@@ -1470,7 +1534,7 @@ pub fn evaluate_iam_in_db(
     }
 }
 
-pub fn set_client_enabled_in_db(id: str, enabled: bool) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { CliError } {
+pub fn set_client_enabled_in_db(id: str, enabled: bool) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { CliError } {
     try {
         sql.tx_write(|mut tx: sql.Tx| -> () {
             provide { sql.InTx(tx.id()) } {
@@ -1495,7 +1559,7 @@ pub fn set_client_enabled_in_db(id: str, enabled: bool) -> () needs { sql.Db, sq
     }
 }
 
-pub fn delete_client_in_db(id: str) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { CliError } {
+pub fn delete_client_in_db(id: str) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { CliError } {
     try {
         sql.tx_write(|mut tx: sql.Tx| -> () {
             provide { sql.InTx(tx.id()) } {
@@ -1529,7 +1593,7 @@ pub fn delete_client_in_db(id: str) -> () needs { sql.Db, sql.sqlite.Sqlite, std
     }
 }
 
-pub fn delete_role_in_db(id: str) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { CliError } {
+pub fn delete_role_in_db(id: str) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { CliError } {
     try {
         sql.tx_write(|mut tx: sql.Tx| -> () {
             provide { sql.InTx(tx.id()) } {
@@ -1562,7 +1626,7 @@ pub fn add_role_policy_in_db(
     action: str,
     rule_id_opt: Option<str>,
     targets_opt: Option<str>,
-) -> homelab_obs_store.RolePolicyRecord needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { CliError } {
+) -> homelab_obs_store.RolePolicyRecord needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { CliError } {
     if (try homelab_obs_core.validate_action_pattern(action)).is_err() {
         fail usage_err("invalid action pattern '$action' (must start with admin: or tool:)")
     }
@@ -1611,7 +1675,7 @@ pub fn add_role_policy_in_db(
     }
 }
 
-pub fn assign_role_in_db(principal_id: str, role_id: str) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { CliError } {
+pub fn assign_role_in_db(principal_id: str, role_id: str) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { CliError } {
     try {
         sql.tx_write(|mut tx: sql.Tx| -> () {
             provide { sql.InTx(tx.id()) } {
@@ -1632,7 +1696,7 @@ pub fn assign_role_in_db(principal_id: str, role_id: str) -> () needs { sql.Db, 
     }
 }
 
-pub fn unassign_role_in_db(principal_id: str, role_id: str) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { CliError } {
+pub fn unassign_role_in_db(principal_id: str, role_id: str) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { CliError } {
     try {
         sql.tx_write(|mut tx: sql.Tx| -> () {
             provide { sql.InTx(tx.id()) } {
@@ -1700,6 +1764,7 @@ priv fn cmd_bootstrap(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Pro
     ensure_parent_dir(db_path)?
     let out = try {
         provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+            enforce_sqlite_db_mode_0600(db_path)?
             match try homelab_obs_store.init_schema() {
                 .Ok(_) => ()
                 .Err(e) => fail map_store_err("init schema", e)
@@ -1730,6 +1795,7 @@ priv fn cmd_break_glass(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.P
     ensure_parent_dir(db_path)?
     let out = try {
         provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+            enforce_sqlite_db_mode_0600(db_path)?
             match try homelab_obs_store.init_schema() {
                 .Ok(_) => ()
                 .Err(e) => fail map_store_err("init schema", e)
@@ -1766,7 +1832,7 @@ priv fn read_and_validate_obs_config(path: str) -> homelab_obs_core.ObsConfig ne
     }
 }
 
-priv fn cmd_config(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CliError } {
+priv fn cmd_config(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CliError } {
     if args.positionals.len() < 2 {
         fail usage_err("config requires a subcommand: import, export, or validate")
     }
@@ -1815,6 +1881,7 @@ priv fn cmd_config(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, s
             ensure_parent_dir(db_path)?
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -1852,6 +1919,7 @@ priv fn cmd_config(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, s
             ensure_parent_dir(db_path)?
             let cfg = try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -1884,6 +1952,7 @@ priv fn cmd_ca(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process, s
             check_allowed_flags(args, [])?
             let cas = try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -1933,6 +2002,7 @@ priv fn cmd_ca(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process, s
             }
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -1986,6 +2056,7 @@ priv fn cmd_ca(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process, s
             }
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -2017,6 +2088,7 @@ priv fn cmd_ca(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process, s
             let out_opt = flag_opt(args, "out")
             let serials = try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -2081,7 +2153,7 @@ priv fn resolve_id_arg(args: ParsedArgs, flag_name: str, pos_index: u64) -> str 
     }
 }
 
-priv fn cmd_client(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CliError } {
+priv fn cmd_client(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CliError } {
     if args.positionals.len() < 2 {
         fail usage_err("client requires a subcommand: list, create, show, enable, disable, or delete")
     }
@@ -2094,6 +2166,7 @@ priv fn cmd_client(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, s
             check_allowed_flags(args, [])?
             let items = try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -2154,6 +2227,7 @@ priv fn cmd_client(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, s
             }
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -2179,6 +2253,7 @@ priv fn cmd_client(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, s
             let id = resolve_id_arg(args, "id", 2)?
             let detail = try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -2233,6 +2308,7 @@ priv fn cmd_client(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, s
             let target_enabled = sub == "enable"
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -2258,6 +2334,7 @@ priv fn cmd_client(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, s
             let id = resolve_id_arg(args, "id", 2)?
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -2296,6 +2373,7 @@ priv fn cmd_cert(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process,
             let pid_opt = flag_opt(args, "principal")
             let certs = try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -2331,6 +2409,7 @@ priv fn cmd_cert(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process,
             let cert_id = resolve_id_arg(args, "cert-id", 2)?
             let cert = try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -2383,6 +2462,7 @@ priv fn cmd_cert(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process,
             // Confirm principal exists before signing.
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -2421,6 +2501,7 @@ priv fn cmd_cert(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process,
 
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -2503,6 +2584,7 @@ priv fn cmd_cert(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process,
 
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -2543,6 +2625,7 @@ priv fn cmd_cert(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process,
             // so a DB failure can never leave an untracked CA-signed cert on disk.
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -2597,6 +2680,7 @@ priv fn cmd_cert(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process,
             let ts = now_rfc3339()
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -2628,7 +2712,7 @@ priv fn cmd_cert(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process,
     }
 }
 
-priv fn cmd_upstream(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CliError } {
+priv fn cmd_upstream(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CliError } {
     if args.positionals.len() < 2 {
         fail usage_err("upstream requires a subcommand: list, add, remove, allow-tool, or deny-tool")
     }
@@ -2641,6 +2725,7 @@ priv fn cmd_upstream(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env,
             check_allowed_flags(args, [])?
             let rows = try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -2716,6 +2801,7 @@ priv fn cmd_upstream(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env,
             }
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -2741,6 +2827,7 @@ priv fn cmd_upstream(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env,
             let id = resolve_id_arg(args, "id", 2)?
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -2771,7 +2858,7 @@ priv fn cmd_upstream(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env,
             if (try homelab_obs_core.validate_ident(tool_name)).is_err() || tool_name.contains("__") {
                 fail usage_err("invalid --tool '$tool_name'")
             }
-            let access_class = flag_opt(args, "access-class") ?? "read_only"
+            let access_class = flag_opt(args, "access-class") ?? "mutating"
             if access_class != "read_only" && access_class != "mutating" {
                 fail usage_err("invalid --access-class '$access_class' (expected read_only or mutating)")
             }
@@ -2785,6 +2872,7 @@ priv fn cmd_upstream(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env,
             }
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -2819,6 +2907,7 @@ priv fn cmd_upstream(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env,
             }
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -2837,7 +2926,7 @@ priv fn cmd_upstream(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env,
                             upstream_id: upstream_id.clone(),
                             tool_name: tool_name.clone(),
                             allowlisted: false,
-                            access_class: "read_only",
+                            access_class: "mutating",
                         }) {
                             .Ok(_) => ()
                             .Err(e) => fail map_store_err("deny tool", e)
@@ -2859,7 +2948,7 @@ priv fn cmd_upstream(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env,
     }
 }
 
-priv fn cmd_module(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CliError } {
+priv fn cmd_module(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CliError } {
     if args.positionals.len() < 2 {
         fail usage_err("module requires a subcommand: list, add-resolver, add-prom, add-proxmox, add-probe, or set-tailscale")
     }
@@ -2872,6 +2961,7 @@ priv fn cmd_module(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, s
             check_allowed_flags(args, [])?
             let mods = try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -2938,6 +3028,7 @@ priv fn cmd_module(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, s
             }
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -2959,6 +3050,7 @@ priv fn cmd_module(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, s
             let name = resolve_id_arg(args, "name", 2)?
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -2985,6 +3077,7 @@ priv fn cmd_module(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, s
             }
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -3006,6 +3099,7 @@ priv fn cmd_module(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, s
             let name = resolve_id_arg(args, "name", 2)?
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -3031,6 +3125,7 @@ priv fn cmd_module(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, s
             }
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -3052,6 +3147,7 @@ priv fn cmd_module(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, s
             let name = resolve_id_arg(args, "name", 2)?
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -3080,6 +3176,7 @@ priv fn cmd_module(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, s
             }
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -3101,6 +3198,7 @@ priv fn cmd_module(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, s
             let name = resolve_id_arg(args, "name", 2)?
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -3130,6 +3228,7 @@ priv fn cmd_module(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, s
             }
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -3167,7 +3266,7 @@ priv fn cmd_module(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, s
     }
 }
 
-priv fn cmd_role(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CliError } {
+priv fn cmd_role(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CliError } {
     if args.positionals.len() < 2 {
         fail usage_err("role requires a subcommand: list, create, delete, grant, deny, assign, or unassign")
     }
@@ -3180,6 +3279,7 @@ priv fn cmd_role(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std
             check_allowed_flags(args, [])?
             let rows = try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -3258,6 +3358,7 @@ priv fn cmd_role(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std
             }
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -3283,6 +3384,7 @@ priv fn cmd_role(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std
             let id = resolve_id_arg(args, "id", 2)?
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -3308,6 +3410,7 @@ priv fn cmd_role(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std
             let effect = if sub == "deny" { "deny" } else { "allow" }
             let rec = try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -3330,6 +3433,7 @@ priv fn cmd_role(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std
             let role_id = flag_req(args, "role")?
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -3352,6 +3456,7 @@ priv fn cmd_role(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std
             let role_id = flag_req(args, "role")?
             try {
                 provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
                     match try homelab_obs_store.init_schema() {
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
@@ -3372,7 +3477,7 @@ priv fn cmd_role(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std
     }
 }
 
-priv fn cmd_iam(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CliError } {
+priv fn cmd_iam(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CliError } {
     if args.positionals.len() < 2 {
         fail usage_err("iam requires a subcommand: evaluate")
     }
@@ -3391,6 +3496,7 @@ priv fn cmd_iam(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std.
     ensure_parent_dir(db_path)?
     let out = try {
         provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+            enforce_sqlite_db_mode_0600(db_path)?
             match try homelab_obs_store.init_schema() {
                 .Ok(_) => ()
                 .Err(e) => fail map_store_err("init schema", e)
@@ -3415,7 +3521,7 @@ priv fn cmd_iam(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std.
     }
 }
 
-priv fn cmd_audit(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CliError } {
+priv fn cmd_audit(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CliError } {
     if args.positionals.len() < 2 {
         fail usage_err("audit requires a subcommand: list")
     }
@@ -3435,6 +3541,7 @@ priv fn cmd_audit(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, st
     ensure_parent_dir(db_path)?
     let events = try {
         provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+            enforce_sqlite_db_mode_0600(db_path)?
             match try homelab_obs_store.init_schema() {
                 .Ok(_) => ()
                 .Err(e) => fail map_store_err("init schema", e)
@@ -3461,7 +3568,7 @@ priv fn cmd_audit(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, st
     }
 }
 
-priv fn cmd_backup(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CliError } {
+priv fn cmd_backup(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CliError } {
     check_allowed_flags(args, ["out"])?
     let out_path = flag_req(args, "out")?
     validate_output_path(out_path, "backup output")?
@@ -3471,6 +3578,7 @@ priv fn cmd_backup(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Env, s
 
     let status = try {
         provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+            enforce_sqlite_db_mode_0600(db_path)?
             match try homelab_obs_store.init_schema() {
                 .Ok(_) => ()
                 .Err(e) => fail map_store_err("init schema", e)

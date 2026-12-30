@@ -469,17 +469,45 @@ pub fn client_rate_limit_key(req: http.Request, username: str) -> str {
     "${safe_ip}:${safe_user}"
 }
 
+priv fn emit_audit_json_fallback(move ev: homelab_obs_store.AuditEventInput) needs { std.sys.Stdio } {
+    let rec = homelab_obs_store.AuditRecord {
+        slot: 0u64,
+        seq: 0u64,
+        ts: ev.ts,
+        event_id: ev.event_id,
+        plane: ev.plane,
+        event_type: ev.event_type,
+        principal_id: ev.principal_id,
+        auth_method: ev.auth_method,
+        cred_id: ev.cred_id,
+        action: ev.action,
+        target: ev.target,
+        decision: ev.decision,
+        deny_reason: ev.deny_reason,
+        rule_id: ev.rule_id,
+        outcome: ev.outcome,
+        duration_ms: ev.duration_ms,
+        output_bytes: ev.output_bytes,
+        truncated: ev.truncated,
+        redacted: ev.redacted,
+    }
+    std.sys.Stdio.eprintln(std.json.encode(rec))
+}
+
 pub fn emit_audit_event(
     state: GatewayState,
     ev: homelab_obs_store.AuditEventInput,
     throttle_auth_fail: bool,
 ) -> Option<homelab_obs_store.AuditRecord> needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Stdio } {
+    let fallback = ev.clone()
     if throttle_auth_fail {
         let now_ns = std.sys.Clock.now()
         let allowed = std.sync.Shared.with_mutex(state.auth_fail_audit_limiter, |mut lim: ratelimit.Limiter| -> bool {
             lim.allow(now_ns)
         })
         if !allowed {
+            // Throttle only the SQLite ring write; still emit a structured JSON audit line.
+            emit_audit_json_fallback(move fallback)
             return .None
         }
     }
@@ -488,7 +516,10 @@ pub fn emit_audit_event(
             std.sys.Stdio.eprintln(std.json.encode(rec))
             .Some(move rec)
         }
-        .Err(_) => .None
+        .Err(_) => {
+            emit_audit_json_fallback(move fallback)
+            .None
+        }
     }
 }
 
@@ -662,6 +693,132 @@ priv fn inspect_cert_der_cached(
     move meta
 }
 
+priv fn split_ws_tokens(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n {
+            let b = raw.byte(i)
+            if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+                i += 1
+            } else {
+                break
+            }
+        }
+        let start = i
+        while i < n {
+            let b = raw.byte(i)
+            if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+                break
+            }
+            i += 1
+        }
+        if i > start {
+            out.push(raw[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn parse_u64_component(tok: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(tok)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn month_from_short(name: str) -> Option<u64> {
+    if name == "Jan" { return .Some(1u64) }
+    if name == "Feb" { return .Some(2u64) }
+    if name == "Mar" { return .Some(3u64) }
+    if name == "Apr" { return .Some(4u64) }
+    if name == "May" { return .Some(5u64) }
+    if name == "Jun" { return .Some(6u64) }
+    if name == "Jul" { return .Some(7u64) }
+    if name == "Aug" { return .Some(8u64) }
+    if name == "Sep" { return .Some(9u64) }
+    if name == "Oct" { return .Some(10u64) }
+    if name == "Nov" { return .Some(11u64) }
+    if name == "Dec" { return .Some(12u64) }
+    .None
+}
+
+/// Parse an OpenSSL `x509 -dates` GMT timestamp (e.g. `Dec  9 17:31:00 2026 GMT`)
+/// into Unix epoch seconds. Returns `.None` on any malformed or non-UTC value.
+priv fn parse_openssl_utc_epoch(raw: str) -> Option<i64> {
+    let toks = split_ws_tokens(raw)
+    if toks.len() != 5 {
+        return .None
+    }
+    let month = match month_from_short(toks[0]) {
+        .Some(m) => m
+        .None => return .None
+    }
+    let day = match parse_u64_component(toks[1]) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if day < 1 || day > 31 {
+        return .None
+    }
+    let time_parts = toks[2].split(":")
+    if time_parts.len() != 3 {
+        return .None
+    }
+    let hour = match parse_u64_component(time_parts[0]) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let minute = match parse_u64_component(time_parts[1]) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let second = match parse_u64_component(time_parts[2]) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if hour > 23 || minute > 59 || second > 59 {
+        return .None
+    }
+    let year = match parse_u64_component(toks[3]) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if year < 1 || year > 9999 {
+        return .None
+    }
+    if toks[4] != "GMT" && toks[4] != "UTC" {
+        return .None
+    }
+    let year_i = year.to_i32()
+    let month_u = month.to_u8()
+    let day_u = day.to_u8()
+    let max_day = std.time.days_in_month(year_i, std.time.Month(month_u))
+    if day_u > max_day {
+        return .None
+    }
+    let date = std.time.Date {
+        year: year_i,
+        month: std.time.Month(month_u),
+        day: std.time.Day(day_u),
+    }
+    let days = std.time.days_from_civil(date)
+    .Some(days * 86_400i64 + hour.to_i64() * 3600i64 + minute.to_i64() * 60i64 + second.to_i64())
+}
+
+priv fn parse_cert_timestamp(raw: str) -> Option<i64> {
+    match parse_openssl_utc_epoch(raw) {
+        .Some(epoch) => .Some(epoch)
+        .None => match try std.time.parse_rfc3339(raw) {
+            .Ok(ts) => .Some(ts.ns / 1_000_000_000i64)
+            .Err(_) => .None
+        }
+    }
+}
+
 /// Authenticate a reverse-proxied mTLS `/mcp` request.
 /// Strictly ignores cookies (plane separation) and requires BOTH a valid constant-time
 /// `X-Proxy-Secret` header AND a valid RFC 9440 `Client-Cert` header matching an active
@@ -669,7 +826,7 @@ priv fn inspect_cert_der_cached(
 pub fn authenticate_mcp_request(
     state: GatewayState,
     req: http.Request,
-) -> McpAuthContext needs { sql.Db, sql.sqlite.Sqlite, std.sys.Process, std.sys.Fs, std.sys.Random } fails { AuthFailure } {
+) -> McpAuthContext needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { AuthFailure } {
     // 1. Verify single X-Proxy-Secret in constant time.
     let secret_opt = match request_single_header(req, "X-Proxy-Secret") {
         .Ok(v) => move v
@@ -706,14 +863,72 @@ pub fn authenticate_mcp_request(
     if !meta.has_client_auth_eku {
         fail AuthFailure { status: 401, reason: "missing_client_auth_eku" }
     }
-    // Defense-in-depth: reject expired certs even if proxy is misconfigured.
-    // (notBefore is enforced by Caddy TLS termination.)
-    let not_expired = match try homelab_obs_pki.cert_not_expired_now(der_b64) {
-        .Ok(v) => v
-        .Err(_) => fail AuthFailure { status: 401, reason: "cert_expiry_check_failed" }
+    // Defense-in-depth: check cached [not_before, not_after] in memory without spawning
+    // OpenSSL per request; fail closed if timestamps cannot be parsed.
+    let now_s = now_epoch_s()
+    let meta_nb = match parse_cert_timestamp(meta.not_before.clone()) {
+        .Some(t) => t
+        .None => fail AuthFailure { status: 401, reason: "invalid_client_cert_validity" }
     }
-    if !not_expired {
+    let meta_na = match parse_cert_timestamp(meta.not_after.clone()) {
+        .Some(t) => t
+        .None => fail AuthFailure { status: 401, reason: "invalid_client_cert_validity" }
+    }
+    if now_s < meta_nb {
+        fail AuthFailure { status: 401, reason: "client_cert_not_yet_valid" }
+    }
+    if now_s > meta_na {
         fail AuthFailure { status: 401, reason: "expired_client_cert" }
+    }
+
+    // 3b. Require the certificate issuer to match an active trusted CA and verify
+    // the signature against the active trusted_cas PEM bundle (cached by cert+CA set).
+    let active_cas = match try homelab_obs_store.get_active_cas() {
+        .Ok(cs) => move cs
+        .Err(_) => fail AuthFailure { status: 500, reason: "store_error" }
+    }
+    if active_cas.len() == 0 {
+        fail AuthFailure { status: 401, reason: "untrusted_client_cert" }
+    }
+    let issuer_matched = false
+    let ca_sig = ""
+    let ca_bundle = ""
+    for i in 0..active_cas.len() {
+        ca_sig = "${ca_sig}${active_cas[i].sha256_hex}"
+        ca_bundle = "${ca_bundle}${active_cas[i].cert_pem}\n"
+        if active_cas[i].subject_dn == meta.issuer_dn {
+            issuer_matched = true
+        }
+    }
+    if !issuer_matched {
+        fail AuthFailure { status: 401, reason: "untrusted_client_cert" }
+    }
+    let trust_key = "${meta.sha256_hex}|${ca_sig}"
+    let cached_trust: Option<bool> = std.sync.Shared.with_mutex(
+        state.cert_trust_cache,
+        |mut m: Map<str, bool>| -> Option<bool> { m.lookup(trust_key.clone()) },
+    )
+    let trusted = match cached_trust {
+        .Some(v) => v
+        .None => {
+            let verified = match try homelab_obs_pki.verify_cert_der_b64_against_ca_pem(der_b64.clone(), ca_bundle.clone()) {
+                .Ok(v) => v
+                .Err(_) => fail AuthFailure { status: 401, reason: "cert_trust_check_failed" }
+            }
+            std.sync.Shared.with_mutex(
+                state.cert_trust_cache,
+                |mut m: Map<str, bool>| -> () {
+                    if m.len() >= CERT_CACHE_MAX_ENTRIES {
+                        m.clear()
+                    }
+                    m.insert(trust_key.clone(), verified)
+                },
+            )
+            verified
+        }
+    }
+    if !trusted {
+        fail AuthFailure { status: 401, reason: "untrusted_client_cert" }
     }
 
     // 4. Verify active credential and matching serial in SQLite.
@@ -727,6 +942,20 @@ pub fn authenticate_mcp_request(
     }
     if !homelab_obs_core.constant_time_eq(cert_rec.serial_hex, meta.serial_hex) {
         fail AuthFailure { status: 401, reason: "cert_serial_mismatch" }
+    }
+    let rec_nb = match parse_cert_timestamp(cert_rec.not_before.clone()) {
+        .Some(t) => t
+        .None => fail AuthFailure { status: 401, reason: "invalid_client_cert_validity" }
+    }
+    let rec_na = match parse_cert_timestamp(cert_rec.not_after.clone()) {
+        .Some(t) => t
+        .None => fail AuthFailure { status: 401, reason: "invalid_client_cert_validity" }
+    }
+    if now_s < rec_nb {
+        fail AuthFailure { status: 401, reason: "client_cert_not_yet_valid" }
+    }
+    if now_s > rec_na {
+        fail AuthFailure { status: 401, reason: "expired_client_cert" }
     }
 
     // 5. Load principal + effective roles and ensure enabled.

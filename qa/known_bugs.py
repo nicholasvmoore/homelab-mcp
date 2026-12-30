@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Opt-in probes for Forgejo issue #16 (fixed on master).
+"""Opt-in regression probes for Forgejo issue #16 (fixed on master).
 
 Invoked via `./qa/run.sh --check-known-bugs`. Verifies each #16 fix still holds
-and reports PASS/FIXED status. Exits 0 (informational) but prints OPEN if a
-regression is detected so it can be promoted back into the mandatory gate.
+and reports PASS/FIXED or OPEN status. Redaction probes include positive controls so an
+empty or failed response cannot pass as fixed. Exits 0 (informational) but
+prints OPEN if a regression is detected so it can be promoted back into the
+mandatory gate.
 """
 
 from __future__ import annotations
@@ -165,21 +167,28 @@ def main() -> int:
 
         out_pct = call_tool_once(binary, up_cfg, "probe__pct_secret")
         pct_leaked = "secret_pct_16" in out_pct
-        report(
-            "#16-c",
-            pct_leaked,
-            "sanitize_output leaks percent-encoded suffix after token=" if pct_leaked else "sanitize_output redacts percent-encoded token suffix",
-        )
+        pct_control = "prom.example.internal" in out_pct and "[REDACTED]" in out_pct
+        if pct_leaked:
+            pct_detail = "sanitize_output leaks percent-encoded suffix after token="
+        elif not pct_control:
+            pct_detail = "probe returned no redacted payload (positive control failed)"
+        else:
+            pct_detail = "sanitize_output redacts percent-encoded token suffix"
+        report("#16-c", pct_leaked or not pct_control, pct_detail)
 
         out_ml = call_tool_once(binary, up_cfg, "probe__multiline_json")
         out_dbl = call_tool_once(binary, up_cfg, "probe__double_escaped")
         ml_leaked = "secret_ml_16" in out_ml
         dbl_leaked = "secret_dbl_16" in out_dbl
-        report(
-            "#16-d",
-            ml_leaked or dbl_leaked,
-            f"sanitize_output JSON gaps (multiline_leaked={ml_leaked}, double_escaped_leaked={dbl_leaked})",
-        )
+        ml_control = "token" in out_ml and "[REDACTED]" in out_ml
+        dbl_control = "token" in out_dbl and "[REDACTED]" in out_dbl
+        if ml_leaked or dbl_leaked:
+            d_detail = f"sanitize_output JSON gaps (multiline_leaked={ml_leaked}, double_escaped_leaked={dbl_leaked})"
+        elif not (ml_control and dbl_control):
+            d_detail = f"probe returned no redacted payload (positive controls: multiline={ml_control}, double_escaped={dbl_control})"
+        else:
+            d_detail = "sanitize_output redacts multiline and double-escaped JSON tokens"
+        report("#16-d", ml_leaked or dbl_leaked or not (ml_control and dbl_control), d_detail)
 
     status = "ALL FIXED" if open_count == 0 else "REGRESSIONS DETECTED"
     print(f"Known-bug probe summary: {status} ({fixed_count} pass, {open_count} open; informational, exit 0)")

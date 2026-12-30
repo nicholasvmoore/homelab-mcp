@@ -519,6 +519,28 @@ priv fn redact_header_line(move s: str, header_lower: str) -> (str, bool) {
     (move text, true)
 }
 
+priv fn skip_json_ws(s: str, start: u64, n: u64, allow_escaped: bool) -> u64 {
+    let cur = start
+    while cur < n {
+        if is_json_ws(s.byte(cur)) {
+            cur += 1
+            continue
+        }
+        if allow_escaped && s.byte(cur) == '\\' {
+            let k = count_leading_backslashes_at(s, cur, n)
+            if cur + k < n {
+                let next_b = s.byte(cur + k)
+                if next_b == 'n' || next_b == 'r' || next_b == 't' {
+                    cur = cur + k + 1
+                    continue
+                }
+            }
+        }
+        break
+    }
+    cur
+}
+
 priv fn redact_json_key(move s: str, key_lower: str) -> (str, bool) {
     if find_ci_from(s, key_lower, 0).is_none() {
         return (move s, false)
@@ -546,19 +568,13 @@ priv fn redact_json_key(move s: str, key_lower: str) -> (str, bool) {
                     pos = close_idx
                     continue
                 }
-                cur = cur + close_bs + 1
-                while cur < n && is_json_ws(s.byte(cur)) {
-                    cur += 1
-                }
+                cur = skip_json_ws(s, cur + close_bs + 1, n, bs_count > 0)
                 if cur >= n || s.byte(cur) != ':' {
                     out.push_str(s[pos..close_idx])
                     pos = close_idx
                     continue
                 }
-                cur += 1
-                while cur < n && is_json_ws(s.byte(cur)) {
-                    cur += 1
-                }
+                cur = skip_json_ws(s, cur + 1, n, bs_count > 0)
                 if is_already_redacted(s, cur, n) {
                     out.push_str(s[pos..cur])
                     pos = cur

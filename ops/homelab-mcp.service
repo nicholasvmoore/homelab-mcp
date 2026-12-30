@@ -1,6 +1,5 @@
 [Unit]
 Description=homelab-mcp read-only observability MCP gateway
-Documentation=https://github.com/moorenix/homelab-mcp
 After=network-online.target
 Wants=network-online.target
 
@@ -14,12 +13,11 @@ RuntimeDirectory=homelab-mcp
 RuntimeDirectoryMode=0700
 ConfigurationDirectory=homelab-mcp
 ConfigurationDirectoryMode=0750
-EnvironmentFile=-/etc/homelab-mcp/gateway.env
-ExecStart=/usr/local/bin/homelab-mcp serve --db /var/lib/homelab-mcp/gateway.db --listen 127.0.0.1:8080
+ExecStart=/usr/local/bin/homelab-mcp serve --config /etc/homelab-mcp/gateway.json
 Restart=on-failure
 RestartSec=5s
 KillMode=control-group
-TimeoutStopSec=15
+TimeoutStopSec=30
 
 # Sandboxing and privilege reduction
 UMask=0077

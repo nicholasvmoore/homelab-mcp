@@ -699,10 +699,14 @@ priv fn random_positive_serial_hex() -> str needs { std.sys.Random } fails { Pki
     } catch {
         std.os.Errno { code } => fail PkiError { message: "CSPRNG failure generating serial (errno $code)" }
     }
-    // Clear MSB so ASN.1 INTEGER is strictly positive, set LSB of first byte so serial is non-zero
-    // and never loses leading zero bytes in OpenSSL serialization.
-    bytes[0] = (bytes[0] & 0x7Fu8) | 0x01u8
-    std.enc.hex_str(bytes)
+    // Preserve all 128 random bits without masking: prepend 0x01 so the 17-byte
+    // ASN.1 INTEGER is strictly positive (MSB clear, non-zero, <= 20 bytes per RFC 5280).
+    let out = std.bytes.Bytes.with_capacity(17)
+    out.push_byte(0x01u8)
+    for i in 0..bytes.len() {
+        out.push_byte(bytes[i])
+    }
+    std.enc.hex_str(out.view_of())
 }
 
 priv fn run_x509_query(
@@ -897,6 +901,71 @@ pub fn verify_cert_against_ca(cert_pem: str, ca_bundle_path: str) -> bool needs 
             "-no-CAstore",
             "-CAfile",
             ca_bundle_path.clone(),
+            cert_path,
+        ],
+    )?
+    if out.timed_out {
+        fail PkiError { message: "openssl verify timed out" }
+    }
+    match out.status {
+        .Code { code: 0 } => true
+        _ => false
+    }
+}
+
+/// Verify a DER base64 client certificate against an in-memory PEM bundle of active
+/// trusted CAs using audited `/usr/bin/openssl verify` (no system trust store).
+pub fn verify_cert_der_b64_against_ca_pem(der_b64: str, ca_bundle_pem: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { PkiError } {
+    if der_b64.is_empty() || der_b64.len() > MAX_PEM_BYTES {
+        fail PkiError { message: "DER base64 must be 1..=${MAX_PEM_BYTES} bytes" }
+    }
+    if ca_bundle_pem.is_empty() || ca_bundle_pem.len() > MAX_PEM_BYTES {
+        fail PkiError { message: "CA bundle PEM must be 1..=${MAX_PEM_BYTES} bytes" }
+    }
+    let compact = std.bytes.Bytes.with_capacity(der_b64.len())
+    for i in 0..der_b64.len() {
+        let b = der_b64.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            continue
+        }
+        compact.push_byte(b)
+    }
+    if compact.len() == 0 {
+        fail PkiError { message: "DER base64 input is empty after stripping whitespace" }
+    }
+    let der_bytes = try {
+        std.enc.base64_decode_vec_with(compact.view_of(), .Standard, .Lenient)?
+    } catch {
+        std.Malformed { .. } => fail PkiError { message: "invalid base64 in DER certificate input" }
+    }
+    if der_bytes.is_empty() {
+        fail PkiError { message: "decoded DER certificate is empty" }
+    }
+    let b64 = std.enc.base64_str(der_bytes.view_of(), .Standard)
+    let pem = std.bytes.Bytes.new()
+    pem.push_str("-----BEGIN CERTIFICATE-----\n")
+    let pos: u64 = 0
+    while pos < b64.len() {
+        let end = if pos + 64 > b64.len() { b64.len() } else { pos + 64 }
+        pem.push_str(b64[pos..end])
+        pem.push_byte('\n')
+        pos = end
+    }
+    pem.push_str("-----END CERTIFICATE-----\n")
+    let tmp_dir = make_temp_dir("homelab-obs-pki-verify-der")?
+    defer cleanup_dir(tmp_dir)
+    let cert_path = "$tmp_dir/cert.pem"
+    let ca_path = "$tmp_dir/ca.pem"
+    write_file_text(cert_path, pem.to_str() ?? "")?
+    write_file_text(ca_path, ca_bundle_pem)?
+    let out = run_cmd_status(
+        OPENSSL_BIN,
+        [
+            "verify",
+            "-no-CApath",
+            "-no-CAstore",
+            "-CAfile",
+            ca_path,
             cert_path,
         ],
     )?

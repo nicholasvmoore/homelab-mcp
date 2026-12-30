@@ -631,6 +631,45 @@ pub layer GatewayApp(state: GatewayState): http.App needs {
     }
 }
 
+priv fn chmod_sqlite_path_if_exists(path: str) needs { std.sys.Fs, std.sys.Process } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(_) => {
+            let cmd = std.sys.command("/usr/bin/chmod")
+            cmd.args = ["0600", "--", path.clone()]
+            cmd.timeout_ns = 10_000_000_000
+            let _ = try std.sys.Process.run_status(cmd)
+        }
+        .Err(_) => ()
+    }
+}
+
+priv fn verify_sqlite_path_0600_or_absent(path: str) -> () needs { std.sys.Fs } fails { GatewayError } {
+    let st = match try std.sys.Fs.stat(path) {
+        .Ok(s) => move s
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return ()
+        .Err(std.sys.IoError { kind, .. }) => {
+            fail GatewayError { message: "cannot stat SQLite file $path: $kind" }
+        }
+    }
+    if st.kind != .File || (st.mode & 0o777u16) != 0o600u16 {
+        fail GatewayError { message: "SQLite file $path failed 0600 permission check" }
+    }
+}
+
+priv fn enforce_sqlite_db_mode_0600(db_path: str) -> () needs { std.sys.Fs, std.sys.Process } fails { GatewayError } {
+    if db_path == ":memory:" || db_path.starts_with("file::memory:") {
+        return ()
+    }
+    let wal_path = "${db_path}-wal"
+    let shm_path = "${db_path}-shm"
+    chmod_sqlite_path_if_exists(db_path)
+    chmod_sqlite_path_if_exists(wal_path)
+    chmod_sqlite_path_if_exists(shm_path)
+    verify_sqlite_path_0600_or_absent(db_path)?
+    verify_sqlite_path_0600_or_absent(wal_path)?
+    verify_sqlite_path_0600_or_absent(shm_path)?
+}
+
 /// Persistent plaintext HTTP/1.1 gateway server listening strictly on `127.0.0.1:<port>`
 /// behind an external TLS/mTLS-terminating Caddy reverse proxy.
 /// Performs clean SIGINT/SIGTERM drain and a final `TRUNCATE` WAL checkpoint on exit.
@@ -670,6 +709,13 @@ pub fn serve_gateway(cfg: GatewayConfig) -> u8 needs {
             GatewayProbeRunner.Live,
             GatewayUpstreamRunner.Live,
         } {
+            match try enforce_sqlite_db_mode_0600(cfg.db_path.clone()) {
+                .Ok(_) => ()
+                .Err(GatewayError { message }) => {
+                    std.sys.Stdio.eprintln("homelab-obs-gateway: $message")
+                    return 1u8
+                }
+            }
             let _ = match try homelab_obs_store.init_schema() {
                 .Ok(n) => n
                 .Err(e) => {

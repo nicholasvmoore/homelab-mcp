@@ -62,6 +62,18 @@ Inspect registered CAs:
 sudo -u homelab-mcp homelab-mcp ca show --db /var/lib/homelab-mcp/gateway.db
 ```
 
+## Publish the client CA to Caddy
+
+Copy the CA certificate used for mTLS client verification to `/etc/caddy/ca.crt` where Caddy can read it:
+
+```sh
+sudo install -d -m 0755 /etc/caddy
+sudo install -o root -g root -m 0644 /var/lib/homelab-mcp/pki/ca.crt /etc/caddy/ca.crt
+sudo systemctl reload caddy
+```
+
+If you imported an existing CA with `ca import`, copy that CA certificate file instead.
+
 ## Bootstrap the local administrator
 
 `bootstrap` is local-CLI-only and one-way. It refuses to run if an enabled principal with `admin:iam:manage` already exists. Create the temporary password file with `mktemp` inside the `0700` state directory `/var/lib/homelab-mcp`, run `bootstrap`, and shred the file afterwards:
@@ -194,16 +206,22 @@ sudo -u homelab-mcp homelab-mcp ca crl \
 
 ## Configure systemd and Caddy
 
-1. Generate a shared proxy secret for loopback trust between Caddy and `homelab-mcp`:
+1. Install the gateway config as `0600` `/etc/homelab-mcp/gateway.json` owned by `homelab-mcp`, starting from [`config.gateway.example.json`](../config.gateway.example.json):
 
 ```sh
-umask 077
-printf 'PROXY_SECRET=%s\n' "$(openssl rand -hex 32)" | sudo tee /etc/homelab-mcp/gateway.env >/dev/null
-sudo chown root:homelab-mcp /etc/homelab-mcp/gateway.env
-sudo chmod 0640 /etc/homelab-mcp/gateway.env
+sudo install -o homelab-mcp -g homelab-mcp -m 0600 \
+  config.gateway.example.json /etc/homelab-mcp/gateway.json
 ```
 
-2. Install [`ops/homelab-mcp.service`](homelab-mcp.service):
+2. Generate a raw shared proxy secret in `/etc/homelab-mcp/proxy-secret` with mode `0600` owned by `homelab-mcp`:
+
+```sh
+sudo sh -c 'umask 077; openssl rand -hex 32 > /etc/homelab-mcp/proxy-secret'
+sudo chown homelab-mcp:homelab-mcp /etc/homelab-mcp/proxy-secret
+sudo chmod 0600 /etc/homelab-mcp/proxy-secret
+```
+
+3. Install [`ops/homelab-mcp.service`](homelab-mcp.service):
 
 ```sh
 sudo install -m 0644 ops/homelab-mcp.service /etc/systemd/system/homelab-mcp.service
@@ -211,7 +229,11 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now homelab-mcp.service
 ```
 
-3. Adapt [`ops/Caddyfile.example`](Caddyfile.example) for your internal hostnames and pass the same `PROXY_SECRET` to Caddy through a `0600` systemd environment drop-in. Keep `mcp.example.internal` and `admin-mcp.example.internal` on separate virtual hosts so client-certificate traffic and browser admin sessions never share a route.
+4. Adapt [`ops/Caddyfile.example`](Caddyfile.example) for your internal hostnames. Set `PROXY_SECRET` in Caddy's environment to the exact contents of `/etc/homelab-mcp/proxy-secret` through a `0600` systemd environment drop-in. Keep `mcp.example.internal` and `admin-mcp.example.internal` on separate virtual hosts so client-certificate traffic and browser admin sessions never share a route.
+
+## Privilege separation
+
+The gateway process loads the CA signing key and opens `gateway.db`. Prefer an external CA such as `step-ca` so the CA private key never resides on the gateway host. If you keep a local CA, isolate upstream MCP worker processes under a distinct unprivileged UID with no filesystem access to `/var/lib/homelab-mcp/pki/ca.key` or `/var/lib/homelab-mcp/gateway.db`. Keep `/var/lib/homelab-mcp` and `/var/lib/homelab-mcp/pki` at mode `0700` owned by `homelab-mcp`.
 
 ## Connect an MCP client
 
@@ -230,17 +252,47 @@ homelab-mcp connect \
 
 ## Backup and restore
 
-Create a consistent `0600` SQLite snapshot by checkpointing the WAL under an immediate write guard:
+Run backup commands as the service user `homelab-mcp` so files stay owned by that user with private modes.
+
+### Back up SQLite state and CA key material
+
+Create a consistent `0600` SQLite snapshot by checkpointing the WAL under an immediate write guard, then copy the CA certificate and private key alongside it:
 
 ```sh
+sudo -u homelab-mcp install -d -m 0700 /var/lib/homelab-mcp/backups /var/lib/homelab-mcp/backups/pki
 sudo -u homelab-mcp homelab-mcp backup \
   --db /var/lib/homelab-mcp/gateway.db \
   --out /var/lib/homelab-mcp/backups/gateway-2026-12-28.db
+sudo -u homelab-mcp cp -p /var/lib/homelab-mcp/pki/ca.crt /var/lib/homelab-mcp/backups/pki/ca-2026-12-28.crt
+sudo -u homelab-mcp cp -p /var/lib/homelab-mcp/pki/ca.key /var/lib/homelab-mcp/backups/pki/ca-2026-12-28.key
+sudo -u homelab-mcp chmod 0600 /var/lib/homelab-mcp/backups/gateway-2026-12-28.db /var/lib/homelab-mcp/backups/pki/ca-2026-12-28.key
 ```
 
-To restore a backup:
+Verify the CA certificate and key match, then record checksums for the backup set:
+
+```sh
+sudo -u homelab-mcp sh -c '
+  cert_pub=$(openssl x509 -in /var/lib/homelab-mcp/pki/ca.crt -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum)
+  key_pub=$(openssl pkey -in /var/lib/homelab-mcp/pki/ca.key -pubout -outform DER | sha256sum)
+  [ "$cert_pub" = "$key_pub" ] || { echo "CA certificate and key do not match" >&2; exit 1; }
+  sha256sum /var/lib/homelab-mcp/backups/gateway-2026-12-28.db \
+    /var/lib/homelab-mcp/backups/pki/ca-2026-12-28.crt \
+    /var/lib/homelab-mcp/backups/pki/ca-2026-12-28.key \
+    > /var/lib/homelab-mcp/backups/SHA256SUMS-2026-12-28
+  chmod 0600 /var/lib/homelab-mcp/backups/SHA256SUMS-2026-12-28
+'
+```
+
+### Restore a backup
 
 1. Stop the service with `sudo systemctl stop homelab-mcp.service`.
-2. Remove any stale `-wal` and `-shm` sidecar files alongside `/var/lib/homelab-mcp/gateway.db`.
-3. Copy the backup file into place with owner `homelab-mcp:homelab-mcp` and mode `0600`.
-4. Start the service with `sudo systemctl start homelab-mcp.service` and verify state with `homelab-mcp audit list --db /var/lib/homelab-mcp/gateway.db`.
+2. Verify the backup checksums as `homelab-mcp`:
+
+```sh
+sudo -u homelab-mcp sh -c 'cd /var/lib/homelab-mcp/backups && sha256sum -c SHA256SUMS-2026-12-28'
+```
+
+3. Remove any stale `-wal` and `-shm` sidecar files alongside `/var/lib/homelab-mcp/gateway.db`.
+4. Copy the backup SQLite file into place with owner `homelab-mcp:homelab-mcp` and mode `0600`.
+5. Restore the CA files into `/var/lib/homelab-mcp/pki/` as `homelab-mcp:homelab-mcp`, keeping `ca.key` at mode `0600` and `ca.crt` at mode `0644`, then verify the restored certificate and key match with the `cert_pub`/`key_pub` check above.
+6. Start the service with `sudo systemctl start homelab-mcp.service` and verify state with `sudo -u homelab-mcp homelab-mcp audit list --db /var/lib/homelab-mcp/gateway.db`.
