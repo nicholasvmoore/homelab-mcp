@@ -730,6 +730,122 @@ test "proof: filter_allowed_tool_names agrees exactly with evaluate_policy" (see
     assert filter_allowed_tool_names(p, roles, ["dns_probe", "prom_query"], [.ReadOnly], 65_536, 20).is_empty()
 }
 
+test "proof: filter_callable_tool_names omits built-in tools whose allowed targets are not configured" {
+    let p = test_principal(true)
+    let roles: Vec<Role> = [
+        Role {
+            id: "scoped_builtins",
+            allows: [
+                GrantRule { id: "a_dns", action: "tool:dns_probe", allowed_targets: .Some(["resolver-a"]) },
+                GrantRule { id: "a_prom", action: "tool:prom_query", allowed_targets: .Some(["secondary"]) },
+                GrantRule { id: "a_pve", action: "tool:proxmox_inventory", allowed_targets: .Some(["pve-a"]) },
+                GrantRule { id: "a_probe", action: "tool:run_probe", allowed_targets: .Some(["probe-a"]) },
+                GrantRule { id: "a_tail", action: "tool:tailnet_status", allowed_targets: .None },
+            ],
+        },
+    ]
+    let names: Vec<str> = ["dns_probe", "prom_query", "proxmox_inventory", "run_probe", "tailnet_status"]
+    let classes: Vec<ToolAccessClass> = [.ReadOnly, .ReadOnly, .ReadOnly, .ReadOnly, .ReadOnly]
+
+    let cfg_primary_only = ObsConfig {
+        resolvers: [ResolverConfig { name: "resolver-a", ip: "192.0.2.53" }],
+        prometheus: [
+            PrometheusConfig { name: "primary", ssh_target: "ops@192.0.2.10", url: "http://127.0.0.1:9090" },
+        ],
+        proxmox: [ProxmoxConfig { name: "pve-a", ssh_target: "ops@192.0.2.20" }],
+        probes: [
+            NamedProbeConfig { name: "probe-a", ssh_target: "ops@192.0.2.1", command: "uptime" },
+        ],
+    }
+    // Role only allows prom_query on "secondary", which is not configured.
+    assert filter_callable_tool_names(
+        p,
+        roles,
+        cfg_primary_only,
+        names.clone(),
+        classes.clone(),
+        65_536,
+        20,
+    ) == ["dns_probe", "proxmox_inventory", "run_probe", "tailnet_status"]
+
+    let cfg_both = ObsConfig {
+        resolvers: [ResolverConfig { name: "resolver-a", ip: "192.0.2.53" }],
+        prometheus: [
+            PrometheusConfig { name: "primary", ssh_target: "ops@192.0.2.10", url: "http://127.0.0.1:9090" },
+            PrometheusConfig { name: "secondary", ssh_target: "ops@198.51.100.10", url: "http://127.0.0.1:9090" },
+        ],
+        proxmox: [ProxmoxConfig { name: "pve-a", ssh_target: "ops@192.0.2.20" }],
+        probes: [
+            NamedProbeConfig { name: "probe-a", ssh_target: "ops@192.0.2.1", command: "uptime" },
+        ],
+    }
+    assert filter_callable_tool_names(p, roles, cfg_both, names, classes, 65_536, 20) == [
+        "dns_probe",
+        "prom_query",
+        "proxmox_inventory",
+        "run_probe",
+        "tailnet_status",
+    ]
+}
+
+test "proof: filter_callable_tool_names agrees with evaluate_policy on configured targets" (seed: u64, mut random: std.Tape) {
+    let p = test_principal(true)
+    let target_choices: Vec<Option<Vec<str>>> = [
+        .None,
+        .Some(["primary"]),
+        .Some(["secondary"]),
+        .Some(["other"]),
+        .Some([]),
+    ]
+    let picked = target_choices[random.pick(target_choices.len())]
+    let roles: Vec<Role> = [
+        Role {
+            id: "rand_prom",
+            allows: [
+                GrantRule { id: "a_prom", action: "tool:prom_query", allowed_targets: picked.clone() },
+            ],
+        },
+    ]
+
+    let has_primary = random.pick(2) == 1
+    let has_secondary = random.pick(2) == 1
+    let prom: Vec<PrometheusConfig> = []
+    let configured: Vec<str> = []
+    if has_primary {
+        prom.push(PrometheusConfig { name: "primary", ssh_target: "ops@192.0.2.10", url: "http://127.0.0.1:9090" })
+        configured.push("primary")
+    }
+    if has_secondary {
+        prom.push(PrometheusConfig { name: "secondary", ssh_target: "ops@198.51.100.10", url: "http://127.0.0.1:9090" })
+        configured.push("secondary")
+    }
+    let cfg = ObsConfig { prometheus: move prom }
+    let filtered = filter_callable_tool_names(p, roles, cfg, ["prom_query"], [.ReadOnly], 65_536, 20)
+    let any_callable = false
+    for i in 0..configured.len() {
+        match evaluate_policy(
+            p,
+            roles,
+            AuthzRequest {
+                plane: .Mcp,
+                action: "tool:prom_query",
+                access_class: .ReadOnly,
+                target: .Some(configured[i].clone()),
+            },
+            65_536,
+            20,
+        ) {
+            .Allow { .. } => any_callable = true
+            .Deny { .. } => ()
+        }
+    }
+    let listed = filtered.len() == 1
+    assert listed == any_callable
+    if configured.is_empty() {
+        assert !listed
+    }
+}
+
 // --- RFC 9440 header parser and constant-time comparison proofs ---
 
 test "proof: parse_rfc9440_client_cert accepts valid SF byte sequences and rejects malformed headers" (seed: u64, mut random: std.Tape) {
@@ -865,6 +981,7 @@ test "proof: sanitize_audit_event preserves clean events and scrubs secrets, con
     }
     let capped = sanitize_audit_event(oversize)
     assert capped.redacted
+    assert capped.truncated
     assert capped.action.len() <= AUDIT_MAX_ACTION_BYTES
     assert (capped.target ?? "").len() <= AUDIT_MAX_TARGET_BYTES
     assert (capped.cred_id ?? "").len() <= AUDIT_MAX_CRED_ID_BYTES
@@ -878,6 +995,69 @@ test "proof: sanitize_audit_event preserves clean events and scrubs secrets, con
     }
     let neutral = sanitize_audit_event(injected)
     assert neutral.redacted
+    assert !neutral.truncated
     assert !neutral.outcome.contains("\n")
     assert !neutral.outcome.contains("\r")
+}
+
+test "proof: sanitize_audit_event scrubs full secret catalogue" {
+    let b_tag = "-----BEGIN "
+    let e_tag = "-----END "
+    let pk = "PRIVATE KEY-----"
+    let pem = "${b_tag}RSA ${pk}\nMIIEauditPemBody45\n${e_tag}RSA ${pk}"
+    let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhdWRpdEp3dFNpZzY3In0.auditJwtSig67"
+
+    let raws: Vec<str> = [
+        "auth Bearer bearer_secret_1",
+        "PVEAPIToken=root@pam!ro=pve_secret_2",
+        "Basic basic_secret_3",
+        "token=kv_secret_4",
+        "access_token=acc_secret_5",
+        "refresh_token=ref_secret_6",
+        "id_token=id_secret_7",
+        "password=pw_secret_8",
+        "client_secret=cs_secret_9",
+        "api_key=ak_secret_10",
+        "authorization=az_secret_11",
+        "cookie=ck_secret_12",
+        "x-csrf-token=csrf_secret_13",
+        pem,
+        jwt,
+        "https://example.internal/cb?token=url%2Fsecret16&ok=1",
+        "{\\\"token\\\":\\\"escaped_secret17\\\"}",
+        "{\n  \"refresh_token\": \"ml_secret18\"\n}",
+        "authorization: Bearer hdr_secret19",
+        "cookie: sid=hdr_cookie20",
+        "x-csrf-token: hdr_csrf21",
+    ]
+    let markers: Vec<str> = [
+        "bearer_secret_1",
+        "pve_secret_2",
+        "basic_secret_3",
+        "kv_secret_4",
+        "acc_secret_5",
+        "ref_secret_6",
+        "id_secret_7",
+        "pw_secret_8",
+        "cs_secret_9",
+        "ak_secret_10",
+        "az_secret_11",
+        "ck_secret_12",
+        "csrf_secret_13",
+        "auditPemBody45",
+        "auditJwtSig67",
+        "url%2Fsecret16",
+        "escaped_secret17",
+        "ml_secret18",
+        "hdr_secret19",
+        "hdr_cookie20",
+        "hdr_csrf21",
+    ]
+    assert raws.len() == markers.len()
+    for i in 0..raws.len() {
+        let ev = AuditEvent { action: raws[i].clone(), ..base_audit_event() }
+        let out = sanitize_audit_event(ev)
+        assert out.redacted
+        assert !out.action.contains(markers[i])
+    }
 }

@@ -304,6 +304,9 @@ pub fn inspect_stdio_upstream(
                 if (try homelab_obs_core.validate_ident(tname)).is_err() || tname.contains("__") {
                     continue
                 }
+                if homelab_obs_core.is_reserved_builtin_tool(tname) {
+                    fail GatewayError { message: "upstream tool name '$tname' is reserved for a built-in tool" }
+                }
                 let desc = match json_obj_get(item, "description") {
                     .Some(v) => json_as_str(v) ?? ""
                     .None => ""
@@ -702,7 +705,7 @@ pub fn handle_mcp_post(
                 homelab_obs_store.AuditEventInput {
                     ts: now_rfc3339(),
                     event_id: make_event_id(),
-                    plane: "auth",
+                    plane: "mcp",
                     event_type: "auth_fail",
                     auth_method: .Some("mtls"),
                     action: "mcp:authenticate",
@@ -722,7 +725,7 @@ pub fn handle_mcp_post(
         homelab_obs_store.AuditEventInput {
             ts: now_rfc3339(),
             event_id: make_event_id(),
-            plane: "auth",
+            plane: "mcp",
             event_type: "auth_ok",
             principal_id: .Some(auth.principal.id.clone()),
             auth_method: .Some("mtls"),
@@ -816,9 +819,10 @@ pub fn handle_mcp_post(
             names.push(move tname)
             classes.push(cls)
         }
-        let allowed_names = homelab_obs_core.filter_allowed_tool_names(
+        let allowed_names = homelab_obs_core.filter_callable_tool_names(
             auth.principal,
             auth.effective_roles,
+            obs_cfg,
             names,
             classes,
             obs_cfg.max_output_bytes,

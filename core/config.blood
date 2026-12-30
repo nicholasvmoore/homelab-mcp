@@ -301,6 +301,9 @@ pub fn validate_config(cfg: ObsConfig) -> () fails { ConfigError } {
             if cfg.upstreams[i].allowed_tools[k].contains("__") {
                 fail .InvalidName
             }
+            if is_reserved_builtin_tool(cfg.upstreams[i].allowed_tools[k]) {
+                fail .InvalidName
+            }
             for m in 0..k {
                 if cfg.upstreams[i].allowed_tools[m] == cfg.upstreams[i].allowed_tools[k] {
                     fail .DuplicateName
