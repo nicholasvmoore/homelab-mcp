@@ -423,9 +423,43 @@ priv fn active_cert_ids_for_principal(principal_id: str) -> Vec<str> needs { sql
     ids
 }
 
-priv fn revoke_cert_ids(ids: Vec<str>, revoked_at: str, reason: str) needs { sql.Db, sql.sqlite.Sqlite } {
+priv fn revoke_cert_ids(ids: Vec<str>, revoked_at: str, reason: str) -> Result<(), str> needs { sql.Db, sql.sqlite.Sqlite } {
     for i in 0..ids.len() {
-        let _ = try homelab_obs_store.revoke_cert(ids[i].clone(), revoked_at.clone(), .Some(reason.clone()))
+        match try homelab_obs_store.revoke_cert(ids[i].clone(), revoked_at.clone(), .Some(reason.clone())) {
+            .Ok(_) => ()
+            .Err(_) => return .Err("failed to revoke previous certificate '${ids[i]}'")
+        }
+    }
+    .Ok(())
+}
+
+priv fn require_revoke_permission(
+    state: GatewayState,
+    ctx: AdminSessionContext,
+) -> Result<(), http.Response> needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    match authorize_admin_action(ctx, "admin:certs:revoke") {
+        .Allow { .. } => .Ok(())
+        .Deny { reason, rule_id } => {
+            let reason_str = api_deny_reason_str(reason)
+            let _ = emit_audit_event(
+                state,
+                homelab_obs_store.AuditEventInput {
+                    ts: now_rfc3339(),
+                    event_id: make_event_id(),
+                    plane: "admin",
+                    event_type: "authz_deny",
+                    principal_id: .Some(ctx.principal.id.clone()),
+                    auth_method: .Some("session"),
+                    action: "admin:certs:revoke",
+                    decision: "deny",
+                    deny_reason: .Some(reason_str.clone()),
+                    rule_id,
+                    outcome: "denied",
+                },
+                false,
+            )
+            .Err(api_error(403u16, "forbidden", reason_str))
+        }
     }
 }
 
@@ -449,6 +483,12 @@ priv fn issue_p12_response(
     std.sys.Random,
     std.sys.Stdio,
 } {
+    if revoke_previous {
+        match require_revoke_permission(state, ctx.clone()) {
+            .Ok(_) => ()
+            .Err(resp) => return move resp
+        }
+    }
     match validate_p12_password(password.clone()) {
         .Ok(_) => ()
         .Err(resp) => return move resp
@@ -486,7 +526,13 @@ priv fn issue_p12_response(
         .Err(_) => return api_error(500u16, "store_error", "failed to insert certificate")
     }
     if revoke_previous {
-        revoke_cert_ids(previous_active, now_ts, "rotated")
+        match revoke_cert_ids(previous_active, now_ts, "rotated") {
+            .Ok(_) => ()
+            .Err(msg) => {
+                audit_admin_mutation(state, ctx, audit_action, .Some(cert_id), "error")
+                return api_error(500u16, "revoke_failed", msg)
+            }
+        }
     }
     audit_admin_mutation(state, ctx, audit_action, .Some(cert_id), "ok")
     let safe_name = sanitize_attachment_name(p.id.clone())
@@ -1456,29 +1502,9 @@ pub fn api_clients_rotate(
         .Err(resp) => return move resp
     }
     if body.revoke_previous {
-        match authorize_admin_action(ctx, "admin:certs:revoke") {
-            .Allow { .. } => ()
-            .Deny { reason, rule_id } => {
-                let reason_str = api_deny_reason_str(reason)
-                let _ = emit_audit_event(
-                    state,
-                    homelab_obs_store.AuditEventInput {
-                        ts: now_rfc3339(),
-                        event_id: make_event_id(),
-                        plane: "admin",
-                        event_type: "authz_deny",
-                        principal_id: .Some(ctx.principal.id.clone()),
-                        auth_method: .Some("session"),
-                        action: "admin:certs:revoke",
-                        decision: "deny",
-                        deny_reason: .Some(reason_str.clone()),
-                        rule_id,
-                        outcome: "denied",
-                    },
-                    false,
-                )
-                return api_error(403u16, "forbidden", reason_str)
-            }
+        match require_revoke_permission(state, ctx.clone()) {
+            .Ok(_) => ()
+            .Err(resp) => return move resp
         }
     }
     let now_ts = now_rfc3339()
@@ -1541,7 +1567,13 @@ pub fn api_clients_rotate(
             .Err(_) => return api_error(500u16, "store_error", "failed to insert certificate")
         }
         if body.revoke_previous {
-            revoke_cert_ids(previous_active, now_ts, "rotated")
+            match revoke_cert_ids(previous_active, now_ts, "rotated") {
+                .Ok(_) => ()
+                .Err(msg) => {
+                    audit_admin_mutation(state, ctx, "admin:certs:rotate", .Some(crec.cert_id.clone()), "error")
+                    return api_error(500u16, "revoke_failed", msg)
+                }
+            }
         }
         audit_admin_mutation(state, ctx, "admin:certs:rotate", .Some(crec.cert_id.clone()), "ok")
         return api_json_response(200u16, IssueCertResponse {
@@ -1579,7 +1611,13 @@ pub fn api_clients_rotate(
             .Err(_) => return api_error(500u16, "store_error", "failed to insert certificate")
         }
         if body.revoke_previous {
-            revoke_cert_ids(previous_active, now_ts, "rotated")
+            match revoke_cert_ids(previous_active, now_ts, "rotated") {
+                .Ok(_) => ()
+                .Err(msg) => {
+                    audit_admin_mutation(state, ctx, "admin:certs:rotate", .Some(crec.cert_id.clone()), "error")
+                    return api_error(500u16, "revoke_failed", msg)
+                }
+            }
         }
         audit_admin_mutation(state, ctx, "admin:certs:rotate", .Some(crec.cert_id.clone()), "ok")
         return api_json_response(200u16, IssueCertResponse {
@@ -2727,7 +2765,7 @@ pub fn api_auth_ca_rotate(
         .Ok(c) => move c
         .Err(resp) => return move resp
     }
-    let (ca_cert_path, ca_key_path, _old_signing) = match require_local_ca_context(state) {
+    let (ca_cert_path, ca_key_path, old_signing_id) = match require_local_ca_context(state) {
         .Ok(v) => v
         .Err(resp) => return move resp
     }
@@ -2737,9 +2775,17 @@ pub fn api_auth_ca_rotate(
     }
     let new_id = "local-ca-$suffix"
     let cn = "homelab-obs-mcp Local CA $suffix"
-    let info = match try homelab_obs_pki.init_local_ca(cn, ca_cert_path, ca_key_path, 3650u64) {
+    // Stage new CA material under unique sibling paths first so live CA files are
+    // untouched if generation or SQLite registration fails.
+    let staged_cert_path = "${ca_cert_path}.new.${suffix}"
+    let staged_key_path = "${ca_key_path}.new.${suffix}"
+    let info = match try homelab_obs_pki.init_local_ca(cn, staged_cert_path.clone(), staged_key_path.clone(), 3650u64) {
         .Ok(i) => move i
-        .Err(homelab_obs_pki.PkiError { message }) => return api_error(500u16, "ca_rotate_failed", message)
+        .Err(homelab_obs_pki.PkiError { message }) => {
+            let _ = try std.sys.Fs.remove(staged_cert_path)
+            let _ = try std.sys.Fs.remove(staged_key_path)
+            return api_error(500u16, "ca_rotate_failed", message)
+        }
     }
     let now_ts = now_rfc3339()
     let rec = homelab_obs_store.TrustedCaRecord {
@@ -2755,7 +2801,32 @@ pub fn api_auth_ca_rotate(
     }
     match try homelab_obs_store.upsert_ca(rec) {
         .Ok(_) => ()
-        .Err(_) => return api_error(500u16, "store_error", "failed to register rotated CA")
+        .Err(_) => {
+            let _ = try std.sys.Fs.remove(staged_cert_path)
+            let _ = try std.sys.Fs.remove(staged_key_path)
+            return api_error(500u16, "store_error", "failed to register rotated CA")
+        }
+    }
+    let key_renamed = (try std.sys.Fs.rename(staged_key_path.clone(), ca_key_path.clone())).is_ok()
+    let cert_renamed = if key_renamed {
+        (try std.sys.Fs.rename(staged_cert_path.clone(), ca_cert_path.clone())).is_ok()
+    } else {
+        false
+    }
+    if !key_renamed || !cert_renamed {
+        let _ = try std.sys.Fs.remove(staged_cert_path)
+        let _ = try std.sys.Fs.remove(staged_key_path)
+        // Best-effort DB rollback to previous signing CA on rename failure.
+        let prev_cas = (try homelab_obs_store.list_cas()).ok() ?? []
+        for i in 0..prev_cas.len() {
+            if prev_cas[i].id == old_signing_id {
+                let restore = prev_cas[i].clone()
+                restore.is_signing = true
+                let _ = try homelab_obs_store.upsert_ca(restore)
+                break
+            }
+        }
+        return api_error(500u16, "ca_rotate_failed", "failed to atomically swap rotated CA files")
     }
     audit_admin_mutation(state, ctx, "admin:auth:ca:rotate", .Some(new_id), "ok")
     let cas = (try homelab_obs_store.list_cas()).ok() ?? []
@@ -2859,11 +2930,21 @@ pub fn api_auth_crl_get(
         .Ok(c) => move c
         .Err(resp) => return move resp
     }
-    let (ca_cert, ca_key, signing_id) = match require_local_ca_context(state) {
+    let (ca_cert, ca_key, _signing_id) = match require_local_ca_context(state) {
         .Ok(v) => v
         .Err(resp) => return move resp
     }
-    let revoked_recs = (try homelab_obs_store.list_revoked_certs_for_ca(signing_id)).ok() ?? []
+    let q = parse_query_pairs(req)
+    let ca_filter = http.Form.get_cloned(q.view_of(), "ca_id")
+    let revoked_recs = match ca_filter {
+        .Some(cid) => {
+            if (try homelab_obs_core.validate_ident(cid)).is_err() {
+                return api_error(422u16, "invalid_ca_id", "invalid ca_id query parameter")
+            }
+            (try homelab_obs_store.list_revoked_certs_for_ca(cid)).ok() ?? []
+        }
+        .None => (try homelab_obs_store.list_revoked_certs_for_active_cas()).ok() ?? []
+    }
     let revoked: Vec<homelab_obs_pki.CrlRevokedEntry> = []
     for i in 0..revoked_recs.len() {
         revoked.push(homelab_obs_pki.CrlRevokedEntry {
@@ -2892,7 +2973,7 @@ pub fn api_auth_crl_rotate(
         .Ok(c) => move c
         .Err(resp) => return move resp
     }
-    let (ca_cert, ca_key, signing_id) = match require_local_ca_context(state) {
+    let (ca_cert, ca_key, _signing_id) = match require_local_ca_context(state) {
         .Ok(v) => v
         .Err(resp) => return move resp
     }
@@ -2901,7 +2982,7 @@ pub fn api_auth_crl_rotate(
         .Ok(n) => n
         .Err(_) => return api_error(500u16, "store_error", "failed to persist CRL number")
     }
-    let revoked_recs = (try homelab_obs_store.list_revoked_certs_for_ca(signing_id)).ok() ?? []
+    let revoked_recs = (try homelab_obs_store.list_revoked_certs_for_active_cas()).ok() ?? []
     let revoked: Vec<homelab_obs_pki.CrlRevokedEntry> = []
     for i in 0..revoked_recs.len() {
         revoked.push(homelab_obs_pki.CrlRevokedEntry {

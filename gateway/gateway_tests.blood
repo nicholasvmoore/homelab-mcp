@@ -3228,6 +3228,13 @@ test "gateway: p12 one-time stream, rotate endpoint revocation, and overlapping 
                     })),
             )?
             assert denied_rotate.status == 403u16
+            let denied_p12_revoke = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/clients/p12-client/certs/p12")
+                    .with_header("Cookie", issue_cookie.clone())?
+                    .with_header("X-CSRF-Token", issue_csrf.clone())?
+                    .with_json_body(r#"{"password":"IssueOnlyP12#1","ttl_days":30,"revoke_previous":true}"#),
+            )?
+            assert denied_p12_revoke.status == 403u16
             let allowed_rotate = http.Call.execute(
                 http.ClientRequest.post("http://127.0.0.1/api/v1/clients/p12-client/rotate")
                     .with_header("Cookie", issue_cookie)?
@@ -3245,7 +3252,7 @@ test "gateway: p12 one-time stream, rotate endpoint revocation, and overlapping 
             // Overlapping CA rotation: new CA becomes signing, old stays active but non-signing.
             let ca_rot = http.Call.execute(
                 http.ClientRequest.post("http://127.0.0.1/api/v1/auth/ca/rotate")
-                    .with_header("Cookie", cookie)?
+                    .with_header("Cookie", cookie.clone())?
                     .with_header("X-CSRF-Token", csrf)?
                     .with_json_body("{}"),
             )?
@@ -3254,6 +3261,7 @@ test "gateway: p12 one-time stream, rotate endpoint revocation, and overlapping 
             assert ca_summary.local_signing_enabled
             let saw_old = false
             let saw_new = false
+            let new_ca_id = ""
             for ca in ca_summary.cas {
                 if ca.id == "local-ca" {
                     saw_old = true
@@ -3262,6 +3270,7 @@ test "gateway: p12 one-time stream, rotate endpoint revocation, and overlapping 
                     assert ca.sha256_hex == old_ca_sha
                 } else if ca.is_signing && ca.active {
                     saw_new = true
+                    new_ca_id = ca.id.clone()
                     assert ca.id != "local-ca"
                     assert ca.sha256_hex != old_ca_sha
                 }
@@ -3273,6 +3282,34 @@ test "gateway: p12 one-time stream, rotate endpoint revocation, and overlapping 
             let key_stat = std.sys.Fs.stat(ca_key_path)?
             assert key_stat.kind == .File
             assert (key_stat.mode & 63u16) == 0u16
+
+            // Published CRL after CA rotation still retains revoked certs from the retained active CA.
+            let serial_upper_buf = std.bytes.Bytes.with_capacity(first_cert.serial_hex.len())
+            for i in 0..first_cert.serial_hex.len() {
+                let b = first_cert.serial_hex.byte(i)
+                serial_upper_buf.push_byte(if b >= 'a' && b <= 'f' { b - 32u8 } else { b })
+            }
+            let serial_upper = serial_upper_buf.to_str() ?? ""
+            let post_rot_crl = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/auth/ca/crl")
+                    .with_header("Cookie", cookie.clone())?,
+            )?
+            assert post_rot_crl.status == 200u16
+            let post_crl_path = "$tmp_dir/post_rot.crl"
+            std.sys.write_text(post_crl_path, post_rot_crl.text()?)?
+            let post_crl_text = run_openssl_args(["crl", "-in", post_crl_path, "-text", "-noout"])?
+            assert post_crl_text.contains(serial_upper)
+
+            // Explicit ?ca_id=<new_ca_id> scopes the CRL to the new CA only.
+            let scoped_crl = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/auth/ca/crl?ca_id=${new_ca_id}")
+                    .with_header("Cookie", cookie)?,
+            )?
+            assert scoped_crl.status == 200u16
+            let scoped_crl_path = "$tmp_dir/scoped_rot.crl"
+            std.sys.write_text(scoped_crl_path, scoped_crl.text()?)?
+            let scoped_crl_text = run_openssl_args(["crl", "-in", scoped_crl_path, "-text", "-noout"])?
+            assert !scoped_crl_text.contains(serial_upper)
         }
     }
 }

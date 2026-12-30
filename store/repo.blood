@@ -1131,7 +1131,7 @@ pub fn list_revoked_serials() -> Vec<str> needs { sql.Db, sql.sqlite.Sqlite } fa
     out
 }
 
-/// Revoked certificates with their real revoked_at timestamps, scoped to the signing CA.
+/// Revoked certificates with their real revoked_at timestamps, scoped to one CA.
 /// Legacy rows with a NULL issuer_ca_id are included for backward compatibility.
 pub fn list_revoked_certs_for_ca(ca_id: str) -> Vec<RevokedCertRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
     query_all_q<RevokedCertRecord>(sql"""
@@ -1139,6 +1139,21 @@ pub fn list_revoked_certs_for_ca(ca_id: str) -> Vec<RevokedCertRecord> needs { s
         FROM principal_credentials
         WHERE status = 'revoked'
           AND (issuer_ca_id = $ca_id OR issuer_ca_id IS NULL)
+        ORDER BY serial_hex ASC
+    """)?
+}
+
+/// Revoked certificates across all currently active trusted CAs (plus legacy NULL
+/// issuer rows) so retained prior CAs do not lose revocations during CA rotation.
+pub fn list_revoked_certs_for_active_cas() -> Vec<RevokedCertRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    query_all_q<RevokedCertRecord>(sql"""
+        SELECT serial_hex, revoked_at
+        FROM principal_credentials
+        WHERE status = 'revoked'
+          AND (
+              issuer_ca_id IS NULL
+              OR issuer_ca_id IN (SELECT id FROM trusted_cas WHERE active = 1)
+          )
         ORDER BY serial_hex ASC
     """)?
 }
