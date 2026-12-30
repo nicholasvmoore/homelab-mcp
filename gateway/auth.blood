@@ -446,7 +446,10 @@ priv fn origin_in_allowlist(origin: str, allowed_origins: Vec<str>) -> bool {
 
 /// Validate the `Origin` header for `/mcp`: absent is allowed (non-browser MCP clients),
 /// present must match `allowed_origins` by exact scheme, host, and effective port.
-pub fn validate_mcp_origin(req: http.Request, allowed_origins: Vec<str>) -> bool {
+pub fn validate_mcp_origin(req: http.Request, cfg: GatewayConfig) -> bool {
+    if cfg.disable_origin_checks {
+        return true
+    }
     let origin_opt = match request_single_header(req, "Origin") {
         .Ok(o) => move o
         .Err(_) => return false
@@ -454,11 +457,14 @@ pub fn validate_mcp_origin(req: http.Request, allowed_origins: Vec<str>) -> bool
     let .Some(origin) = origin_opt else {
         return true
     }
-    origin_in_allowlist(origin, allowed_origins)
+    origin_in_allowlist(origin, cfg.allowed_origins)
 }
 
 /// Enforce same-origin checks on browser-facing mutating requests (login, logout, API writes).
 pub fn validate_same_origin(req: http.Request, cfg: GatewayConfig) -> bool {
+    if cfg.disable_origin_checks {
+        return true
+    }
     let sfs_opt = match request_single_header(req, "Sec-Fetch-Site") {
         .Ok(v) => move v
         .Err(_) => return false
@@ -482,7 +488,10 @@ pub fn validate_same_origin(req: http.Request, cfg: GatewayConfig) -> bool {
 
 /// Enforce `Sec-Fetch-Site: same-origin` when present on sensitive GET endpoints
 /// (`/api/v1/audit/stream`, `/api/v1/config/export`).
-pub fn validate_sec_fetch_same_origin_if_present(req: http.Request) -> bool {
+pub fn validate_sec_fetch_same_origin_if_present(req: http.Request, disable_origin_checks: bool) -> bool {
+    if disable_origin_checks {
+        return true
+    }
     match request_single_header(req, "Sec-Fetch-Site") {
         .Err(_) => false
         .Ok(.None) => true

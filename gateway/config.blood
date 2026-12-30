@@ -17,10 +17,13 @@ pub struct GatewayConfig {
     pub allowed_hosts: Vec<str> = ["127.0.0.1", "localhost"]
     pub admin_ui_enabled: bool = true
     pub max_body_bytes: u64 = 262_144
-    pub version: str = "0.0.2a"
+    pub version: str = "0.0.3a"
     /// Optional config lock: `.Some(false)` forces command-mutating operations
     /// OFF regardless of the SQLite `gateway_settings.allow_command_mutations` value.
     pub allow_command_mutations: Option<bool> = .None
+    /// Lab escape hatch: when true, skip Origin/Sec-Fetch-Site cross-origin checks on
+    /// admin UI/API/MCP routes. Host allowlist, session auth, and CSRF tokens still apply.
+    pub disable_origin_checks: bool = false
 }
 
 pub const CERT_CACHE_MAX_ENTRIES: u64 = 512
