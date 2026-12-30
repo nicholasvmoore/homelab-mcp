@@ -43,10 +43,13 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$HOME/.blood/bin:/usr/local/bin:$PATH"
-          blood build homelab_obs_mcp.main --release --opt 2 -o /tmp/homelab-mcp
-          rm -rf /tmp/empty-smoke
-          mkdir -p /tmp/empty-smoke
-          (cd /tmp/empty-smoke && /tmp/homelab-mcp version && /tmp/homelab-mcp help >/dev/null)
+          SMOKE_ROOT="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_ROOT"' EXIT
+          BIN="${SMOKE_ROOT}/homelab-mcp"
+          EMPTY_DIR="${SMOKE_ROOT}/empty"
+          mkdir -p "$EMPTY_DIR"
+          blood build homelab_obs_mcp.main --release --opt 2 -o "$BIN"
+          (cd "$EMPTY_DIR" && "$BIN" version && "$BIN" help >/dev/null)
       - name: Trigger T3 Code PR reviewer (if configured)
         shell: bash
         env:
