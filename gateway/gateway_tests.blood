@@ -43,7 +43,7 @@ priv fn test_gateway_config(ca_cert: Option<str>, ca_key: Option<str>) -> Gatewa
         allowed_hosts: ["127.0.0.1", "localhost", "local"],
         admin_ui_enabled: true,
         max_body_bytes: 262_144,
-        version: "0.0.1a",
+        version: "0.0.2a",
     }
 }
 
@@ -225,7 +225,7 @@ test "gateway: health, oauth metadata, and GET /mcp 405" {
             assert h.status == 200u16
             let h_body = h.text()?
             assert h_body.contains("\"status\":\"ok\"")
-            assert h_body.contains("\"version\":\"0.0.1a\"")
+            assert h_body.contains("\"version\":\"0.0.2a\"")
 
             let mget = http.Call.execute(http.ClientRequest.get("http://127.0.0.1/mcp"))?
             assert mget.status == 405u16
@@ -665,7 +665,7 @@ test "gateway: /api/v1 login cookie, CSRF enforcement, IAM evaluate, and machine
             )?
             assert ov.status == 200u16
             let ov_txt = ov.text()?
-            assert ov_txt.contains("\"version\":\"0.0.1a\"")
+            assert ov_txt.contains("\"version\":\"0.0.2a\"")
 
             // 4. Mutating POST WITHOUT X-CSRF-Token -> 403
             let no_csrf = http.Call.execute(
@@ -2603,6 +2603,1175 @@ test "gateway: config import evicts persistent upstreams without latching shutdo
                 .Err(_) => ()
                 .Ok(_) => assert false
             }
+        }
+    }
+}
+
+// --- Phase 1 acceptance tests: strict auth, PKI lifecycle, API hardening, real UI data ---
+
+priv fn run_openssl_args(args: [str]) -> str needs { std.sys.Process } fails { GatewayError } {
+    let cmd = std.sys.command("/usr/bin/openssl")
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C"])
+    cmd.timeout_ns = 10_000_000_000
+    try {
+        let out = std.sys.Process.run(cmd)?
+        move out.stdout
+    } catch {
+        _ => fail GatewayError { message: "openssl command failed" }
+    }
+}
+
+priv fn rfc3339_after_seconds(offset_s: i64) -> str needs { std.sys.Clock } {
+    let ts = std.time.Timestamp { ns: (now_epoch_s() + offset_s) * 1_000_000_000i64 }
+    std.time.format_rfc3339(ts)
+}
+
+test "gateway: strict Origin scheme/host/port, Sec-Fetch-Site, and mismatched CSRF reject with 403" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        seed_admin_user("originadmin", "OriginPass#2026")?
+        let state = GatewayState.new(test_gateway_config(.None, .None), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+        provide { GatewayApp(state), http.Call.Loopback } {
+            let login = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"originadmin","password":"OriginPass#2026"}"#),
+            )?
+            assert login.status == 200u16
+            let cookie = "${SESSION_COOKIE_NAME}=${extract_cookie_token(login.header("Set-Cookie") ?? "")}"
+            let csrf = login.json<LoginResponse>()?.csrf_token
+            let body = r#"{"name":"origin-dns","ip":"198.51.100.53"}"#
+
+            // Wrong scheme rejected.
+            let wrong_scheme = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/modules/resolvers")
+                    .with_header("Cookie", cookie.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_header("Origin", "http://mcp.example.internal")?
+                    .with_json_body(body),
+            )?
+            assert wrong_scheme.status == 403u16
+
+            // Wrong port rejected (allowed origin has default 443 only).
+            let wrong_port = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/modules/resolvers")
+                    .with_header("Cookie", cookie.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_header("Origin", "https://mcp.example.internal:8443")?
+                    .with_json_body(body),
+            )?
+            assert wrong_port.status == 403u16
+
+            // Explicit default port and case-insensitive scheme/host accepted.
+            let default_port_ok = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/modules/resolvers")
+                    .with_header("Cookie", cookie.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_header("Origin", "HTTPS://MCP.EXAMPLE.INTERNAL:443")?
+                    .with_json_body(body),
+            )?
+            assert default_port_ok.status == 200u16
+
+            // Mismatched CSRF token rejected.
+            let bad_csrf = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/modules/resolvers")
+                    .with_header("Cookie", cookie.clone())?
+                    .with_header("X-CSRF-Token", "mismatched-csrf-token")?
+                    .with_json_body(r#"{"name":"second-dns","ip":"198.51.100.54"}"#),
+            )?
+            assert bad_csrf.status == 403u16
+            assert homelab_obs_store.list_resolvers()?.len() == 1u64
+
+            // Cross-site Sec-Fetch-Site rejected even with valid CSRF + Origin.
+            let cross_site = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/modules/resolvers")
+                    .with_header("Cookie", cookie.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_header("Origin", "https://mcp.example.internal")?
+                    .with_header("Sec-Fetch-Site", "cross-site")?
+                    .with_json_body(r#"{"name":"third-dns","ip":"198.51.100.55"}"#),
+            )?
+            assert cross_site.status == 403u16
+            assert homelab_obs_store.list_resolvers()?.len() == 1u64
+
+            // Cross-site login is rejected too.
+            let login_cross = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_header("Sec-Fetch-Site", "cross-site")?
+                    .with_json_body(r#"{"username":"originadmin","password":"OriginPass#2026"}"#),
+            )?
+            assert login_cross.status == 403u16
+        }
+    }
+}
+
+test "gateway: per-IP login rate limit ignores username and honors last XFF hop" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        seed_admin_user("rateadmin", "RatePass#2026")?
+        let state = GatewayState.new(test_gateway_config(.None, .None), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+        provide { GatewayApp(state), http.Call.Loopback } {
+            // 5 attempts across different usernames and spoofed first XFF hops share one IP bucket.
+            for i in 0..5 {
+                let body = if i % 2 == 0 {
+                    r#"{"username":"user-a","password":"badpassword"}"#
+                } else {
+                    r#"{"username":"user-b","password":"badpassword"}"#
+                }
+                let r = http.Call.execute(
+                    http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                        .with_header("X-Forwarded-For", "198.51.100.${i}, 203.0.113.9")?
+                        .with_json_body(body),
+                )?
+                assert r.status == 401u16
+            }
+            let r6 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_header("X-Forwarded-For", "198.51.100.200, 203.0.113.9")?
+                    .with_json_body(r#"{"username":"user-c","password":"badpassword"}"#),
+            )?
+            assert r6.status == 429u16
+
+            // A different real client IP (last XFF hop) has its own bucket.
+            let r_other = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_header("X-Forwarded-For", "203.0.113.10")?
+                    .with_json_body(r#"{"username":"user-d","password":"badpassword"}"#),
+            )?
+            assert r_other.status == 401u16
+        }
+    }
+}
+
+test "gateway: bounded KDF concurrency cap returns 429 and always decrements" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        seed_admin_user("kdfadmin", "KdfPass#2026")?
+        let state = GatewayState.new(test_gateway_config(.None, .None), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+        provide { GatewayApp(state), http.Call.Loopback } {
+            std.sync.Shared.with_mutex(state.kdf_in_flight, |mut n: u64| -> () { n = KDF_MAX_IN_FLIGHT })
+            let capped = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"kdfadmin","password":"KdfPass#2026"}"#),
+            )?
+            assert capped.status == 429u16
+            std.sync.Shared.with_mutex(state.kdf_in_flight, |mut n: u64| -> () {
+                assert n == KDF_MAX_IN_FLIGHT
+                n = 0
+            })
+            let bad = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"kdfadmin","password":"wrong-password"}"#),
+            )?
+            assert bad.status == 401u16
+            std.sync.Shared.with_mutex(state.kdf_in_flight, |mut n: u64| -> () {
+                assert n == 0
+            })
+        }
+    }
+}
+
+test "gateway: idle session timeout is memory-only and re-login rotates old session hash" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        seed_admin_user("idleadmin", "IdlePass#2026")?
+        let state = GatewayState.new(test_gateway_config(.None, .None), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+        provide { GatewayApp(state), http.Call.Loopback } {
+            let login1 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"idleadmin","password":"IdlePass#2026"}"#),
+            )?
+            assert login1.status == 200u16
+            let tok1 = extract_cookie_token(login1.header("Set-Cookie") ?? "")
+            let cookie1 = "${SESSION_COOKIE_NAME}=${tok1}"
+            let hash1 = sha256_hex(tok1.clone())?
+            let me1 = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/auth/me")
+                    .with_header("Cookie", cookie1.clone())?,
+            )?
+            assert me1.status == 200u16
+
+            // Simulate idle expiry in memory and verify repeated GETs stay permanently rejected.
+            let old_ts = now_epoch_s() - ADMIN_SESSION_IDLE_TTL_S - 10i64
+            std.sync.Shared.with_mutex(state.session_last_active, |mut m: Map<str, i64>| -> () {
+                m.insert(hash1.clone(), old_ts)
+            })
+            let me_idle = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/auth/me")
+                    .with_header("Cookie", cookie1.clone())?,
+            )?
+            assert me_idle.status == 401u16
+            assert me_idle.text()?.contains("session_idle_timeout")
+            // Second attempt with the same idle-expired cookie must also be rejected (not re-admitted).
+            let me_idle_retry = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/auth/me")
+                    .with_header("Cookie", cookie1.clone())?,
+            )?
+            assert me_idle_retry.status == 401u16
+            assert homelab_obs_store.get_admin_session(hash1.clone())?.is_none()
+
+            // Re-login carrying the old cookie rotates/revokes the old session hash.
+            let login2 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_header("Cookie", cookie1.clone())?
+                    .with_json_body(r#"{"username":"idleadmin","password":"IdlePass#2026"}"#),
+            )?
+            assert login2.status == 200u16
+            let tok2 = extract_cookie_token(login2.header("Set-Cookie") ?? "")
+            assert tok2 != tok1
+            assert homelab_obs_store.get_admin_session(hash1)?.is_none()
+            let cookie2 = "${SESSION_COOKIE_NAME}=${tok2}"
+            let me_old = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/auth/me")
+                    .with_header("Cookie", cookie1)?,
+            )?
+            assert me_old.status == 401u16
+            let me_new = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/auth/me")
+                    .with_header("Cookie", cookie2)?,
+            )?
+            assert me_new.status == 200u16
+        }
+    }
+}
+
+test "gateway: external CA mode rejects rotate, CRL, and p12 with 409 external_ca_mode" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        homelab_obs_store.upsert_ca(homelab_obs_store.TrustedCaRecord {
+            id: "external-ca",
+            subject_dn: "CN=External CA",
+            sha256_hex: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            cert_pem: "-----BEGIN CERTIFICATE-----\nexternal\n-----END CERTIFICATE-----\n",
+            is_signing: false,
+            active: true,
+            not_before: "2026-01-01T00:00:00Z",
+            not_after: "2036-01-01T00:00:00Z",
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        seed_admin_user("extadmin", "ExtPass#2026")?
+        homelab_obs_store.create_principal(homelab_obs_store.PrincipalRecord {
+            id: "ext-client",
+            kind: "agent",
+            auth_method: "mtls",
+            issuer: "external-ca",
+            subject: "spiffe://homelab.example.internal/agent/ext",
+            display_name: "External Client",
+            enabled: true,
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        // Config paths are set but no active signing CA exists -> external CA mode.
+        let state = GatewayState.new(test_gateway_config(.Some("/tmp/unused-ca.crt"), .Some("/tmp/unused-ca.key")), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+        provide { GatewayApp(state), http.Call.Loopback } {
+            let login = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"extadmin","password":"ExtPass#2026"}"#),
+            )?
+            assert login.status == 200u16
+            let cookie = "${SESSION_COOKIE_NAME}=${extract_cookie_token(login.header("Set-Cookie") ?? "")}"
+            let csrf = login.json<LoginResponse>()?.csrf_token
+
+            let ca_rotate = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/ca/rotate")
+                    .with_header("Cookie", cookie.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_json_body("{}"),
+            )?
+            assert ca_rotate.status == 409u16
+            assert ca_rotate.text()?.contains("external_ca_mode")
+
+            let crl_get = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/auth/ca/crl")
+                    .with_header("Cookie", cookie.clone())?,
+            )?
+            assert crl_get.status == 409u16
+            assert crl_get.text()?.contains("external_ca_mode")
+
+            let crl_rot = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/crl/rotate")
+                    .with_header("Cookie", cookie.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_json_body("{}"),
+            )?
+            assert crl_rot.status == 409u16
+            assert crl_rot.text()?.contains("external_ca_mode")
+
+            let p12 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/clients/ext-client/certs/p12")
+                    .with_header("Cookie", cookie.clone())?
+                    .with_header("X-CSRF-Token", csrf)?
+                    .with_json_body(r#"{"password":"ExternalP12#1"}"#),
+            )?
+            assert p12.status == 409u16
+            assert p12.text()?.contains("external_ca_mode")
+
+            // UI must disable Rotate CA and .p12 controls in external CA mode.
+            let auth_ui = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/auth")
+                    .with_header("Cookie", cookie.clone())?,
+            )?
+            assert auth_ui.status == 200u16
+            assert auth_ui.text()?.contains("Disabled in external CA mode")
+            let clients_ui = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/clients?selected=ext-client")
+                    .with_header("Cookie", cookie)?,
+            )?
+            assert clients_ui.status == 200u16
+            assert clients_ui.text()?.contains("Disabled in external CA mode")
+        }
+    }
+}
+
+test "gateway: local CA CRL uses real revoked_at, persisted crl_number, and CA scoping" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        let tmp_dir = make_test_tmp_dir("homelab-gw-crl")?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+        let ca_cert_path = "$tmp_dir/ca.crt"
+        let ca_key_path = "$tmp_dir/ca.key"
+        let ca_info = homelab_obs_pki.init_local_ca("CRL Scope CA", ca_cert_path, ca_key_path, 365)?
+        homelab_obs_store.upsert_ca(homelab_obs_store.TrustedCaRecord {
+            id: "ca-a",
+            subject_dn: ca_info.subject_dn,
+            sha256_hex: ca_info.sha256_hex,
+            cert_pem: ca_info.cert_pem,
+            is_signing: true,
+            active: true,
+            not_before: ca_info.not_before,
+            not_after: ca_info.not_after,
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        homelab_obs_store.create_principal(homelab_obs_store.PrincipalRecord {
+            id: "crl-client",
+            kind: "agent",
+            auth_method: "mtls",
+            issuer: "local-ca",
+            subject: "spiffe://homelab.example.internal/agent/crl",
+            display_name: "CRL Client",
+            enabled: true,
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        homelab_obs_store.insert_cert(homelab_obs_store.CertRecord {
+            cert_id: "cert-crl-a",
+            principal_id: "crl-client",
+            serial_hex: "a1b2",
+            sha256_hex: "1111111111111111111111111111111111111111111111111111111111111111",
+            subject_dn: "CN=crl-client",
+            not_before: "2026-01-01T00:00:00Z",
+            not_after: "2027-01-01T00:00:00Z",
+            status: "revoked",
+            revoked_at: .Some("2026-01-02T03:04:05Z"),
+            revoked_reason: .Some("test"),
+            created_at: "2026-01-01T00:00:00Z",
+            issuer_ca_id: .Some("ca-a"),
+        })?
+        homelab_obs_store.insert_cert(homelab_obs_store.CertRecord {
+            cert_id: "cert-crl-b",
+            principal_id: "crl-client",
+            serial_hex: "b2c3",
+            sha256_hex: "2222222222222222222222222222222222222222222222222222222222222222",
+            subject_dn: "CN=crl-client",
+            not_before: "2026-01-01T00:00:00Z",
+            not_after: "2027-01-01T00:00:00Z",
+            status: "revoked",
+            revoked_at: .Some("2026-03-04T05:06:07Z"),
+            revoked_reason: .Some("test"),
+            created_at: "2026-01-01T00:00:00Z",
+            issuer_ca_id: .Some("ca-b"),
+        })?
+        homelab_obs_store.insert_cert(homelab_obs_store.CertRecord {
+            cert_id: "cert-crl-legacy",
+            principal_id: "crl-client",
+            serial_hex: "c3d4",
+            sha256_hex: "3333333333333333333333333333333333333333333333333333333333333333",
+            subject_dn: "CN=crl-client",
+            not_before: "2026-01-01T00:00:00Z",
+            not_after: "2027-01-01T00:00:00Z",
+            status: "revoked",
+            revoked_at: .Some("2026-02-03T04:05:06Z"),
+            revoked_reason: .Some("test"),
+            created_at: "2026-01-01T00:00:00Z",
+            issuer_ca_id: .None,
+        })?
+        seed_admin_user("crladmin", "CrlPass#2026")?
+        let state = GatewayState.new(test_gateway_config(.Some(ca_cert_path), .Some(ca_key_path)), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+        provide { GatewayApp(state), http.Call.Loopback } {
+            let login = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"crladmin","password":"CrlPass#2026"}"#),
+            )?
+            assert login.status == 200u16
+            let cookie = "${SESSION_COOKIE_NAME}=${extract_cookie_token(login.header("Set-Cookie") ?? "")}"
+            let csrf = login.json<LoginResponse>()?.csrf_token
+
+            let get1 = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/auth/ca/crl")
+                    .with_header("Cookie", cookie.clone())?,
+            )?
+            assert get1.status == 200u16
+            let crl1_pem = get1.text()?
+            let crl1_path = "$tmp_dir/crl1.pem"
+            std.sys.write_text(crl1_path, crl1_pem)?
+            let crl1_text = run_openssl_args(["crl", "-in", crl1_path, "-text", "-noout"])?
+            assert crl1_text.contains("A1B2")
+            assert crl1_text.contains("C3D4")
+            assert !crl1_text.contains("B2C3")
+            assert crl1_text.contains("Jan  2 03:04:05 2026")
+            assert crl1_text.contains("Feb  3 04:05:06 2026")
+            assert !crl1_text.contains("Mar  4 05:06:07 2026")
+            assert homelab_obs_store.get_crl_state()?.0 == 1u64
+
+            let rot1 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/crl/rotate")
+                    .with_header("Cookie", cookie.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_json_body("{}"),
+            )?
+            assert rot1.status == 200u16
+            let (n1, ts1) = homelab_obs_store.get_crl_state()?
+            assert n1 == 2u64
+            assert !ts1.is_empty()
+            let rot2 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/crl/rotate")
+                    .with_header("Cookie", cookie)?
+                    .with_header("X-CSRF-Token", csrf)?
+                    .with_json_body("{}"),
+            )?
+            assert rot2.status == 200u16
+            let (n2, _ts2) = homelab_obs_store.get_crl_state()?
+            assert n2 == 3u64
+        }
+    }
+}
+
+test "gateway: p12 one-time stream, rotate endpoint revocation, and overlapping CA rotation" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        let tmp_dir = make_test_tmp_dir("homelab-gw-p12")?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+        let ca_cert_path = "$tmp_dir/ca.crt"
+        let ca_key_path = "$tmp_dir/ca.key"
+        let ca_info = homelab_obs_pki.init_local_ca("P12 Gateway CA", ca_cert_path, ca_key_path, 365)?
+        let old_ca_pem = std.sys.Fs.read_text(ca_cert_path)?
+        let old_ca_sha = ca_info.sha256_hex.clone()
+        homelab_obs_store.upsert_ca(homelab_obs_store.TrustedCaRecord {
+            id: "local-ca",
+            subject_dn: ca_info.subject_dn,
+            sha256_hex: ca_info.sha256_hex,
+            cert_pem: ca_info.cert_pem,
+            is_signing: true,
+            active: true,
+            not_before: ca_info.not_before,
+            not_after: ca_info.not_after,
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        homelab_obs_store.create_principal(homelab_obs_store.PrincipalRecord {
+            id: "p12-client",
+            kind: "agent",
+            auth_method: "mtls",
+            issuer: "local-ca",
+            subject: "spiffe://homelab.example.internal/agent/p12",
+            display_name: "P12 Client",
+            enabled: true,
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        seed_admin_user("p12admin", "P12Admin#2026")?
+        seed_custom_admin("issueonly", "IssueOnly#2026", "pr-issueonly", "role-issueonly", "admin:certs:issue")?
+        let state = GatewayState.new(test_gateway_config(.Some(ca_cert_path.clone()), .Some(ca_key_path.clone())), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+        provide { GatewayApp(state), http.Call.Loopback } {
+            let login = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"p12admin","password":"P12Admin#2026"}"#),
+            )?
+            assert login.status == 200u16
+            let cookie = "${SESSION_COOKIE_NAME}=${extract_cookie_token(login.header("Set-Cookie") ?? "")}"
+            let csrf = login.json<LoginResponse>()?.csrf_token
+
+            // Importing a signing CA whose cert does not match the configured on-disk local CA is rejected.
+            let other_ca = homelab_obs_pki.init_local_ca("Other Gateway CA", "$tmp_dir/other-ca.crt", "$tmp_dir/other-ca.key", 365)?
+            let mismatch = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/ca")
+                    .with_header("Cookie", cookie.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_json_body(std.json.encode(ImportCaRequest {
+                        id: "other-ca",
+                        cert_pem: other_ca.cert_pem,
+                        is_signing: true,
+                        active: true,
+                    })),
+            )?
+            assert mismatch.status == 422u16
+            assert mismatch.text()?.contains("ca_mismatch")
+
+            // Rotate accepts exactly one credential source.
+            let both_sources = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/clients/p12-client/rotate")
+                    .with_header("Cookie", cookie.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_json_body(r#"{"password":"BothSecret#1","csr_pem":"x"}"#),
+            )?
+            assert both_sources.status == 422u16
+
+            let short_pw = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/clients/p12-client/certs/p12")
+                    .with_header("Cookie", cookie.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_json_body(r#"{"password":"short"}"#),
+            )?
+            assert short_pw.status == 422u16
+
+            let p12 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/clients/p12-client/certs/p12")
+                    .with_header("Cookie", cookie.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_json_body(r#"{"password":"P12SecretPass#1","ttl_days":30}"#),
+            )?
+            assert p12.status == 200u16
+            assert (p12.header("Content-Type") ?? "").contains("application/x-pkcs12")
+            assert (p12.header("Cache-Control") ?? "").contains("no-store")
+            assert (p12.header("Content-Disposition") ?? "").contains("attachment; filename=\"p12-client.p12\"")
+            assert p12.body.len() > 256u64
+            let p12_path = "$tmp_dir/download.p12"
+            std.sys.Fs.write(p12_path, p12.body.clone())?
+            let exported_cert = run_openssl_args([
+                "pkcs12",
+                "-in",
+                p12_path.clone(),
+                "-passin",
+                "pass:P12SecretPass#1",
+                "-nokeys",
+                "-clcerts",
+            ])?
+            assert exported_cert.contains("-----BEGIN CERTIFICATE-----")
+            let exported_bundle = run_openssl_args([
+                "pkcs12",
+                "-in",
+                p12_path,
+                "-passin",
+                "pass:P12SecretPass#1",
+                "-nodes",
+            ])?
+            assert exported_bundle.contains("PRIVATE KEY")
+
+            let after_p12 = homelab_obs_store.list_certs_for_principal("p12-client")?
+            assert after_p12.len() == 1u64
+            let first_cert = after_p12[0].clone()
+            assert first_cert.issuer_ca_id is .Some(ca_id) && ca_id == "local-ca"
+            assert !first_cert.subject_dn.contains("PRIVATE KEY")
+            assert !first_cert.sha256_hex.contains("PRIVATE KEY")
+            assert !first_cert.serial_hex.contains("PRIVATE KEY")
+
+            // Rotate with CSR signs a new cert and revokes the previous active cert.
+            let csr_pem = generate_csr_pem(tmp_dir, "p12-rotate-csr")?
+            let rot_csr = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/clients/p12-client/rotate")
+                    .with_header("Cookie", cookie.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_json_body(std.json.encode(CertRotateHelper {
+                        csr_pem: .Some(csr_pem.clone()),
+                        cert_pem: .None,
+                        password: .None,
+                        ttl_days: .Some(30u64),
+                        revoke_previous: true,
+                    })),
+            )?
+            assert rot_csr.status == 200u16
+            let rot_body = rot_csr.json<IssueCertResponse>()?
+            assert rot_body.cert.status == "active"
+            let old_after_csr = homelab_obs_store.get_cert_by_id(first_cert.cert_id.clone())?
+            assert old_after_csr is .Some(oc) && oc.status == "revoked"
+
+            // Rotate with password streams a fresh .p12 and revokes previous active cert.
+            let rot_p12 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/clients/p12-client/rotate")
+                    .with_header("Cookie", cookie.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_json_body(r#"{"password":"RotateSecret#1","ttl_days":10,"revoke_previous":true}"#),
+            )?
+            assert rot_p12.status == 200u16
+            assert (rot_p12.header("Content-Type") ?? "").contains("application/x-pkcs12")
+            let revoked_csr_cert = homelab_obs_store.get_cert_by_id(rot_body.cert.cert_id.clone())?
+            assert revoked_csr_cert is .Some(rc) && rc.status == "revoked"
+            let active_certs = 0u64
+            let all_certs = homelab_obs_store.list_certs_for_principal("p12-client")?
+            for c in all_certs {
+                if c.status == "active" {
+                    active_certs += 1
+                }
+            }
+            assert active_certs == 1u64
+
+            // Rotate requires admin:certs:revoke when revoke_previous=true.
+            let issue_login = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"issueonly","password":"IssueOnly#2026"}"#),
+            )?
+            assert issue_login.status == 200u16
+            let issue_cookie = "${SESSION_COOKIE_NAME}=${extract_cookie_token(issue_login.header("Set-Cookie") ?? "")}"
+            let issue_csrf = issue_login.json<LoginResponse>()?.csrf_token
+            let denied_rotate = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/clients/p12-client/rotate")
+                    .with_header("Cookie", issue_cookie.clone())?
+                    .with_header("X-CSRF-Token", issue_csrf.clone())?
+                    .with_json_body(std.json.encode(CertRotateHelper {
+                        csr_pem: .Some(csr_pem.clone()),
+                        cert_pem: .None,
+                        password: .None,
+                        ttl_days: .Some(30u64),
+                        revoke_previous: true,
+                    })),
+            )?
+            assert denied_rotate.status == 403u16
+            let denied_p12_revoke = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/clients/p12-client/certs/p12")
+                    .with_header("Cookie", issue_cookie.clone())?
+                    .with_header("X-CSRF-Token", issue_csrf.clone())?
+                    .with_json_body(r#"{"password":"IssueOnlyP12#1","ttl_days":30,"revoke_previous":true}"#),
+            )?
+            assert denied_p12_revoke.status == 403u16
+            let allowed_rotate = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/clients/p12-client/rotate")
+                    .with_header("Cookie", issue_cookie)?
+                    .with_header("X-CSRF-Token", issue_csrf)?
+                    .with_json_body(std.json.encode(CertRotateHelper {
+                        csr_pem: .Some(csr_pem),
+                        cert_pem: .None,
+                        password: .None,
+                        ttl_days: .Some(30u64),
+                        revoke_previous: false,
+                    })),
+            )?
+            assert allowed_rotate.status == 200u16
+
+            // Overlapping CA rotation: new CA becomes signing, old stays active but non-signing.
+            let ca_rot = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/ca/rotate")
+                    .with_header("Cookie", cookie.clone())?
+                    .with_header("X-CSRF-Token", csrf)?
+                    .with_json_body("{}"),
+            )?
+            assert ca_rot.status == 200u16
+            let ca_summary = ca_rot.json<CaSummaryResponse>()?
+            assert ca_summary.local_signing_enabled
+            let saw_old = false
+            let saw_new = false
+            let new_ca_id = ""
+            for ca in ca_summary.cas {
+                if ca.id == "local-ca" {
+                    saw_old = true
+                    assert ca.active
+                    assert !ca.is_signing
+                    assert ca.sha256_hex == old_ca_sha
+                } else if ca.is_signing && ca.active {
+                    saw_new = true
+                    new_ca_id = ca.id.clone()
+                    assert ca.id != "local-ca"
+                    assert ca.sha256_hex != old_ca_sha
+                }
+            }
+            assert saw_old
+            assert saw_new
+            let new_ca_pem = std.sys.Fs.read_text(ca_cert_path)?
+            assert new_ca_pem != old_ca_pem
+            let key_stat = std.sys.Fs.stat(ca_key_path)?
+            assert key_stat.kind == .File
+            assert (key_stat.mode & 63u16) == 0u16
+
+            // Default CRL after CA rotation is strictly issuer-scoped to the new signing CA,
+            // while ?ca_id=local-ca signs a valid X.509 CRL with the archived old CA key containing its revocations.
+            let serial_upper_buf = std.bytes.Bytes.with_capacity(first_cert.serial_hex.len())
+            for i in 0..first_cert.serial_hex.len() {
+                let b = first_cert.serial_hex.byte(i)
+                serial_upper_buf.push_byte(if b >= 'a' && b <= 'f' { b - 32u8 } else { b })
+            }
+            let serial_upper = serial_upper_buf.to_str() ?? ""
+            let new_ca_crl = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/auth/ca/crl")
+                    .with_header("Cookie", cookie.clone())?,
+            )?
+            assert new_ca_crl.status == 200u16
+            let new_crl_path = "$tmp_dir/new_ca.crl"
+            std.sys.write_text(new_crl_path, new_ca_crl.text()?)?
+            let new_crl_text = run_openssl_args(["crl", "-in", new_crl_path, "-text", "-noout"])?
+            assert !new_crl_text.contains(serial_upper)
+
+            let old_ca_crl = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/auth/ca/crl?ca_id=local-ca")
+                    .with_header("Cookie", cookie)?,
+            )?
+            assert old_ca_crl.status == 200u16
+            let old_crl_path = "$tmp_dir/old_ca.crl"
+            std.sys.write_text(old_crl_path, old_ca_crl.text()?)?
+            // Verify signature of old-CA CRL against the archived old CA certificate!
+            let _ = run_openssl_args(["crl", "-in", old_crl_path.clone(), "-CAfile", "${ca_cert_path}.local-ca", "-noout"])?
+            let old_crl_text = run_openssl_args(["crl", "-in", old_crl_path, "-text", "-noout"])?
+            assert old_crl_text.contains(serial_upper)
+        }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CertRotateHelper {
+    priv csr_pem: Option<str> = .None
+    priv cert_pem: Option<str> = .None
+    priv password: Option<str> = .None
+    priv ttl_days: Option<u64> = .None
+    priv revoke_previous: bool = true
+}
+
+test "gateway: PUT routes, iam evaluate manage requirement, and SSE filters/Last-Event-ID" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        seed_admin_user("apiadmin", "ApiAdmin#2026")?
+        seed_custom_admin("iamreader", "IamReader#2026", "pr-iamreader", "role-iamreader", "admin:iam:read")?
+        homelab_obs_store.create_principal(homelab_obs_store.PrincipalRecord {
+            id: "agent-alpha",
+            kind: "agent",
+            auth_method: "mtls",
+            issuer: "local",
+            subject: "spiffe://homelab.example.internal/agent/alpha",
+            display_name: "Alpha Operator",
+            enabled: true,
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        homelab_obs_store.create_principal(homelab_obs_store.PrincipalRecord {
+            id: "agent-beta",
+            kind: "agent",
+            auth_method: "mtls",
+            issuer: "local",
+            subject: "spiffe://homelab.example.internal/agent/beta",
+            display_name: "Beta Operator",
+            enabled: true,
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        let ts = now_rfc3339()
+        let ev_allow = homelab_obs_store.append_audit_event(homelab_obs_store.AuditEventInput {
+            ts: ts.clone(),
+            event_id: "evt-sse-e1",
+            plane: "mcp",
+            event_type: "tool_call",
+            principal_id: .Some("agent-alpha"),
+            action: "tool:dns_probe",
+            decision: "allow",
+            outcome: "ok",
+        })?
+        let ev_error = homelab_obs_store.append_audit_event(homelab_obs_store.AuditEventInput {
+            ts: ts.clone(),
+            event_id: "evt-sse-e2",
+            plane: "mcp",
+            event_type: "tool_call",
+            principal_id: .Some("agent-alpha"),
+            action: "tool:prom_query",
+            decision: "allow",
+            outcome: "error",
+        })?
+        let ev_deny = homelab_obs_store.append_audit_event(homelab_obs_store.AuditEventInput {
+            ts: ts,
+            event_id: "evt-sse-e3",
+            plane: "mcp",
+            event_type: "authz_deny",
+            principal_id: .Some("agent-beta"),
+            action: "tool:dns_probe",
+            decision: "deny",
+            outcome: "denied",
+        })?
+        let state = GatewayState.new(test_gateway_config(.None, .None), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+        provide { GatewayApp(state), http.Call.Loopback } {
+            let login = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"apiadmin","password":"ApiAdmin#2026"}"#),
+            )?
+            let cookie = "${SESSION_COOKIE_NAME}=${extract_cookie_token(login.header("Set-Cookie") ?? "")}"
+            let csrf = login.json<LoginResponse>()?.csrf_token
+
+            // PUT route wiring.
+            let put_resolver = http.Call.execute(
+                http.ClientRequest.put("http://127.0.0.1/api/v1/modules/resolvers")
+                    .with_header("Cookie", cookie.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_json_body(r#"{"name":"put-dns","ip":"198.51.100.53"}"#),
+            )?
+            assert put_resolver.status == 200u16
+            assert homelab_obs_store.list_resolvers()?.len() == 1u64
+
+            let put_role = http.Call.execute(
+                http.ClientRequest.put("http://127.0.0.1/api/v1/iam/roles")
+                    .with_header("Cookie", cookie.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_json_body(r#"{"id":"role-put","description":"PUT role","allows":[]}"#),
+            )?
+            assert put_role.status == 200u16
+            let saw_role = false
+            for r in homelab_obs_store.list_roles()? {
+                if r.id == "role-put" {
+                    saw_role = true
+                }
+            }
+            assert saw_role
+
+            let put_group = http.Call.execute(
+                http.ClientRequest.put("http://127.0.0.1/api/v1/iam/groups")
+                    .with_header("Cookie", cookie.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_json_body(r#"{"id":"group-put","display_name":"PUT Group","role_ids":[]}"#),
+            )?
+            assert put_group.status == 200u16
+            let saw_group = false
+            for g in homelab_obs_store.list_groups()? {
+                if g.id == "group-put" {
+                    saw_group = true
+                }
+            }
+            assert saw_group
+
+            // Read-only IAM viewer cannot call POST /iam/evaluate (requires admin:iam:manage).
+            let reader_login = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"iamreader","password":"IamReader#2026"}"#),
+            )?
+            assert reader_login.status == 200u16
+            let reader_cookie = "${SESSION_COOKIE_NAME}=${extract_cookie_token(reader_login.header("Set-Cookie") ?? "")}"
+            let reader_csrf = reader_login.json<LoginResponse>()?.csrf_token
+            let eval_denied = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/iam/evaluate")
+                    .with_header("Cookie", reader_cookie)?
+                    .with_header("X-CSRF-Token", reader_csrf)?
+                    .with_json_body(r#"{"client_id":"agent-alpha","tool_name":"dns_probe","upstream":"builtin"}"#),
+            )?
+            assert eval_denied.status == 403u16
+
+            // SSE filters honor query params and Last-Event-ID; events are unnamed (`data:` only).
+            let sse_client = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/audit/stream?client=Alpha%20Operator")
+                    .with_header("Cookie", cookie.clone())?,
+            )?
+            assert sse_client.status == 200u16
+            assert (sse_client.header("Content-Type") ?? "").contains("text/event-stream")
+            assert (sse_client.header("Cache-Control") ?? "").contains("no-store")
+            let sse_client_body = sse_client.text()?
+            assert sse_client_body.contains("retry: 3000")
+            assert sse_client_body.contains("id: ${ev_allow.seq}\ndata: ")
+            assert sse_client_body.contains("id: ${ev_error.seq}\ndata: ")
+            assert !sse_client_body.contains("evt-sse-e3")
+            assert !sse_client_body.contains("event: snapshot")
+
+            let sse_tool = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/audit/stream?tool=prom_query")
+                    .with_header("Cookie", cookie.clone())?,
+            )?
+            assert sse_tool.text()?.contains("evt-sse-e2")
+            assert !sse_tool.text()?.contains("evt-sse-e1")
+            // Ensure exact same JSON not parsed twice? assert above enough.
+
+            let sse_error = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/audit/stream?decision=error")
+                    .with_header("Cookie", cookie.clone())?,
+            )?
+            assert sse_error.text()?.contains("evt-sse-e2")
+            assert !sse_error.text()?.contains("evt-sse-e1")
+
+            let sse_deny = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/audit/stream?decision=deny")
+                    .with_header("Cookie", cookie.clone())?,
+            )?
+            assert sse_deny.text()?.contains("evt-sse-e3")
+            assert !sse_deny.text()?.contains("evt-sse-e1")
+
+            let sse_cursor = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/audit/stream")
+                    .with_header("Cookie", cookie)?
+                    .with_header("Last-Event-ID", "${ev_error.seq}")?,
+            )?
+            assert sse_cursor.text()?.contains("evt-sse-e3")
+            assert !sse_cursor.text()?.contains("evt-sse-e1")
+            assert !sse_cursor.text()?.contains("evt-sse-e2")
+        }
+    }
+}
+
+test "gateway: UI renders real SQLite metrics, certs, upstream form/drift, IAM groups/principals, and audit filters" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        let tmp_dir = make_test_tmp_dir("homelab-gw-ui-real")?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+        let ca_cert_path = "$tmp_dir/ca.crt"
+        let ca_key_path = "$tmp_dir/ca.key"
+        let ca_info = homelab_obs_pki.init_local_ca("UI Real CA", ca_cert_path, ca_key_path, 100)?
+        homelab_obs_store.upsert_ca(homelab_obs_store.TrustedCaRecord {
+            id: "local-ca",
+            subject_dn: ca_info.subject_dn,
+            sha256_hex: ca_info.sha256_hex,
+            cert_pem: ca_info.cert_pem,
+            is_signing: true,
+            active: true,
+            not_before: ca_info.not_before,
+            not_after: ca_info.not_after,
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        seed_admin_user("uiadmin", "UiPass#2026")?
+        homelab_obs_store.upsert_role(homelab_obs_store.RoleRecord {
+            id: "role-ui",
+            description: "UI test role",
+            require_read_only: true,
+        })?
+        homelab_obs_store.add_role_policy(homelab_obs_store.RolePolicyRecord {
+            id: "pol-ui-dns",
+            role_id: "role-ui",
+            effect: "allow",
+            action: "tool:dns_probe",
+        })?
+        homelab_obs_store.upsert_group(homelab_obs_store.GroupRecord {
+            id: "group-ui",
+            display_name: "UI Group",
+        })?
+        homelab_obs_store.assign_group_role("group-ui", "role-ui")?
+        homelab_obs_store.create_principal(homelab_obs_store.PrincipalRecord {
+            id: "client-ui",
+            kind: "agent",
+            auth_method: "mtls",
+            issuer: "local-ca",
+            subject: "spiffe://homelab.example.internal/agent/ui",
+            display_name: "UI Operator",
+            enabled: true,
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        homelab_obs_store.add_principal_to_group("client-ui", "group-ui")?
+        let now_ts = now_rfc3339()
+        let soon_ts = rfc3339_after_seconds(5i64 * 86_400i64)
+        homelab_obs_store.insert_cert(homelab_obs_store.CertRecord {
+            cert_id: "cert-ui-old",
+            principal_id: "client-ui",
+            serial_hex: "A1A1",
+            sha256_hex: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            subject_dn: "CN=client-ui",
+            not_before: "2025-01-01T00:00:00Z",
+            not_after: "2027-01-01T00:00:00Z",
+            status: "revoked",
+            revoked_at: .Some(now_ts.clone()),
+            revoked_reason: .Some("test"),
+            created_at: "2025-01-01T00:00:00Z",
+            issuer_ca_id: .Some("local-ca"),
+        })?
+        homelab_obs_store.insert_cert(homelab_obs_store.CertRecord {
+            cert_id: "cert-ui-soon",
+            principal_id: "client-ui",
+            serial_hex: "B2B2",
+            sha256_hex: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            subject_dn: "CN=client-ui",
+            not_before: now_ts.clone(),
+            not_after: soon_ts,
+            status: "active",
+            created_at: now_ts.clone(),
+            issuer_ca_id: .Some("local-ca"),
+        })?
+        homelab_obs_store.upsert_upstream(homelab_obs_store.UpstreamRecord {
+            id: "up-docs",
+            description: "Docs upstream",
+            transport: "stdio",
+            command_or_url: "/usr/local/bin/docs-mcp",
+            args_json: r#"["--read-only"]"#,
+            timeout_s: 7,
+            idle_timeout_s: 120,
+            max_output_bytes: 4096,
+            enabled: true,
+            updated_at: now_ts.clone(),
+        })?
+        homelab_obs_store.upsert_tool(homelab_obs_store.ToolRecord {
+            upstream_id: "up-docs",
+            tool_name: "search_docs",
+            allowlisted: true,
+            access_class: "read_only",
+            description: "Search docs",
+            input_schema_json: "{}",
+            schema_hash: "h1",
+            last_refreshed_at: .Some(now_ts.clone()),
+        })?
+        homelab_obs_store.append_audit_event(homelab_obs_store.AuditEventInput {
+            ts: now_ts.clone(),
+            event_id: "evt-ui-e1",
+            plane: "mcp",
+            event_type: "tool_call",
+            principal_id: .Some("client-ui"),
+            action: "tool:dns_probe",
+            decision: "allow",
+            outcome: "ok",
+        })?
+        homelab_obs_store.append_audit_event(homelab_obs_store.AuditEventInput {
+            ts: now_ts.clone(),
+            event_id: "evt-ui-e2",
+            plane: "mcp",
+            event_type: "authz_deny",
+            principal_id: .Some("client-ui"),
+            action: "tool:prom_query",
+            decision: "deny",
+            outcome: "denied",
+        })?
+        homelab_obs_store.append_audit_event(homelab_obs_store.AuditEventInput {
+            ts: "2020-01-01T00:00:00Z",
+            event_id: "evt-ui-old",
+            plane: "mcp",
+            event_type: "tool_call",
+            principal_id: .Some("client-ui"),
+            action: "tool:dns_probe",
+            decision: "allow",
+            outcome: "ok",
+        })?
+        homelab_obs_store.append_audit_event(homelab_obs_store.AuditEventInput {
+            ts: now_ts,
+            event_id: "evt-ui-e4",
+            plane: "mcp",
+            event_type: "tool_call",
+            principal_id: .Some("client-ui"),
+            action: "tool:prom_query",
+            decision: "allow",
+            outcome: "error",
+        })?
+        let state = GatewayState.new(test_gateway_config(.Some(ca_cert_path), .Some(ca_key_path)), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+        std.sync.Shared.with_mutex(state.schema_drift_warnings, |mut m: Map<str, str>| -> () {
+            m.insert("up-docs".clone(), "search_docs".clone())
+        })
+        provide { GatewayApp(state), http.Call.Loopback } {
+            let login = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"uiadmin","password":"UiPass#2026"}"#),
+            )?
+            let cookie = "${SESSION_COOKIE_NAME}=${extract_cookie_token(login.header("Set-Cookie") ?? "")}"
+
+            let overview = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/")
+                    .with_header("Cookie", cookie.clone())?,
+            )?
+            assert overview.status == 200u16
+            let ov_html = overview.text()?
+            assert ov_html.contains("1 expiring within 30d")
+            assert ov_html.contains("1 denied by IAM policy")
+            assert ov_html.contains("https://mcp.example.internal/mcp")
+            assert ov_html.contains("100d") || ov_html.contains("99d")
+
+            let clients = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/clients?selected=client-ui")
+                    .with_header("Cookie", cookie.clone())?,
+            )?
+            assert clients.status == 200u16
+            let cl_html = clients.text()?
+            assert cl_html.contains("A1A1")
+            assert cl_html.contains("B2B2")
+            assert cl_html.contains("dns_probe")
+            assert cl_html.contains("data-filter-value=\"expiring\"")
+            assert cl_html.contains("data-action=\"rotate-client\"")
+            assert cl_html.contains("data-action=\"download-p12\"")
+            assert cl_html.contains("id=\"modal-rotate-client\"")
+            assert cl_html.contains("id=\"modal-p12-client\"")
+            assert cl_html.contains("id=\"client-drawer\" class=\"drawer is-open\"")
+
+            let upstreams = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/upstreams")
+                    .with_header("Cookie", cookie.clone())?,
+            )?
+            assert upstreams.status == 200u16
+            let up_html = upstreams.text()?
+            assert up_html.contains("dns_probe")
+            assert up_html.contains("prom_query")
+            assert up_html.contains("proxmox_inventory")
+            assert up_html.contains("run_probe")
+            assert up_html.contains("tailnet_status")
+            assert up_html.contains("name=\"command_or_url\"")
+            assert up_html.contains("name=\"args\"")
+            assert up_html.contains("name=\"timeout_s\"")
+            assert up_html.contains("name=\"max_output_bytes\"")
+            assert up_html.contains("name=\"idle_timeout_s\"")
+            assert up_html.contains("Test / Inspect")
+            assert up_html.contains("data-action=\"edit-upstream\"")
+            assert up_html.contains("Schema drift detected: search_docs")
+            assert up_html.contains("--read-only")
+
+            let iam = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/iam")
+                    .with_header("Cookie", cookie.clone())?,
+            )?
+            assert iam.status == 200u16
+            let iam_html = iam.text()?
+            assert iam_html.contains("id=\"iam-groups-heading\"")
+            assert iam_html.contains("id=\"iam-principals-heading\"")
+            assert iam_html.contains("group-ui")
+            assert iam_html.contains("UI Operator")
+
+            let auth = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/auth")
+                    .with_header("Cookie", cookie.clone())?,
+            )?
+            assert auth.status == 200u16
+            let auth_html = auth.text()?
+            assert auth_html.contains("data-action=\"rotate-ca\"")
+            assert auth_html.contains("data-action=\"rotate-crl\"")
+
+            // UI audit filters: display name/id matching and error outcome filter.
+            let audit_error = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/audit?decision=error")
+                    .with_header("Cookie", cookie.clone())?,
+            )?
+            assert audit_error.status == 200u16
+            let ae_html = audit_error.text()?
+            assert ae_html.contains("evt-ui-e4")
+            assert !ae_html.contains("evt-ui-e1")
+
+            let audit_client = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/audit?client=UI%20Operator")
+                    .with_header("Cookie", cookie)?,
+            )?
+            assert audit_client.status == 200u16
+            let ac_html = audit_client.text()?
+            assert ac_html.contains("evt-ui-e1")
+            assert ac_html.contains("evt-ui-e2")
+            assert ac_html.contains("evt-ui-e4")
         }
     }
 }

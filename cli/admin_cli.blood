@@ -1,7 +1,7 @@
 namespace homelab_obs_mcp
 
 pub const CLI_NAME: str = "homelab-mcp"
-pub const CLI_VERSION: str = "0.0.1a"
+pub const CLI_VERSION: str = "0.0.2a"
 
 priv const OPENSSL_BIN: str = "/usr/bin/openssl"
 priv const CRYPT_SALT_ALPHABET: str = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
@@ -578,7 +578,7 @@ pub fn group_help_text(group: str) -> Option<str> {
         "ca" => .Some("""
             Usage:
               homelab-mcp ca show [--db <path>] [--json]
-              homelab-mcp ca import --id <id> --cert <path> [--signing] [--db <path>] [--json]
+              homelab-mcp ca import --id <id> --cert <path> [--db <path>] [--json]
               homelab-mcp ca init-local --id <id> --cn <cn> --cert-out <path> --key-out <path> [--days 3650] [--db <path>] [--json]
               homelab-mcp ca crl --ca-cert <path> --ca-key <path> --crl-number <n> [--out <path>] [--db <path>] [--json]
             """)
@@ -2030,6 +2030,9 @@ priv fn cmd_ca(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process, s
             }
             let cert_path = flag_req(args, "cert")?
             let is_signing = flag_bool(args, "signing")
+            if is_signing {
+                fail usage_err("ca import --signing is not supported; use ca init-local to create a local signing CA")
+            }
             let info = match try homelab_obs_pki.inspect_ca_cert_file(cert_path) {
                 .Ok(ci) => move ci
                 .Err(homelab_obs_pki.PkiError { message }) => fail cli_err("CA import failed: $message")
@@ -2138,9 +2141,9 @@ priv fn cmd_ca(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process, s
                         .Ok(_) => ()
                         .Err(e) => fail map_store_err("init schema", e)
                     }
-                    let rev = match try homelab_obs_store.list_revoked_serials() {
+                    let rev = match try homelab_obs_store.list_revoked_certs() {
                         .Ok(v) => move v
-                        .Err(e) => fail map_store_err("list revoked serials", e)
+                        .Err(e) => fail map_store_err("list revoked certs", e)
                     }
                     emit_cli_audit("admin_mutation", .None, .None, "admin:ca:crl", .Some("crl-$crl_num"), "allow", "ok")?
                     move rev
@@ -2150,7 +2153,14 @@ priv fn cmd_ca(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process, s
                 e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
             }
             let rev_count = serials.len()
-            let crl_pem = match try homelab_obs_pki.generate_crl_pem(ca_cert, ca_key, serials, crl_num) {
+            let crl_entries: Vec<homelab_obs_pki.CrlRevokedEntry> = []
+            for rec in serials {
+                crl_entries.push(homelab_obs_pki.CrlRevokedEntry {
+                    serial_hex: rec.serial_hex.clone(),
+                    revoked_at: rec.revoked_at.clone(),
+                })
+            }
+            let crl_pem = match try homelab_obs_pki.generate_crl_pem(ca_cert, ca_key, crl_entries, crl_num) {
                 .Ok(p) => move p
                 .Err(homelab_obs_pki.PkiError { message }) => fail cli_err("CRL generation failed: $message")
             }

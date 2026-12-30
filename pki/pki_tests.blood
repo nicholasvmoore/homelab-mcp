@@ -208,15 +208,18 @@ test "generate_crl_pem emits valid X509 CRL with revoked serials" {
         let crl_file = td.join("out.crl.pem")?
         let _ = init_local_ca("CRL Test CA", ca_cert, ca_key, 30)?
 
-        let empty_crl = generate_crl_pem(ca_cert, ca_key, [], 1)?
+        let empty_crl = generate_crl_pem(ca_cert.clone(), ca_key.clone(), [], 1)?
         assert empty_crl.contains("-----BEGIN X509 CRL-----")
         assert empty_crl.contains("-----END X509 CRL-----")
 
         // crl_number == 0 must be rejected.
-        assert (try generate_crl_pem(ca_cert, ca_key, [], 0)) is .Err(_)
+        assert (try generate_crl_pem(ca_cert.clone(), ca_key.clone(), [], 0)) is .Err(_)
 
-        let serials: Vec<str> = ["0123456789abcdef", "deadbeef"]
-        let crl_pem = generate_crl_pem(ca_cert, ca_key, serials, 42)?
+        let serials: Vec<CrlRevokedEntry> = [
+            CrlRevokedEntry { serial_hex: "0123456789abcdef", revoked_at: .Some("2026-01-02T03:04:05Z") },
+            CrlRevokedEntry { serial_hex: "deadbeef", revoked_at: .Some("2026-02-03T04:05:06Z") },
+        ]
+        let crl_pem = generate_crl_pem(ca_cert.clone(), ca_key.clone(), serials, 42)?
         assert crl_pem.contains("-----BEGIN X509 CRL-----")
         assert crl_pem.contains("-----END X509 CRL-----")
 
@@ -225,17 +228,21 @@ test "generate_crl_pem emits valid X509 CRL with revoked serials" {
         assert crl_text.contains("0123456789ABCDEF")
         assert crl_text.contains("DEADBEEF")
         assert crl_text.contains("42")
+        // Real revoked_at timestamps must be rendered, never a hardcoded 2026-01-01 date.
+        assert crl_text.contains("Jan  2 03:04:05 2026")
+        assert crl_text.contains("Feb  3 04:05:06 2026")
+        assert !crl_text.contains("Jan  1 00:00:00 2026")
 
         // Duplicate serials (including case and 0x-prefix variants) are deduplicated cleanly,
         // and multi-byte even-length hex CRL numbers (256 = 0x0100) work properly.
-        let dup_serials: Vec<str> = [
-            "0123456789abcdef",
-            "0x0123456789ABCDEF",
-            "deadbeef",
-            "DEADBEEF",
-            "0x00deadbeef",
+        let dup_serials: Vec<CrlRevokedEntry> = [
+            CrlRevokedEntry { serial_hex: "0123456789abcdef", revoked_at: .None },
+            CrlRevokedEntry { serial_hex: "0x0123456789ABCDEF", revoked_at: .None },
+            CrlRevokedEntry { serial_hex: "deadbeef", revoked_at: .None },
+            CrlRevokedEntry { serial_hex: "DEADBEEF", revoked_at: .None },
+            CrlRevokedEntry { serial_hex: "0x00deadbeef", revoked_at: .None },
         ]
-        let dup_crl = generate_crl_pem(ca_cert, ca_key, dup_serials, 256)?
+        let dup_crl = generate_crl_pem(ca_cert.clone(), ca_key.clone(), dup_serials, 256)?
         assert dup_crl.contains("-----BEGIN X509 CRL-----")
         assert dup_crl.contains("-----END X509 CRL-----")
         let dup_file = td.join("dup.crl.pem")?
@@ -246,9 +253,9 @@ test "generate_crl_pem emits valid X509 CRL with revoked serials" {
         assert dup_text.contains("256")
 
         // Reject excessive CRL entry counts (> 4096).
-        let huge: Vec<str> = []
+        let huge: Vec<CrlRevokedEntry> = []
         for _ in 0..4097 {
-            huge.push("01")
+            huge.push(CrlRevokedEntry { serial_hex: "01", revoked_at: .None })
         }
         assert (try generate_crl_pem(ca_cert, ca_key, huge, 257)) is .Err(_)
     }

@@ -244,7 +244,7 @@ pub fn run_stdio_server(config_path: Option<str>) -> u8 needs { std.sys.Stdio, s
     try {
         let obs_cfg = load_config(config_path)?
         let catalog = homelab_obs_core.build_catalog(obs_cfg)?
-        let cfg = mcp.Session.Config.new(obs_cfg.server_name.clone(), "0.0.1a")
+        let cfg = mcp.Session.Config.new(obs_cfg.server_name.clone(), "0.0.2a")
         cfg.max_message_bytes = 262_144
         let session = mcp.Session.new(move cfg, move catalog)?
         let runner = mcp.stdio.Runner.new()

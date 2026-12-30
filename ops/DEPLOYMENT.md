@@ -34,17 +34,16 @@ All commands below pass `--db /var/lib/homelab-mcp/gateway.db`. You can export `
 
 ## Import an existing CA or create a local CA
 
-If your homelab already runs an internal CA such as Caddy's internal PKI, import its CA certificate into SQLite:
+If your homelab already runs an internal CA such as Caddy's internal PKI, import its CA certificate into SQLite as a trusted/external CA (imported CAs cannot sign client certificates):
 
 ```sh
 sudo -u homelab-mcp homelab-mcp ca import \
   --db /var/lib/homelab-mcp/gateway.db \
   --id homelab-ca \
-  --cert /etc/caddy/ca.crt \
-  --signing
+  --cert /etc/caddy/ca.crt
 ```
 
-If you do not have an internal CA yet, create a local EC P-256 CA. The CA private key is written with mode `0600`:
+To issue client certificates locally, create a local EC P-256 signing CA with `ca init-local` (imported CAs are never marked signing). The CA private key is written with mode `0600`:
 
 ```sh
 sudo -u homelab-mcp homelab-mcp ca init-local \
@@ -72,7 +71,7 @@ sudo install -o root -g root -m 0644 /var/lib/homelab-mcp/pki/ca.crt /etc/caddy/
 sudo systemctl reload caddy
 ```
 
-If you imported an existing CA with `ca import`, copy that CA certificate file instead.
+If you imported an existing trusted CA with `ca import`, copy that CA certificate file instead; that imported CA is trusted for verification and external CA mode only. To issue client certificates from the gateway, create a signing CA with `ca init-local` and publish `/var/lib/homelab-mcp/pki/ca.crt`.
 
 ## Bootstrap the local administrator
 

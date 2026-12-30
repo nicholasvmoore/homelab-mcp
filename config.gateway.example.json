@@ -9,5 +9,5 @@
   "admin_ui_enabled": true,
   "allow_command_mutations": true,
   "max_body_bytes": 262144,
-  "version": "0.0.1a"
+  "version": "0.0.2a"
 }

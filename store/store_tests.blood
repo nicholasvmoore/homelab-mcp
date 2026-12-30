@@ -80,10 +80,10 @@ priv fn make_audit_input(i: u64, event_type: str, outcome: str, principal_id: Op
 
 test "store: idempotent migrations on empty and pre-migrated DB" {
     provide { std.sys.Clock.Fixed } {
-        // 1. Empty memory DB: first migrate applies 1, second applies 0.
+        // 1. Empty memory DB: first migrate applies v1 and v2, second applies 0.
         provide { sql.sqlite.Memory } {
             let applied1 = init_schema()?
-            assert applied1 == 1
+            assert applied1 == 2
             let applied2 = init_schema()?
             assert applied2 == 0
             let settings = get_gateway_settings()?
@@ -693,7 +693,7 @@ test "store: real file WAL DB has zero idle disk writes and checkpoint_and_backu
 
         provide { sql.sqlite.Open(db_path, readers: 1, busy_ms: 2_000) } {
             let applied = init_schema()?
-            assert applied == 1
+            assert applied == 2
 
             let mode = sql.sqlite.Sqlite.pragma_str("journal_mode")?
             assert mode == "wal"
@@ -1056,6 +1056,130 @@ test "store: migration v1 checksum remains immutable for v0.0.1a databases" {
     }
 }
 
+test "store: forward-only v1->v2 upgrade preserves rows, scopes revoked certs, and persists CRL state" {
+    let v1_only: Vec<sql.Migration> = [
+        sql.Migration {
+            version: 1,
+            name: "v1_initial_schema",
+            up: MIGRATION_V1_SQL,
+        },
+    ]
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: move v1_only) } {
+        // Seed rows while the database is still at schema v1 only.
+        create_principal(PrincipalRecord {
+            id: "pre-v2-principal",
+            kind: "agent",
+            auth_method: "mtls",
+            issuer: "local",
+            subject: "spiffe://example.internal/agent/pre-v2",
+            display_name: "Pre V2 Agent",
+            enabled: true,
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        let _ = sql.exec(
+            "INSERT INTO principal_credentials (cert_id, principal_id, serial_hex, sha256_hex, subject_dn, san_uri, not_before, not_after, status, revoked_at, revoked_reason, created_at) VALUES ('cert-v1', 'pre-v2-principal', 'abc123', '1111111111111111111111111111111111111111111111111111111111111111', 'CN=pre-v2', NULL, '2026-01-01T00:00:00Z', '2027-01-01T00:00:00Z', 'revoked', '2026-01-02T03:04:05Z', 'test', '2026-01-01T00:00:00Z')",
+            [],
+        )?
+        let _ = sql.exec(
+            "UPDATE gateway_settings SET server_name = 'pre-v2-name' WHERE id = 1",
+            [],
+        )?
+
+        // Upgrading applies only the pending v2 migration and preserves existing rows.
+        let applied = init_schema()?
+        assert applied == 1
+
+        let settings = get_gateway_settings()?
+        assert settings.server_name == "pre-v2-name"
+        assert settings.crl_number == 1
+        assert settings.crl_updated_at == ""
+
+        let .Some(cert) = get_cert_by_id("cert-v1")? else {
+            assert false
+            return ()
+        }
+        assert cert.serial_hex == "abc123"
+        assert cert.issuer_ca_id is .None
+        assert get_principal("pre-v2-principal")?.is_some()
+
+        // v1 checksum remains pinned; v2 recorded.
+        let rows = sql.tx_with(sql.TxMode.ReadOnly, |mut tx: sql.Tx| -> Vec<SingleStrRow> {
+            tx.query_as<SingleStrRow>(sql"""
+                SELECT checksum AS val FROM schema_migrations WHERE version = 1
+            """)?
+        })?
+        assert rows.len() == 1
+        assert rows[0].val == "b67475b194fb29fe5bff5ed440c3ffc1aaaf1743e357f538c3b98b7dcdfab6b1"
+        let v2_rows = sql.tx_with(sql.TxMode.ReadOnly, |mut tx: sql.Tx| -> Vec<SingleStrRow> {
+            tx.query_as<SingleStrRow>(sql"""
+                SELECT name AS val FROM schema_migrations WHERE version = 2
+            """)?
+        })?
+        assert v2_rows.len() == 1
+        assert v2_rows[0].val == "v2_pki_crl_and_ca_scope"
+
+        // CRL state helpers persist/increment monotonically.
+        let n1 = increment_crl_number("2026-01-03T00:00:00Z")?
+        assert n1 == 2
+        let n2 = increment_crl_number("2026-01-04T00:00:00Z")?
+        assert n2 == 3
+        let (cn, cts) = get_crl_state()?
+        assert cn == 3
+        assert cts == "2026-01-04T00:00:00Z"
+        persist_crl_state(9, "2026-01-05T00:00:00Z")?
+        let (cn2, cts2) = get_crl_state()?
+        assert cn2 == 9
+        assert cts2 == "2026-01-05T00:00:00Z"
+
+        // CA-scoped revoked query includes CA-owned and legacy NULL rows, excludes other CAs.
+        insert_cert(CertRecord {
+            cert_id: "cert-ca-a",
+            principal_id: "pre-v2-principal",
+            serial_hex: "1001",
+            sha256_hex: "2222222222222222222222222222222222222222222222222222222222222222",
+            subject_dn: "CN=ca-a",
+            not_before: "2026-01-01T00:00:00Z",
+            not_after: "2027-01-01T00:00:00Z",
+            status: "revoked",
+            revoked_at: .Some("2026-01-06T01:02:03Z"),
+            revoked_reason: .Some("test"),
+            created_at: "2026-01-01T00:00:00Z",
+            issuer_ca_id: .Some("ca-a"),
+        })?
+        insert_cert(CertRecord {
+            cert_id: "cert-ca-b",
+            principal_id: "pre-v2-principal",
+            serial_hex: "1002",
+            sha256_hex: "3333333333333333333333333333333333333333333333333333333333333333",
+            subject_dn: "CN=ca-b",
+            not_before: "2026-01-01T00:00:00Z",
+            not_after: "2027-01-01T00:00:00Z",
+            status: "revoked",
+            revoked_at: .Some("2026-01-07T04:05:06Z"),
+            revoked_reason: .Some("test"),
+            created_at: "2026-01-01T00:00:00Z",
+            issuer_ca_id: .Some("ca-b"),
+        })?
+        let scoped = list_revoked_certs_for_ca("ca-a")?
+        assert scoped.len() == 2
+        let saw_legacy = false
+        let saw_a = false
+        for r in scoped {
+            assert r.serial_hex != "1002"
+            if r.serial_hex == "abc123" {
+                saw_legacy = true
+                assert r.revoked_at is .Some(v) && v == "2026-01-02T03:04:05Z"
+            }
+            if r.serial_hex == "1001" {
+                saw_a = true
+                assert r.revoked_at is .Some(v) && v == "2026-01-06T01:02:03Z"
+            }
+        }
+        assert saw_legacy
+        assert saw_a
+    }
+}
+
 test "store: sanitize_audit_record_fallback neutralizes control bytes before redaction and matches caps" {
     let long_cred = "0123456789abcdef0123456789abcdef0123456789abcdef"
     let rec = sanitize_audit_record_fallback(AuditEventInput {
@@ -1366,7 +1490,7 @@ test "store: file-backed audit ring keeps .db/-wal/-shm bounded across wraps" {
         let shm_path = tmp.join("ring.db-shm")?
 
         provide { sql.sqlite.Open(db_path, readers: 1, busy_ms: 2_000) } {
-            assert init_schema()? == 1
+            assert init_schema()? == 2
             let s = get_gateway_settings()?
             let ring100 = GatewaySettings {
                 id: 1,

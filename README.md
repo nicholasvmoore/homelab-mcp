@@ -48,7 +48,7 @@ The single `homelab-mcp` binary also includes local administration, PKI, IAM, an
 
 See [ops/DEPLOYMENT.md](ops/DEPLOYMENT.md) for the single-binary release build, hardened `systemd` unit ([ops/homelab-mcp.service](ops/homelab-mcp.service)), Caddy mTLS split-vhost configuration ([ops/Caddyfile.example](ops/Caddyfile.example)), and backup/restore steps.
 
-### Gateway config (v0.0.1a)
+### Gateway config (v0.0.2a)
 
 `serve` reads a `GatewayConfig` JSON file (see [config.gateway.example.json](config.gateway.example.json)):
 

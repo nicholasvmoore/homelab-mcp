@@ -83,7 +83,7 @@ test "cli: help texts and version JSON schema" {
     let decoded = std.json.decode<VersionOutput>(encoded)?
     assert decoded == ver
     assert decoded.name == "homelab-mcp"
-    assert decoded.version == "0.0.1a"
+    assert decoded.version == "0.0.2a"
 }
 
 test "cli: read_secret_file_0600 enforces 0600 regular file and rejects loose perms, dirs, and symlinks" {
@@ -406,6 +406,7 @@ test "cli: dispatch_cli exit codes for serve, version, help, and unknown command
         assert dispatch_cli(["version", "--json"]) == 0
         assert dispatch_cli(["--help"]) == 0
         assert dispatch_cli(["ca", "--help"]) == 0
+        assert dispatch_cli(["ca", "import", "--id", "test", "--cert", "/nonexistent", "--signing"]) == 2
         assert dispatch_cli(["settings"]) == 2
         assert dispatch_cli(["settings", "set"]) == 2
         assert dispatch_cli(["definitely-not-a-command"]) == 2

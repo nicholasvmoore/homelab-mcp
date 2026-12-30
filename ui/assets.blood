@@ -1337,31 +1337,67 @@ pub const APP_JS: str = r##"(function () {
     }
   }
 
-  /* --- CSRF-Protected POST Helper --- */
-  function postJson(url, payload) {
+  /* --- CSRF-Protected POST/PUT/DELETE Helper --- */
+  function fetchAction(url, payload, method) {
+    var verb = method || 'POST';
     return window.fetch(url, {
-      method: 'POST',
+      method: verb,
       credentials: 'same-origin',
       headers: {
         'Content-Type': 'application/json',
         'X-CSRF-Token': getCsrfToken()
       },
       body: JSON.stringify(payload || {})
-    }).then(function (resp) {
-      return resp.text().then(function (text) {
-        var data = null;
-        try {
-          data = text ? JSON.parse(text) : null;
-        } catch (_err) {
-          data = { message: text };
-        }
-        if (!resp.ok) {
-          var errMsg = (data && (data.error || data.message)) || ('Request failed (' + resp.status + ')');
-          throw new Error(errMsg);
-        }
-        return data;
-      });
     });
+  }
+
+  function consumeJsonResponse(resp) {
+    return resp.text().then(function (text) {
+      var data = null;
+      try {
+        data = text ? JSON.parse(text) : null;
+      } catch (_err) {
+        data = { message: text };
+      }
+      if (!resp.ok) {
+        var errMsg = (data && (data.error || data.message)) || ('Request failed (' + resp.status + ')');
+        throw new Error(errMsg);
+      }
+      return data;
+    });
+  }
+
+  function postJson(url, payload, method) {
+    return fetchAction(url, payload, method).then(consumeJsonResponse);
+  }
+
+  function postBinary(url, payload, method) {
+    return fetchAction(url, payload, method).then(function (resp) {
+      if (!resp.ok) {
+        return consumeJsonResponse(resp);
+      }
+      var ct = resp.headers.get('Content-Type') || '';
+      if (ct.indexOf('application/x-pkcs12') === 0) {
+        return resp.blob().then(function (blob) {
+          return { blob: blob };
+        });
+      }
+      return consumeJsonResponse(resp);
+    });
+  }
+
+  function triggerDownload(blob, filename) {
+    if (!blob || !window.URL || !window.URL.createObjectURL) return;
+    var url = window.URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(function () {
+      window.URL.revokeObjectURL(url);
+    }, 1000);
   }
 
   /* --- Audit Detail Drawer --- */
@@ -1403,13 +1439,17 @@ pub const APP_JS: str = r##"(function () {
     tr.className = 'clickable-row';
     tr.setAttribute('data-audit-row', 'true');
     tr.setAttribute('data-filter-row', 'audit');
-    tr.setAttribute('data-filter-value', (ev.decision || 'allow').toLowerCase());
+    var decLower = String(ev.decision || 'allow').toLowerCase();
+    var outLower = String(ev.outcome || '').toLowerCase();
+    var filterVal = (decLower === 'error' || outLower === 'error') ? 'error' : decLower;
+    tr.setAttribute('data-filter-value', filterVal);
     tr.setAttribute('data-audit-id', ev.id || '');
     tr.setAttribute('data-audit-timestamp', ev.timestamp || '');
     tr.setAttribute('data-audit-client', ev.client_name || ev.client_id || '');
     tr.setAttribute('data-audit-tool', ev.tool_name || '');
     tr.setAttribute('data-audit-upstream', ev.upstream || '');
     tr.setAttribute('data-audit-decision', ev.decision || '');
+    tr.setAttribute('data-audit-outcome', ev.outcome || '');
     tr.setAttribute('data-audit-duration', String(ev.duration_ms || 0) + ' ms');
     tr.setAttribute('data-audit-summary', ev.summary || '');
     tr.setAttribute('data-audit-payload', ev.redacted_payload || '');
@@ -1492,7 +1532,17 @@ pub const APP_JS: str = r##"(function () {
 
     var openModalBtn = e.target.closest('[data-modal-open]');
     if (openModalBtn) {
-      openModal(openModalBtn.getAttribute('data-modal-open'));
+      var modalId = openModalBtn.getAttribute('data-modal-open');
+      if (modalId === 'modal-upstream') {
+        var ufAdd = document.getElementById('upstream-form');
+        if (ufAdd) {
+          ufAdd.reset();
+          ufAdd.removeAttribute('data-edit-id');
+          ufAdd.elements.id.readOnly = false;
+          ufAdd.setAttribute('action', '/api/v1/upstreams');
+        }
+      }
+      openModal(modalId);
       return;
     }
 
@@ -1527,16 +1577,62 @@ pub const APP_JS: str = r##"(function () {
         window.location.reload();
       } else if (action === 'toggle-audit-sse') {
         toggleAuditStream(actionBtn);
-      } else if (action === 'revoke-client' || action === 'rotate-client') {
+      } else if (action === 'revoke-client') {
         var clientId = actionBtn.getAttribute('data-client-id') || '';
-        var suffix = action === 'revoke-client' ? '/revoke' : '/rotate';
-        postJson('/api/v1/clients/' + encodeURIComponent(clientId) + suffix, {})
+        postJson('/api/v1/clients/' + encodeURIComponent(clientId) + '/revoke', {})
           .then(function () {
             window.location.reload();
           })
           .catch(function (err) {
             setStatus(err.message, true);
           });
+      } else if (action === 'rotate-client') {
+        var rcId = actionBtn.getAttribute('data-client-id') || '';
+        var rcName = actionBtn.getAttribute('data-client-name') || rcId;
+        var rcForm = document.getElementById('rotate-client-form');
+        if (rcForm) {
+          rcForm.reset();
+          rcForm.elements.client_id.value = rcId;
+          rcForm.elements.ttl_days.value = '90';
+          rcForm.elements.revoke_previous.checked = true;
+          rcForm.setAttribute('action', '/api/v1/clients/' + encodeURIComponent(rcId) + '/rotate');
+          var rcLabel = document.getElementById('rotate-client-label');
+          if (rcLabel) rcLabel.textContent = rcName;
+          openModal('modal-rotate-client');
+        }
+      } else if (action === 'download-p12') {
+        var p12Id = actionBtn.getAttribute('data-client-id') || '';
+        var p12Name = actionBtn.getAttribute('data-client-name') || p12Id;
+        var p12Form = document.getElementById('p12-client-form');
+        if (p12Form) {
+          p12Form.reset();
+          p12Form.elements.client_id.value = p12Id;
+          p12Form.elements.ttl_days.value = '90';
+          p12Form.elements.revoke_previous.checked = false;
+          p12Form.setAttribute('action', '/api/v1/clients/' + encodeURIComponent(p12Id) + '/certs/p12');
+          var p12Label = document.getElementById('p12-client-label');
+          if (p12Label) p12Label.textContent = p12Name;
+          openModal('modal-p12-client');
+        }
+      } else if (action === 'edit-upstream') {
+        var editId = actionBtn.getAttribute('data-upstream-id') || '';
+        var ufEdit = document.getElementById('upstream-form');
+        if (ufEdit) {
+          ufEdit.reset();
+          ufEdit.elements.id.value = editId;
+          ufEdit.elements.id.readOnly = true;
+          ufEdit.elements.description.value = actionBtn.getAttribute('data-upstream-description') || '';
+          ufEdit.elements.transport.value = actionBtn.getAttribute('data-upstream-transport') || 'stdio';
+          ufEdit.elements.command_or_url.value = actionBtn.getAttribute('data-upstream-command') || '';
+          ufEdit.elements.args.value = actionBtn.getAttribute('data-upstream-args') || '';
+          ufEdit.elements.timeout_s.value = actionBtn.getAttribute('data-upstream-timeout') || '20';
+          ufEdit.elements.max_output_bytes.value = actionBtn.getAttribute('data-upstream-max-output') || '65536';
+          ufEdit.elements.idle_timeout_s.value = actionBtn.getAttribute('data-upstream-idle-timeout') || '0';
+          ufEdit.elements.enabled.checked = true;
+          ufEdit.setAttribute('data-edit-id', editId);
+          ufEdit.setAttribute('action', '/api/v1/upstreams/' + encodeURIComponent(editId));
+          openModal('modal-upstream');
+        }
       } else if (action === 'toggle-tool') {
         var upstream = actionBtn.getAttribute('data-upstream') || '';
         var tool = actionBtn.getAttribute('data-tool') || '';
@@ -1557,7 +1653,10 @@ pub const APP_JS: str = r##"(function () {
         var name = actionBtn.getAttribute('data-upstream') || '';
         actionBtn.disabled = true;
         postJson('/api/v1/upstreams/' + encodeURIComponent(name) + '/inspect', {})
-          .then(function () {
+          .then(function (data) {
+            if (data && data.drifted_tools && data.drifted_tools.length > 0) {
+              setStatus('Schema drift detected on ' + name + ': ' + data.drifted_tools.join(', '), true);
+            }
             window.location.reload();
           })
           .catch(function (err) {
@@ -1566,6 +1665,14 @@ pub const APP_JS: str = r##"(function () {
           });
       } else if (action === 'rotate-crl') {
         postJson('/api/v1/auth/crl/rotate', {})
+          .then(function () {
+            window.location.reload();
+          })
+          .catch(function (err) {
+            setStatus(err.message, true);
+          });
+      } else if (action === 'rotate-ca') {
+        postJson('/api/v1/auth/ca/rotate', {})
           .then(function () {
             window.location.reload();
           })
@@ -1607,6 +1714,103 @@ pub const APP_JS: str = r##"(function () {
           if (!out) return;
           out.textContent = 'Error: ' + err.message;
           out.classList.remove('is-hidden');
+        });
+      return;
+    }
+
+    if (form.getAttribute('data-rotate-client-form') === 'true') {
+      e.preventDefault();
+      var rcClient = form.elements.client_id.value || '';
+      var rcPayload = {
+        ttl_days: parseInt(form.elements.ttl_days.value, 10) || 90,
+        revoke_previous: !!form.elements.revoke_previous.checked
+      };
+      var rcCsr = form.elements.csr_pem.value || '';
+      if (rcCsr.trim()) rcPayload.csr_pem = rcCsr.trim();
+      var rcPass = form.elements.password.value || '';
+      if (rcPass) rcPayload.password = rcPass;
+      postBinary('/api/v1/clients/' + encodeURIComponent(rcClient) + '/rotate', rcPayload)
+        .then(function (result) {
+          if (result && result.blob) {
+            triggerDownload(result.blob, rcClient + '.p12');
+            closeModals();
+            setStatus('Downloaded rotated PKCS#12 bundle for ' + rcClient + '.', false);
+          } else {
+            closeModals();
+            window.location.reload();
+          }
+        })
+        .catch(function (err) {
+          setStatus(err.message, true);
+        });
+      return;
+    }
+
+    if (form.getAttribute('data-p12-client-form') === 'true') {
+      e.preventDefault();
+      var p12Client = form.elements.client_id.value || '';
+      var p12Payload = {
+        password: form.elements.password.value || '',
+        ttl_days: parseInt(form.elements.ttl_days.value, 10) || 90,
+        revoke_previous: !!form.elements.revoke_previous.checked
+      };
+      postBinary('/api/v1/clients/' + encodeURIComponent(p12Client) + '/certs/p12', p12Payload)
+        .then(function (result) {
+          if (result && result.blob) {
+            triggerDownload(result.blob, p12Client + '.p12');
+            closeModals();
+            setStatus('Downloaded one-time PKCS#12 bundle for ' + p12Client + '.', false);
+          } else {
+            closeModals();
+            window.location.reload();
+          }
+        })
+        .catch(function (err) {
+          setStatus(err.message, true);
+        });
+      return;
+    }
+
+    if (form.getAttribute('data-upstream-form') === 'true') {
+      e.preventDefault();
+      var upId = (form.elements.id.value || '').trim();
+      var argsVal = [];
+      var argsRaw = (form.elements.args.value || '').trim();
+      if (argsRaw) {
+        if (argsRaw.charAt(0) === '[') {
+          try {
+            var parsedArgs = JSON.parse(argsRaw);
+            if (Object.prototype.toString.call(parsedArgs) === '[object Array]') {
+              argsVal = parsedArgs.map(function (a) { return String(a); });
+            }
+          } catch (_err) {
+            argsVal = argsRaw.split(/\s+/);
+          }
+        } else {
+          argsVal = argsRaw.split(/\s+/);
+        }
+      }
+      var upPayload = {
+        id: upId,
+        description: form.elements.description.value || '',
+        transport: form.elements.transport.value || 'stdio',
+        command_or_url: (form.elements.command_or_url.value || '').trim(),
+        args: argsVal,
+        timeout_s: parseInt(form.elements.timeout_s.value, 10) || 20,
+        idle_timeout_s: parseInt(form.elements.idle_timeout_s.value, 10) || 0,
+        max_output_bytes: parseInt(form.elements.max_output_bytes.value, 10) || 65536,
+        enabled: !!form.elements.enabled.checked
+      };
+      var editId = form.getAttribute('data-edit-id') || '';
+      var upUrl = editId ? ('/api/v1/upstreams/' + encodeURIComponent(editId)) : '/api/v1/upstreams';
+      var upMethod = editId ? 'PUT' : 'POST';
+      postJson(upUrl, upPayload, upMethod)
+        .then(function () {
+          closeModals();
+          window.location.reload();
+        })
+        .catch(function (err) {
+          setStatus(err.message, true);
         });
       return;
     }

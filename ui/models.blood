@@ -31,6 +31,7 @@ pub struct AuditRow {
     pub tool_name: str
     pub upstream: str
     pub decision: str
+    pub outcome: str = ""
     pub duration_ms: u64 = 0
     pub summary: str = ""
     pub redacted_payload: str = ""
@@ -53,6 +54,17 @@ pub struct OverviewData {
 
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
+pub struct ClientCertRow {
+    pub cert_id: str
+    pub status: str
+    pub serial_hex: str
+    pub fingerprint_short: str
+    pub issued_at: str
+    pub expires_at: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct ClientRow {
     pub id: str
     pub name: str
@@ -62,6 +74,7 @@ pub struct ClientRow {
     pub cert_expires_at: str
     pub last_seen: str
     pub tool_calls_24h: u64 = 0
+    pub certs: Vec<ClientCertRow> = []
 }
 
 @derive(Eq, Show, std.Json)
@@ -81,6 +94,8 @@ pub struct ClientDetail {
     pub last_ip: str = ""
     pub allowed_tools: Vec<str> = []
     pub connect_snippet: str = ""
+    pub certs: Vec<ClientCertRow> = []
+    pub local_ca_mode: bool = true
 }
 
 @derive(Eq, Show, std.Json)
@@ -99,8 +114,12 @@ pub struct UpstreamRow {
     pub transport: str = "stdio"
     pub command: str
     pub status: str = "healthy"
+    pub args: Vec<str> = []
     pub timeout_s: u64 = 20
+    pub max_output_bytes: u64 = 65_536
+    pub idle_timeout_s: u64 = 0
     pub last_inspected: str = "never"
+    pub schema_drift_warning: str = ""
     pub tools: Vec<UpstreamToolRow> = []
 }
 
@@ -128,6 +147,27 @@ pub struct IamRoleRow {
 
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
+pub struct IamGroupRow {
+    pub id: str
+    pub display_name: str = ""
+    pub role_ids: Vec<str> = []
+    pub member_count: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct IamPrincipalRow {
+    pub id: str
+    pub display_name: str = ""
+    pub kind: str = "agent"
+    pub auth_method: str = "mtls"
+    pub enabled: bool = true
+    pub roles: Vec<str> = []
+    pub groups: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct IamMatrixRow {
     pub principal: str
     pub principal_kind: str = "role"
@@ -151,4 +191,5 @@ pub struct AuthProviderData {
     pub ca_pem_url: str = "/api/v1/auth/ca.pem"
     pub crl_pem_url: str = "/api/v1/auth/crl.pem"
     pub oidc_status: str = "Planned"
+    pub local_signing_enabled: bool = true
 }
