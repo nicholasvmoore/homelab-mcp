@@ -147,6 +147,44 @@ priv fn seed_admin_user(username: str, password: str) -> () needs { sql.Db, sql.
     })
 }
 
+priv fn seed_custom_admin(
+    username: str,
+    password: str,
+    principal_id: str,
+    role_id: str,
+    action: str,
+) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Process, std.sys.Random } fails { GatewayError } {
+    let pwhash = hash_password(password)?
+    let _ = try homelab_obs_store.create_principal(homelab_obs_store.PrincipalRecord {
+        id: principal_id.clone(),
+        kind: "human",
+        auth_method: "oidc",
+        issuer: "local",
+        subject: username.clone(),
+        display_name: username.clone(),
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z",
+    })
+    let _ = try homelab_obs_store.upsert_role(homelab_obs_store.RoleRecord {
+        id: role_id.clone(),
+        description: "Scoped admin role",
+        require_read_only: true,
+    })
+    let _ = try homelab_obs_store.add_role_policy(homelab_obs_store.RolePolicyRecord {
+        id: "pol-${role_id}",
+        role_id: role_id.clone(),
+        effect: "allow",
+        action: action.clone(),
+    })
+    let _ = try homelab_obs_store.assign_principal_role(principal_id.clone(), role_id.clone())
+    let _ = try homelab_obs_store.upsert_admin_credential(homelab_obs_store.AdminCredentialRecord {
+        username: username.clone(),
+        principal_id: principal_id.clone(),
+        password_hash: pwhash,
+        updated_at: "2026-01-01T00:00:00Z",
+    })
+}
+
 priv fn register_trusted_ca(id: str, info: homelab_obs_pki.CaInfo, active: bool) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { GatewayError } {
     let _ = try homelab_obs_store.upsert_ca(homelab_obs_store.TrustedCaRecord {
         id: id.clone(),
@@ -1580,7 +1618,7 @@ test "gateway: throttled auth_fail still emits structured JSON audit line to std
                 }
                 let err_text = std.sys.Stdio.Capture.stderr_text()?
                 assert err_text.contains("\"event_type\":\"auth_fail\"")
-                assert err_text.contains("\"plane\":\"auth\"")
+                assert err_text.contains("\"plane\":\"mcp\"")
             }
         }
     }

@@ -2,11 +2,14 @@ namespace homelab_obs_core
 
 pub const AUDIT_MAX_TS_BYTES: u64 = 64
 pub const AUDIT_MAX_EVENT_ID_BYTES: u64 = 64
+pub const AUDIT_MAX_PLANE_BYTES: u64 = 32
+pub const AUDIT_MAX_EVENT_TYPE_BYTES: u64 = 64
 pub const AUDIT_MAX_PRINCIPAL_ID_BYTES: u64 = 64
 pub const AUDIT_MAX_AUTH_METHOD_BYTES: u64 = 32
 pub const AUDIT_MAX_CRED_ID_BYTES: u64 = 32
 pub const AUDIT_MAX_ACTION_BYTES: u64 = 128
 pub const AUDIT_MAX_TARGET_BYTES: u64 = 256
+pub const AUDIT_MAX_DECISION_BYTES: u64 = 32
 pub const AUDIT_MAX_DENY_REASON_BYTES: u64 = 128
 pub const AUDIT_MAX_RULE_ID_BYTES: u64 = 64
 pub const AUDIT_MAX_OUTCOME_BYTES: u64 = 64
@@ -85,38 +88,40 @@ priv fn scrub_control_bytes(s: str) -> (str, bool) {
     (move text, true)
 }
 
-priv fn sanitize_audit_field(raw: str, max_bytes: u64) -> (str, bool) {
+priv fn sanitize_audit_field(raw: str, max_bytes: u64) -> (str, bool, bool) {
     let (no_ctrl, ctrl_changed) = scrub_control_bytes(raw)
     let clean = sanitize_output(no_ctrl, max_bytes)
     let changed = ctrl_changed || clean.redacted || clean.truncated || clean.text != raw
-    (move clean.text, changed)
+    (move clean.text, changed, clean.truncated)
 }
 
-priv fn sanitize_audit_opt_field(raw: Option<str>, max_bytes: u64) -> (Option<str>, bool) {
+priv fn sanitize_audit_opt_field(raw: Option<str>, max_bytes: u64) -> (Option<str>, bool, bool) {
     match raw {
-        .None => (.None, false)
+        .None => (.None, false, false)
         .Some(s) => {
-            let (clean, changed) = sanitize_audit_field(s, max_bytes)
-            (.Some(move clean), changed)
+            let (clean, changed, trunc) = sanitize_audit_field(s, max_bytes)
+            (.Some(move clean), changed, trunc)
         }
     }
 }
 
 /// Scrub secrets, neutralize control characters, and enforce strict byte caps on
-/// every string field of an `AuditEvent`. Sets `redacted: true` if any field changed.
+/// every string field of an `AuditEvent`. Sets `redacted: true` if any field changed
+/// and propagates field truncation into `truncated`.
 pub fn sanitize_audit_event(ev: AuditEvent) -> AuditEvent {
-    let (ts, c1) = sanitize_audit_field(ev.ts, AUDIT_MAX_TS_BYTES)
-    let (event_id, c2) = sanitize_audit_field(ev.event_id, AUDIT_MAX_EVENT_ID_BYTES)
-    let (principal_id, c3) = sanitize_audit_opt_field(ev.principal_id, AUDIT_MAX_PRINCIPAL_ID_BYTES)
-    let (auth_method, c4) = sanitize_audit_opt_field(ev.auth_method, AUDIT_MAX_AUTH_METHOD_BYTES)
-    let (cred_id, c5) = sanitize_audit_opt_field(ev.cred_id, AUDIT_MAX_CRED_ID_BYTES)
-    let (action, c6) = sanitize_audit_field(ev.action, AUDIT_MAX_ACTION_BYTES)
-    let (target, c7) = sanitize_audit_opt_field(ev.target, AUDIT_MAX_TARGET_BYTES)
-    let (deny_reason, c8) = sanitize_audit_opt_field(ev.deny_reason, AUDIT_MAX_DENY_REASON_BYTES)
-    let (rule_id, c9) = sanitize_audit_opt_field(ev.rule_id, AUDIT_MAX_RULE_ID_BYTES)
-    let (outcome, c10) = sanitize_audit_field(ev.outcome, AUDIT_MAX_OUTCOME_BYTES)
+    let (ts, c1, t1) = sanitize_audit_field(ev.ts, AUDIT_MAX_TS_BYTES)
+    let (event_id, c2, t2) = sanitize_audit_field(ev.event_id, AUDIT_MAX_EVENT_ID_BYTES)
+    let (principal_id, c3, t3) = sanitize_audit_opt_field(ev.principal_id, AUDIT_MAX_PRINCIPAL_ID_BYTES)
+    let (auth_method, c4, t4) = sanitize_audit_opt_field(ev.auth_method, AUDIT_MAX_AUTH_METHOD_BYTES)
+    let (cred_id, c5, t5) = sanitize_audit_opt_field(ev.cred_id, AUDIT_MAX_CRED_ID_BYTES)
+    let (action, c6, t6) = sanitize_audit_field(ev.action, AUDIT_MAX_ACTION_BYTES)
+    let (target, c7, t7) = sanitize_audit_opt_field(ev.target, AUDIT_MAX_TARGET_BYTES)
+    let (deny_reason, c8, t8) = sanitize_audit_opt_field(ev.deny_reason, AUDIT_MAX_DENY_REASON_BYTES)
+    let (rule_id, c9, t9) = sanitize_audit_opt_field(ev.rule_id, AUDIT_MAX_RULE_ID_BYTES)
+    let (outcome, c10, t10) = sanitize_audit_field(ev.outcome, AUDIT_MAX_OUTCOME_BYTES)
 
     let changed = c1 || c2 || c3 || c4 || c5 || c6 || c7 || c8 || c9 || c10
+    let truncated = ev.truncated || t1 || t2 || t3 || t4 || t5 || t6 || t7 || t8 || t9 || t10
 
     AuditEvent {
         seq: ev.seq,
@@ -135,7 +140,7 @@ pub fn sanitize_audit_event(ev: AuditEvent) -> AuditEvent {
         outcome,
         duration_ms: ev.duration_ms,
         output_bytes: ev.output_bytes,
-        truncated: ev.truncated,
+        truncated,
         redacted: ev.redacted || changed,
     }
 }

@@ -44,6 +44,18 @@ priv const EXAMPLE_CONFIG_JSON: str = """
 }
 """
 
+priv fn count_signing_cas(cas: Vec<TrustedCaRecord>) -> (u64, str) {
+    let n: u64 = 0
+    let id = ""
+    for ca in cas {
+        if ca.is_signing {
+            n += 1
+            id = ca.id.clone()
+        }
+    }
+    (n, move id)
+}
+
 priv fn make_audit_input(i: u64, event_type: str, outcome: str, principal_id: Option<str>) -> AuditEventInput {
     AuditEventInput {
         ts: "2026-01-01T00:00:${i}Z",
@@ -84,7 +96,7 @@ test "store: idempotent migrations on empty and pre-migrated DB" {
 
         // 2. MemoryWith pre-migrated DB: init_schema is a no-op (returns 0).
         let migs = migrations()
-        provide { sql.sqlite.MemoryWith(migrations: move migs) } {
+        provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: move migs) } {
             let applied = init_schema()?
             assert applied == 0
             let settings = get_gateway_settings()?
@@ -1067,4 +1079,369 @@ test "store: sanitize_audit_record_fallback neutralizes control bytes before red
     assert rec.action.contains("[REDACTED]")
     assert rec.cred_id is .Some(cid) && cid.len() <= 32
     assert rec.deny_reason is .Some(dr) && !dr.contains("leaked_reason_789") && dr.len() <= 128
+}
+
+test "store: import_obs_config replaces omitted rows and preserves streamable_http upstreams" {
+    let migs = migrations()
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: move migs) } {
+        // A streamable_http upstream is not part of ObsConfig and must stay intact.
+        upsert_upstream(UpstreamRecord {
+            id: "remote-http",
+            description: "Remote HTTP upstream",
+            transport: "streamable_http",
+            command_or_url: "https://example.internal/mcp",
+            updated_at: "2026-01-01T00:00:00Z",
+        })?
+
+        let cfg_a = homelab_obs_core.ObsConfig {
+            server_name: "homelab-obs-mcp",
+            max_output_bytes: 65_536,
+            resolvers: [homelab_obs_core.ResolverConfig { name: "r_a", ip: "192.0.2.1" }],
+            prometheus: [
+                homelab_obs_core.PrometheusConfig {
+                    name: "p_a",
+                    ssh_target: "ops@192.0.2.10",
+                    url: "http://127.0.0.1:9090",
+                },
+            ],
+            proxmox: [homelab_obs_core.ProxmoxConfig { name: "x_a", ssh_target: "ops@192.0.2.20" }],
+            probes: [
+                homelab_obs_core.NamedProbeConfig {
+                    name: "pr_a",
+                    ssh_target: "ops@192.0.2.1",
+                    command: "uptime",
+                },
+            ],
+            upstreams: [
+                homelab_obs_core.UpstreamConfig {
+                    name: "up_a",
+                    command: "/usr/local/bin/up-a",
+                    allowed_tools: ["tool_a"],
+                },
+            ],
+            tailscale_enabled: false,
+        }
+        let cfg_ab = homelab_obs_core.ObsConfig {
+            server_name: "homelab-obs-mcp",
+            max_output_bytes: 65_536,
+            resolvers: [
+                homelab_obs_core.ResolverConfig { name: "r_a", ip: "192.0.2.1" },
+                homelab_obs_core.ResolverConfig { name: "r_b", ip: "198.51.100.1" },
+            ],
+            prometheus: [
+                homelab_obs_core.PrometheusConfig {
+                    name: "p_a",
+                    ssh_target: "ops@192.0.2.10",
+                    url: "http://127.0.0.1:9090",
+                },
+                homelab_obs_core.PrometheusConfig {
+                    name: "p_b",
+                    ssh_target: "ops@198.51.100.10",
+                    url: "http://127.0.0.1:9090",
+                },
+            ],
+            proxmox: [
+                homelab_obs_core.ProxmoxConfig { name: "x_a", ssh_target: "ops@192.0.2.20" },
+                homelab_obs_core.ProxmoxConfig { name: "x_b", ssh_target: "ops@198.51.100.20" },
+            ],
+            probes: [
+                homelab_obs_core.NamedProbeConfig {
+                    name: "pr_a",
+                    ssh_target: "ops@192.0.2.1",
+                    command: "uptime",
+                },
+                homelab_obs_core.NamedProbeConfig {
+                    name: "pr_b",
+                    ssh_target: "ops@198.51.100.1",
+                    command: "uptime",
+                },
+            ],
+            upstreams: [
+                homelab_obs_core.UpstreamConfig {
+                    name: "up_a",
+                    command: "/usr/local/bin/up-a",
+                    allowed_tools: ["tool_a", "stale_tool"],
+                },
+                homelab_obs_core.UpstreamConfig {
+                    name: "up_b",
+                    command: "/usr/local/bin/up-b",
+                    allowed_tools: ["tool_b"],
+                },
+            ],
+            tailscale_enabled: false,
+        }
+
+        import_obs_config(cfg_ab, "2026-01-01T00:00:00Z")?
+        assert export_obs_config()? == cfg_ab
+        let tools_ab = list_upstream_tools("up_a")?
+        assert tools_ab.len() == 2
+
+        // Re-importing A-only must remove B rows and stale tools from SQLite/export.
+        import_obs_config(cfg_a, "2026-01-02T00:00:00Z")?
+        assert export_obs_config()? == cfg_a
+        assert list_resolvers()?.len() == 1
+        assert list_resolvers()?[0].name == "r_a"
+        assert list_prometheus()?.len() == 1
+        assert list_proxmox()?.len() == 1
+        assert list_probes()?.len() == 1
+        assert get_upstream("up_b")?.is_none()
+        assert get_upstream("up_a")?.is_some()
+        let tools_a = list_upstream_tools("up_a")?
+        assert tools_a.len() == 1
+        assert tools_a[0].tool_name == "tool_a"
+        assert get_upstream("remote-http")?.is_some()
+    }
+}
+
+test "store: reserved built-in tool names are rejected on external upstreams" {
+    let migs = migrations()
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: move migs) } {
+        upsert_upstream(UpstreamRecord {
+            id: "up-ext",
+            command_or_url: "/usr/local/bin/ext",
+            updated_at: "2026-01-01T00:00:00Z",
+        })?
+        let reserved: [str] = ["dns_probe", "prom_query", "run_probe", "proxmox_inventory", "tailnet_status"]
+        for name in reserved {
+            match try upsert_tool(ToolRecord {
+                upstream_id: "up-ext",
+                tool_name: name.clone(),
+                access_class: "read_only",
+            }) {
+                .Err(.Config(.InvalidName)) => ()
+                _ => assert false
+            }
+        }
+        upsert_tool(ToolRecord {
+            upstream_id: "up-ext",
+            tool_name: "list_prs",
+            access_class: "read_only",
+        })?
+
+        let bad_cfg = homelab_obs_core.ObsConfig {
+            upstreams: [
+                homelab_obs_core.UpstreamConfig {
+                    name: "up-ext",
+                    command: "/usr/local/bin/ext",
+                    allowed_tools: ["dns_probe"],
+                },
+            ],
+        }
+        match try import_obs_config(bad_cfg, "2026-01-01T00:00:00Z") {
+            .Err(.Config(.InvalidName)) => ()
+            _ => assert false
+        }
+    }
+}
+
+test "store: upsert_ca enforces at most one active signing CA atomically" {
+    let migs = migrations()
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: move migs) } {
+        let base = TrustedCaRecord {
+            id: "ca-a",
+            subject_dn: "CN=CA A",
+            sha256_hex: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            cert_pem: "pem-a",
+            is_signing: true,
+            active: true,
+            not_before: "2026-01-01T00:00:00Z",
+            not_after: "2036-01-01T00:00:00Z",
+            created_at: "2026-01-01T00:00:00Z",
+        }
+        upsert_ca(base)?
+        upsert_ca(TrustedCaRecord {
+            id: "ca-b",
+            subject_dn: "CN=CA B",
+            sha256_hex: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            cert_pem: "pem-b",
+            is_signing: true,
+            active: true,
+            not_before: "2026-01-01T00:00:00Z",
+            not_after: "2036-01-01T00:00:00Z",
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        let (n1, id1) = count_signing_cas(list_cas()?)
+        assert n1 == 1
+        assert id1 == "ca-b"
+
+        // A non-signing update leaves the active signing CA unchanged.
+        upsert_ca(TrustedCaRecord {
+            id: "ca-c",
+            subject_dn: "CN=CA C",
+            sha256_hex: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            cert_pem: "pem-c",
+            is_signing: false,
+            active: true,
+            not_before: "2026-01-01T00:00:00Z",
+            not_after: "2036-01-01T00:00:00Z",
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        let (n2, id2) = count_signing_cas(list_cas()?)
+        assert n2 == 1
+        assert id2 == "ca-b"
+
+        // Promoting A to signing demotes B in the same transaction.
+        upsert_ca(TrustedCaRecord {
+            id: "ca-a",
+            subject_dn: "CN=CA A",
+            sha256_hex: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            cert_pem: "pem-a",
+            is_signing: true,
+            active: true,
+            not_before: "2026-01-01T00:00:00Z",
+            not_after: "2036-01-01T00:00:00Z",
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        let (n3, id3) = count_signing_cas(list_cas()?)
+        assert n3 == 1
+        assert id3 == "ca-a"
+    }
+}
+
+test "store: gateway settings updates only trim audit ring when audit_max_rows shrinks" {
+    let migs = migrations()
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: move migs) } {
+        let s = get_gateway_settings()?
+        let ring120 = GatewaySettings {
+            id: 1,
+            server_name: s.server_name,
+            max_output_bytes: s.max_output_bytes,
+            tailscale_enabled: false,
+            allow_command_mutations: true,
+            audit_max_rows: 120,
+            audit_next_seq: 1,
+        }
+        upsert_gateway_settings(ring120)?
+        for i in 1u64..121u64 {
+            let _ = append_audit_event(make_audit_input(i, "tool_call", "ok", .Some("pr-ring")))?
+        }
+        assert get_overview_counts()?.audit_events == 120
+
+        // Non-shrinking updates preserve all ring rows.
+        let same = GatewaySettings {
+            id: 1,
+            server_name: "homelab-obs-renamed",
+            max_output_bytes: 65_536,
+            tailscale_enabled: true,
+            allow_command_mutations: false,
+            audit_max_rows: 120,
+            audit_next_seq: 121,
+        }
+        upsert_gateway_settings(same)?
+        assert get_overview_counts()?.audit_events == 120
+        let larger = GatewaySettings {
+            id: 1,
+            server_name: "homelab-obs-renamed",
+            max_output_bytes: 65_536,
+            tailscale_enabled: true,
+            allow_command_mutations: false,
+            audit_max_rows: 150,
+            audit_next_seq: 121,
+        }
+        upsert_gateway_settings(larger)?
+        assert get_overview_counts()?.audit_events == 120
+
+        // Shrinking to the 100-row floor trims slots >= 100.
+        let smaller = GatewaySettings {
+            id: 1,
+            server_name: "homelab-obs-renamed",
+            max_output_bytes: 65_536,
+            tailscale_enabled: true,
+            allow_command_mutations: false,
+            audit_max_rows: 100,
+            audit_next_seq: 121,
+        }
+        upsert_gateway_settings(smaller)?
+        assert get_overview_counts()?.audit_events == 100
+    }
+}
+
+test "store: file-backed audit ring keeps .db/-wal/-shm bounded across wraps" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "homelab-ring")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let db_path = tmp.join("ring.db")?
+        let wal_path = tmp.join("ring.db-wal")?
+        let shm_path = tmp.join("ring.db-shm")?
+
+        provide { sql.sqlite.Open(db_path, readers: 1, busy_ms: 2_000) } {
+            assert init_schema()? == 1
+            let s = get_gateway_settings()?
+            let ring100 = GatewaySettings {
+                id: 1,
+                server_name: s.server_name,
+                max_output_bytes: s.max_output_bytes,
+                tailscale_enabled: s.tailscale_enabled,
+                allow_command_mutations: s.allow_command_mutations,
+                audit_max_rows: 100,
+                audit_next_seq: s.audit_next_seq,
+            }
+            upsert_gateway_settings(ring100)?
+
+            // First 150 writes: 1.5 full ring wraps.
+            for i in 1u64..151u64 {
+                let rec = append_audit_event(make_audit_input(i, "tool_call", "ok", .Some("pr-ring")))?
+                assert rec.seq == i
+            }
+            let _ckpt1 = sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?
+            let db1 = match stat_mtime_and_len(db_path)? {
+                .Some((len, _)) => len,
+                .None => 0u64,
+            }
+            let wal1 = match stat_mtime_and_len(wal_path)? {
+                .Some((len, _)) => len,
+                .None => 0u64,
+            }
+            let shm1 = match stat_mtime_and_len(shm_path)? {
+                .Some((len, _)) => len,
+                .None => 0u64,
+            }
+            assert get_overview_counts()?.audit_events == 100
+
+            // Another 300 writes across 3 full ring wraps.
+            for i in 151u64..451u64 {
+                let rec = append_audit_event(make_audit_input(i, "tool_call", "ok", .Some("pr-ring")))?
+                assert rec.seq == i
+            }
+            let _ckpt2 = sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?
+            let db2 = match stat_mtime_and_len(db_path)? {
+                .Some((len, _)) => len,
+                .None => 0u64,
+            }
+            let wal2 = match stat_mtime_and_len(wal_path)? {
+                .Some((len, _)) => len,
+                .None => 0u64,
+            }
+            let shm2 = match stat_mtime_and_len(shm_path)? {
+                .Some((len, _)) => len,
+                .None => 0u64,
+            }
+            assert get_overview_counts()?.audit_events == 100
+
+            // Cursor pagination across wrap stays monotonic 450..351.
+            let collected: Vec<u64> = []
+            let cursor: Option<u64> = .None
+            while true {
+                let page = list_audit_events(AuditFilter { before_seq: cursor, limit: 17 })?
+                if page.is_empty() { break }
+                for ev in page {
+                    collected.push(ev.seq)
+                }
+                let last_seq = page[page.len() - 1].seq
+                cursor = .Some(last_seq)
+            }
+            assert collected.len() == 100
+            for idx in 0u64..100u64 {
+                assert collected[idx] == 450u64 - idx
+            }
+
+            let total1 = db1 + wal1 + shm1
+            let total2 = db2 + wal2 + shm2
+            // File sizes stay bounded (fixed slots reused); 300 extra writes must not
+            // grow the DB/WAL/SHM files linearly with total write count.
+            assert total2 <= total1 + 65_536
+            assert total2 < total1 * 2
+        }
+    }
 }

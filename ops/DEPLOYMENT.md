@@ -107,6 +107,18 @@ sudo -u homelab-mcp homelab-mcp break-glass \
 sudo -u homelab-mcp shred -u "$RESET_FILE"
 ```
 
+### Admin actions and command-mutation lock
+
+Gateway admin API authorization uses the canonical actions `admin:clients:manage`, `admin:certs:issue`, `admin:certs:revoke`, `admin:upstreams:manage`, `admin:iam:manage`, `admin:audit:read`, and `admin:auth:configure`. Read-only GET endpoints also accept `admin:<resource>:read` (and `admin:auth:read`); `admin:*` and `admin:<resource>:*` wildcards remain supported. Treat `admin:upstreams:manage` and `config import` (`POST /api/v1/config/import`) as host-command-equivalent permissions because they can change probes and upstream commands.
+
+To lock command-mutating operations off regardless of the SQLite `gateway_settings.allow_command_mutations` value, set `"allow_command_mutations": false` in `/etc/homelab-mcp/gateway.json`, or update SQLite directly from the local CLI:
+
+```sh
+sudo -u homelab-mcp homelab-mcp settings set \
+  --db /var/lib/homelab-mcp/gateway.db \
+  --allow-command-mutations false
+```
+
 ## Import configuration and modules
 
 Validate and import an existing `ObsConfig` JSON file:

@@ -482,14 +482,27 @@ pub fn emit_audit_event(
     let fallback = ev.clone()
     if throttle_auth_fail {
         let now_ns = std.sys.Clock.now()
-        let allowed = std.sync.Shared.with_mutex(state.auth_fail_audit_limiter, |mut lim: ratelimit.Limiter| -> bool {
-            lim.allow(now_ns)
-        })
-        if !allowed {
-            // Bound stderr logging under unauthenticated floods as well as SQLite writes.
-            let stderr_allowed = std.sync.Shared.with_mutex(state.auth_fail_stderr_limiter, |mut lim: ratelimit.Limiter| -> bool {
+        let is_admin_plane = ev.plane == "admin"
+        let allowed = if is_admin_plane {
+            std.sync.Shared.with_mutex(state.admin_auth_fail_audit_limiter, |mut lim: ratelimit.Limiter| -> bool {
                 lim.allow(now_ns)
             })
+        } else {
+            std.sync.Shared.with_mutex(state.mcp_auth_fail_audit_limiter, |mut lim: ratelimit.Limiter| -> bool {
+                lim.allow(now_ns)
+            })
+        }
+        if !allowed {
+            // Bound stderr logging under unauthenticated floods as well as SQLite writes.
+            let stderr_allowed = if is_admin_plane {
+                std.sync.Shared.with_mutex(state.admin_auth_fail_stderr_limiter, |mut lim: ratelimit.Limiter| -> bool {
+                    lim.allow(now_ns)
+                })
+            } else {
+                std.sync.Shared.with_mutex(state.mcp_auth_fail_stderr_limiter, |mut lim: ratelimit.Limiter| -> bool {
+                    lim.allow(now_ns)
+                })
+            }
             if stderr_allowed {
                 emit_audit_json_fallback(move fallback)
             }

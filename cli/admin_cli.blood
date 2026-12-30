@@ -523,6 +523,7 @@ pub fn root_help_text() -> str {
       module           Manage built-in observability modules (resolvers, prom, proxmox, probes, tailscale)
       role             Manage RBAC roles, allow/deny policy rules, and role assignments
       iam              Evaluate effective IAM policy decisions
+      settings         Read or update gateway settings (e.g. allow_command_mutations lock)
       audit            Inspect cursor-paginated audit events
       backup           Checkpoint SQLite WAL and create an atomic 0600 backup
       version          Print version information
@@ -636,11 +637,21 @@ pub fn group_help_text(group: str) -> Option<str> {
               homelab-mcp role deny --role <role_id> --action <action> [--id <rule_id>] [--targets <t1,t2>] [--db <path>] [--json]
               homelab-mcp role assign --principal <principal_id> --role <role_id> [--db <path>] [--json]
               homelab-mcp role unassign --principal <principal_id> --role <role_id> [--db <path>] [--json]
+
+            Canonical admin actions: admin:clients:manage, admin:certs:issue, admin:certs:revoke,
+              admin:upstreams:manage, admin:iam:manage, admin:audit:read, admin:auth:configure.
+              Read-only GETs also accept admin:<res>:read (e.g. admin:clients:read, admin:auth:read).
+              Wildcards admin:* and admin:<res>:* are supported.
             """)
         "iam" => .Some("""
             Usage:
               homelab-mcp iam evaluate --principal <id> --action <action> [--plane mcp|admin]
                   [--target <t>] [--mutating] [--db <path>] [--json]
+            """)
+        "settings" => .Some("""
+            Usage:
+              homelab-mcp settings get [--db <path>] [--json]
+              homelab-mcp settings set --allow-command-mutations true|false [--db <path>] [--json]
             """)
         "audit" => .Some("""
             Usage:
@@ -1545,6 +1556,26 @@ pub fn evaluate_iam_in_db(
             deny_reason: .Some(deny_reason_to_str(reason)),
             rule_id,
         }
+    }
+}
+
+pub fn set_allow_command_mutations_in_db(enabled: bool) -> homelab_obs_store.GatewaySettings needs { sql.Db, sql.sqlite.Sqlite } fails { CliError } {
+    let cur = match try homelab_obs_store.get_gateway_settings() {
+        .Ok(s) => move s
+        .Err(e) => fail map_store_err("get gateway settings", e)
+    }
+    let upd = homelab_obs_store.GatewaySettings {
+        id: cur.id,
+        server_name: cur.server_name,
+        max_output_bytes: cur.max_output_bytes,
+        tailscale_enabled: cur.tailscale_enabled,
+        allow_command_mutations: enabled,
+        audit_max_rows: cur.audit_max_rows,
+        audit_next_seq: cur.audit_next_seq,
+    }
+    match try homelab_obs_store.upsert_gateway_settings(upd.clone()) {
+        .Ok(_) => upd
+        .Err(e) => fail map_store_err("update gateway settings", e)
     }
 }
 
@@ -3535,6 +3566,82 @@ priv fn cmd_iam(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process, 
     }
 }
 
+priv fn cmd_settings(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CliError } {
+    if args.positionals.len() < 2 {
+        fail usage_err("settings requires a subcommand: get or set")
+    }
+    let sub = args.positionals[1]
+    match sub {
+        "get" => {
+            check_allowed_flags(args, [])?
+            let db_path = resolve_db_path(args.db_path)?
+            ensure_parent_dir(db_path)?
+            let settings = try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    match try homelab_obs_store.get_gateway_settings() {
+                        .Ok(s) => move s
+                        .Err(e) => fail map_store_err("get gateway settings", e)
+                    }
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(settings))
+            } else {
+                println_out("server_name=${settings.server_name}")
+                println_out("max_output_bytes=${settings.max_output_bytes}")
+                println_out("tailscale_enabled=${settings.tailscale_enabled}")
+                println_out("allow_command_mutations=${settings.allow_command_mutations}")
+                println_out("audit_max_rows=${settings.audit_max_rows}")
+                println_out("audit_next_seq=${settings.audit_next_seq}")
+            }
+        }
+        "set" => {
+            check_allowed_flags(args, ["allow-command-mutations"])?
+            let raw = flag_req(args, "allow-command-mutations")?
+            let enabled = parse_bool_str(raw, "allow-command-mutations")?
+            let db_path = resolve_db_path(args.db_path)?
+            ensure_parent_dir(db_path)?
+            let updated = try {
+                provide { sql.sqlite.Open(db_path, readers: 0, busy_ms: 5_000) } {
+                    enforce_sqlite_db_mode_0600(db_path)?
+                    match try homelab_obs_store.init_schema() {
+                        .Ok(_) => ()
+                        .Err(e) => fail map_store_err("init schema", e)
+                    }
+                    let out = set_allow_command_mutations_in_db(enabled)?
+                    emit_cli_audit(
+                        "admin_mutation",
+                        .None,
+                        .None,
+                        "admin:settings:set",
+                        .Some("allow_command_mutations=$enabled"),
+                        "allow",
+                        "ok",
+                    )?
+                    move out
+                }
+            } catch {
+                CliError { message, exit_code } => fail CliError { message, exit_code }
+                e => fail map_store_err("open database", homelab_obs_store.map_sql_error(e))
+            }
+            if args.json {
+                println_out(std.json.encode(updated))
+            } else {
+                println_out("Updated allow_command_mutations=${updated.allow_command_mutations}")
+            }
+        }
+        _ => fail usage_err("unknown settings subcommand: $sub (expected get or set)")
+    }
+}
+
 priv fn cmd_audit(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CliError } {
     if args.positionals.len() < 2 {
         fail usage_err("audit requires a subcommand: list")
@@ -3753,6 +3860,10 @@ pub fn dispatch_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env
             }
             "iam" => {
                 cmd_iam(args)?
+                return 0
+            }
+            "settings" => {
+                cmd_settings(args)?
                 return 0
             }
             "audit" => {

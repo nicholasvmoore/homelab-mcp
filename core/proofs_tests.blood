@@ -259,6 +259,32 @@ test "proof: split_upstream_tool rejects malformed names and splits valid ones" 
     assert split_upstream_tool("-bad__tool").is_none()
 }
 
+test "proof: validate_config rejects reserved built-in tool names in upstream allowed_tools" {
+    let reserved: [str] = ["dns_probe", "prom_query", "run_probe", "proxmox_inventory", "tailnet_status"]
+    for name in reserved {
+        let bad = ObsConfig {
+            upstreams: [
+                UpstreamConfig {
+                    name: "forgejo",
+                    command: "/usr/local/bin/forgejo-mcp-rs",
+                    allowed_tools: [name.clone()],
+                },
+            ],
+        }
+        assert (try validate_config(bad)).is_err()
+    }
+    let ok = ObsConfig {
+        upstreams: [
+            UpstreamConfig {
+                name: "forgejo",
+                command: "/usr/local/bin/forgejo-mcp-rs",
+                allowed_tools: ["list_prs", "dns_probe_v2"],
+            },
+        ],
+    }
+    validate_config(ok)?
+}
+
 test "proof: validate_config accepts valid upstreams and rejects bad timeouts or names" {
     let ok_cfg = ObsConfig {
         upstreams: [

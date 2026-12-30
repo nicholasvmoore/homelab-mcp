@@ -207,6 +207,9 @@ pub fn upsert_gateway_settings(s: GatewaySettings) needs { sql.Db, sql.sqlite.Sq
     }
     try {
         sql.tx_write(|mut tx: sql.Tx| -> () {
+            let old_max_i: i64 = tx.scalar<i64>(sql"""
+                SELECT COALESCE((SELECT audit_max_rows FROM gateway_settings WHERE id = 1), 0)
+            """)?
             let _ = tx.exec(sql"""
                 INSERT INTO gateway_settings (
                     id, server_name, max_output_bytes, tailscale_enabled,
@@ -222,13 +225,21 @@ pub fn upsert_gateway_settings(s: GatewaySettings) needs { sql.Db, sql.sqlite.Sq
                     allow_command_mutations = excluded.allow_command_mutations,
                     audit_max_rows = excluded.audit_max_rows
             """)?
-            let _ = tx.exec(sql"""
-                DELETE FROM audit_events WHERE slot >= ${s.audit_max_rows}
-            """)?
+            // Only trim overflow ring slots when the ring actually shrinks; settings
+            // updates that keep or grow audit_max_rows must not churn audit_events.
+            if old_max_i > 0 && s.audit_max_rows < old_max_i.to_u64() {
+                let _ = tx.exec(sql"""
+                    DELETE FROM audit_events WHERE slot >= ${s.audit_max_rows}
+                """)?
+            }
         })?
     } catch {
         e => fail map_sql_error(e)
     }
+}
+
+pub fn update_gateway_settings(s: GatewaySettings) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    upsert_gateway_settings(s)?
 }
 
 // --- ObsConfig Import / Export ---
@@ -253,6 +264,13 @@ pub fn import_obs_config(cfg: homelab_obs_core.ObsConfig, now_ts: str) needs { s
                     max_output_bytes = excluded.max_output_bytes,
                     tailscale_enabled = excluded.tailscale_enabled
             """)?
+
+            // True replace semantics for ObsConfig-owned tables: remove rows omitted
+            // from the incoming config before inserting the new set.
+            let _ = tx.exec(sql"DELETE FROM resolvers")?
+            let _ = tx.exec(sql"DELETE FROM prometheus_instances")?
+            let _ = tx.exec(sql"DELETE FROM proxmox_nodes")?
+            let _ = tx.exec(sql"DELETE FROM named_probes")?
 
             for i in 0..cfg.resolvers.len() {
                 let r = cfg.resolvers[i]
@@ -296,6 +314,25 @@ pub fn import_obs_config(cfg: homelab_obs_core.ObsConfig, now_ts: str) needs { s
                 """)?
             }
 
+            // Delete stdio upstreams omitted from the incoming ObsConfig while
+            // leaving streamable_http upstreams (not represented in ObsConfig) intact.
+            let existing_up = tx.query_as<SingleStrRow>(sql"""
+                SELECT id AS val FROM upstreams WHERE transport = 'stdio' ORDER BY id ASC
+            """)?
+            for eu in existing_up {
+                let keep = false
+                for i in 0..cfg.upstreams.len() {
+                    if cfg.upstreams[i].name == eu.val {
+                        keep = true
+                        break
+                    }
+                }
+                if !keep {
+                    let _ = tx.exec(sql"DELETE FROM tools WHERE upstream_id = ${eu.val}")?
+                    let _ = tx.exec(sql"DELETE FROM upstreams WHERE id = ${eu.val}")?
+                }
+            }
+
             for i in 0..cfg.upstreams.len() {
                 let u = cfg.upstreams[i]
                 let args_json = std.json.encode(u.args)
@@ -317,6 +354,29 @@ pub fn import_obs_config(cfg: homelab_obs_core.ObsConfig, now_ts: str) needs { s
                         enabled = excluded.enabled,
                         updated_at = excluded.updated_at
                 """)?
+
+                // Drop tool rows omitted from the incoming allowed_tools list so
+                // export_obs_config round-trips the exact imported config.
+                let existing_tools = tx.query_as<SingleStrRow>(sql"""
+                    SELECT tool_name AS val FROM tools
+                    WHERE upstream_id = ${u.name}
+                    ORDER BY tool_name ASC
+                """)?
+                for et in existing_tools {
+                    let allowed = false
+                    for k in 0..u.allowed_tools.len() {
+                        if u.allowed_tools[k] == et.val {
+                            allowed = true
+                            break
+                        }
+                    }
+                    if !allowed {
+                        let _ = tx.exec(sql"""
+                            DELETE FROM tools
+                            WHERE upstream_id = ${u.name} AND tool_name = ${et.val}
+                        """)?
+                    }
+                }
 
                 for k in 0..u.allowed_tools.len() {
                     let tool_name = u.allowed_tools[k]
@@ -436,23 +496,35 @@ pub fn export_obs_config() -> homelab_obs_core.ObsConfig needs { sql.Db, sql.sql
 // --- Trusted CAs ---
 
 pub fn upsert_ca(ca: TrustedCaRecord) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
-    let _ = exec_q(sql"""
-        INSERT INTO trusted_cas (
-            id, subject_dn, sha256_hex, cert_pem, is_signing, active,
-            not_before, not_after, created_at
-        ) VALUES (
-            ${ca.id}, ${ca.subject_dn}, ${ca.sha256_hex}, ${ca.cert_pem},
-            ${ca.is_signing}, ${ca.active}, ${ca.not_before}, ${ca.not_after}, ${ca.created_at}
-        )
-        ON CONFLICT(id) DO UPDATE SET
-            subject_dn = excluded.subject_dn,
-            sha256_hex = excluded.sha256_hex,
-            cert_pem = excluded.cert_pem,
-            is_signing = excluded.is_signing,
-            active = excluded.active,
-            not_before = excluded.not_before,
-            not_after = excluded.not_after
-    """)?
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            if ca.is_signing {
+                // Enforce at most one active signing CA atomically in the same write tx.
+                let _ = tx.exec(sql"""
+                    UPDATE trusted_cas SET is_signing = 0 WHERE id != ${ca.id}
+                """)?
+            }
+            let _ = tx.exec(sql"""
+                INSERT INTO trusted_cas (
+                    id, subject_dn, sha256_hex, cert_pem, is_signing, active,
+                    not_before, not_after, created_at
+                ) VALUES (
+                    ${ca.id}, ${ca.subject_dn}, ${ca.sha256_hex}, ${ca.cert_pem},
+                    ${ca.is_signing}, ${ca.active}, ${ca.not_before}, ${ca.not_after}, ${ca.created_at}
+                )
+                ON CONFLICT(id) DO UPDATE SET
+                    subject_dn = excluded.subject_dn,
+                    sha256_hex = excluded.sha256_hex,
+                    cert_pem = excluded.cert_pem,
+                    is_signing = excluded.is_signing,
+                    active = excluded.active,
+                    not_before = excluded.not_before,
+                    not_after = excluded.not_after
+            """)?
+        })?
+    } catch {
+        e => fail map_sql_error(e)
+    }
 }
 
 pub fn list_cas() -> Vec<TrustedCaRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
@@ -747,6 +819,9 @@ pub fn upsert_tool(t: ToolRecord) needs { sql.Db, sql.sqlite.Sqlite } fails { St
     if t.tool_name.contains("__") {
         fail .Config(.InvalidName)
     }
+    if homelab_obs_core.is_reserved_builtin_tool(t.tool_name) {
+        fail .Config(.InvalidName)
+    }
     let _ = exec_q(sql"""
         INSERT INTO tools (
             upstream_id, tool_name, allowlisted, access_class,
@@ -766,6 +841,9 @@ pub fn upsert_tool(t: ToolRecord) needs { sql.Db, sql.sqlite.Sqlite } fails { St
 }
 
 pub fn set_tool_allowlisted(upstream_id: str, tool_name: str, allowlisted: bool) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    if homelab_obs_core.is_reserved_builtin_tool(tool_name) {
+        fail .Config(.InvalidName)
+    }
     exec_q(sql"""
         UPDATE tools
         SET allowlisted = $allowlisted
@@ -1218,19 +1296,19 @@ pub fn prune_expired_sessions(now_s: i64) -> i64 needs { sql.Db, sql.sqlite.Sqli
 /// Scrub and bound an AuditEventInput with the exact same control-char neutralization,
 /// secret redaction, and field length caps used by persisted audit ring rows.
 pub fn sanitize_audit_record_fallback(ev: AuditEventInput) -> AuditRecord {
-    let (ts, t1, r1) = scrub_audit_str(ev.ts, 64)
-    let (event_id, t2, r2) = scrub_audit_str(ev.event_id, 128)
-    let (plane, t3, r3) = scrub_audit_str(ev.plane, 32)
-    let (event_type, t4, r4) = scrub_audit_str(ev.event_type, 64)
-    let (principal_id, t5, r5) = scrub_audit_opt(ev.principal_id, 128)
-    let (auth_method, t6, r6) = scrub_audit_opt(ev.auth_method, 32)
-    let (cred_id, t7, r7) = scrub_audit_opt(ev.cred_id, 32)
-    let (action, t8, r8) = scrub_audit_str(ev.action, 128)
-    let (target, t9, r9) = scrub_audit_opt(ev.target, 256)
-    let (decision, t10, r10) = scrub_audit_str(ev.decision, 32)
-    let (deny_reason, t11, r11) = scrub_audit_opt(ev.deny_reason, 128)
-    let (rule_id, t12, r12) = scrub_audit_opt(ev.rule_id, 128)
-    let (outcome, t13, r13) = scrub_audit_str(ev.outcome, 64)
+    let (ts, t1, r1) = scrub_audit_str(ev.ts, homelab_obs_core.AUDIT_MAX_TS_BYTES)
+    let (event_id, t2, r2) = scrub_audit_str(ev.event_id, homelab_obs_core.AUDIT_MAX_EVENT_ID_BYTES)
+    let (plane, t3, r3) = scrub_audit_str(ev.plane, homelab_obs_core.AUDIT_MAX_PLANE_BYTES)
+    let (event_type, t4, r4) = scrub_audit_str(ev.event_type, homelab_obs_core.AUDIT_MAX_EVENT_TYPE_BYTES)
+    let (principal_id, t5, r5) = scrub_audit_opt(ev.principal_id, homelab_obs_core.AUDIT_MAX_PRINCIPAL_ID_BYTES)
+    let (auth_method, t6, r6) = scrub_audit_opt(ev.auth_method, homelab_obs_core.AUDIT_MAX_AUTH_METHOD_BYTES)
+    let (cred_id, t7, r7) = scrub_audit_opt(ev.cred_id, homelab_obs_core.AUDIT_MAX_CRED_ID_BYTES)
+    let (action, t8, r8) = scrub_audit_str(ev.action, homelab_obs_core.AUDIT_MAX_ACTION_BYTES)
+    let (target, t9, r9) = scrub_audit_opt(ev.target, homelab_obs_core.AUDIT_MAX_TARGET_BYTES)
+    let (decision, t10, r10) = scrub_audit_str(ev.decision, homelab_obs_core.AUDIT_MAX_DECISION_BYTES)
+    let (deny_reason, t11, r11) = scrub_audit_opt(ev.deny_reason, homelab_obs_core.AUDIT_MAX_DENY_REASON_BYTES)
+    let (rule_id, t12, r12) = scrub_audit_opt(ev.rule_id, homelab_obs_core.AUDIT_MAX_RULE_ID_BYTES)
+    let (outcome, t13, r13) = scrub_audit_str(ev.outcome, homelab_obs_core.AUDIT_MAX_OUTCOME_BYTES)
     let truncated = ev.truncated || t1 || t2 || t3 || t4 || t5 || t6 || t7 || t8 || t9 || t10 || t11 || t12 || t13
     let redacted = ev.redacted || r1 || r2 || r3 || r4 || r5 || r6 || r7 || r8 || r9 || r10 || r11 || r12 || r13
     AuditRecord {

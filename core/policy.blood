@@ -393,3 +393,110 @@ pub fn filter_allowed_tool_names(
     }
     move out
 }
+
+/// Configured target names for built-in target-scoped tools.
+/// Returns `.None` for tools that are not target-scoped.
+priv fn builtin_configured_targets(tool_name: str, obs_cfg: ObsConfig) -> Option<Vec<str>> {
+    if tool_name == "dns_probe" {
+        let out: Vec<str> = []
+        for i in 0..obs_cfg.resolvers.len() {
+            out.push(obs_cfg.resolvers[i].name.clone())
+        }
+        return .Some(move out)
+    }
+    if tool_name == "prom_query" {
+        let out: Vec<str> = []
+        for i in 0..obs_cfg.prometheus.len() {
+            out.push(obs_cfg.prometheus[i].name.clone())
+        }
+        return .Some(move out)
+    }
+    if tool_name == "proxmox_inventory" {
+        let out: Vec<str> = []
+        for i in 0..obs_cfg.proxmox.len() {
+            out.push(obs_cfg.proxmox[i].name.clone())
+        }
+        return .Some(move out)
+    }
+    if tool_name == "run_probe" {
+        let out: Vec<str> = []
+        for i in 0..obs_cfg.probes.len() {
+            out.push(obs_cfg.probes[i].name.clone())
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+/// Filter tool names for `tools/list` so visibility agrees with concrete
+/// `tools/call` authorization against the active `ObsConfig`.
+///
+/// Target-scoped built-in tools (`dns_probe`, `prom_query`, `proxmox_inventory`,
+/// `run_probe`) are listed only when `evaluate_policy` allows at least one
+/// configured target. Non-targeted tools are evaluated with `target: .None`.
+/// Fails closed if `tool_names` and `access_classes` lengths differ.
+pub fn filter_callable_tool_names(
+    principal: Principal,
+    effective_roles: Vec<Role>,
+    obs_cfg: ObsConfig,
+    tool_names: Vec<str>,
+    access_classes: Vec<ToolAccessClass>,
+    global_max_bytes: u64,
+    global_max_timeout_s: u64,
+) -> Vec<str> {
+    if tool_names.len() != access_classes.len() {
+        return []
+    }
+    let out: Vec<str> = []
+    for i in 0..tool_names.len() {
+        let name = tool_names[i]
+        let action = "tool:$name"
+        let cls = access_classes[i]
+        let callable = match builtin_configured_targets(name, obs_cfg) {
+            .None => {
+                match evaluate_policy(
+                    principal,
+                    effective_roles,
+                    AuthzRequest { plane: .Mcp, action: action.clone(), access_class: cls, target: .None },
+                    global_max_bytes,
+                    global_max_timeout_s,
+                ) {
+                    .Allow { .. } => true
+                    .Deny { .. } => false
+                }
+            }
+            .Some(targets) => {
+                if targets.is_empty() {
+                    false
+                } else {
+                    let any_allowed = false
+                    for j in 0..targets.len() {
+                        match evaluate_policy(
+                            principal,
+                            effective_roles,
+                            AuthzRequest {
+                                plane: .Mcp,
+                                action: action.clone(),
+                                access_class: cls,
+                                target: .Some(targets[j].clone()),
+                            },
+                            global_max_bytes,
+                            global_max_timeout_s,
+                        ) {
+                            .Allow { .. } => {
+                                any_allowed = true
+                                break
+                            }
+                            .Deny { .. } => ()
+                        }
+                    }
+                    any_allowed
+                }
+            }
+        }
+        if callable {
+            out.push(name.clone())
+        }
+    }
+    move out
+}

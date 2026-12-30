@@ -65,12 +65,13 @@ test "cli: help texts and version JSON schema" {
     assert root.contains("break-glass")
     assert root.contains("connect")
     assert root.contains("iam")
+    assert root.contains("settings")
     assert root.contains("backup")
 
     let groups: [str] = [
         "stdio", "connect", "serve", "bootstrap", "break-glass",
         "config", "ca", "client", "cert", "upstream", "module",
-        "role", "iam", "audit", "backup", "version",
+        "role", "iam", "settings", "audit", "backup", "version",
     ]
     for g in groups {
         assert group_help_text(g).is_some()
@@ -374,6 +375,20 @@ test "cli: bootstrap, break-glass, last-admin protection, and iam evaluate end-t
     }
 }
 
+test "cli: settings set toggles allow_command_mutations in SQLite" {
+    let migs = homelab_obs_store.migrations()
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: move migs) } {
+        let initial = homelab_obs_store.get_gateway_settings()?
+        assert initial.allow_command_mutations
+        let disabled = set_allow_command_mutations_in_db(false)?
+        assert !disabled.allow_command_mutations
+        assert !homelab_obs_store.get_gateway_settings()?.allow_command_mutations
+        let enabled = set_allow_command_mutations_in_db(true)?
+        assert enabled.allow_command_mutations
+        assert homelab_obs_store.get_gateway_settings()?.allow_command_mutations
+    }
+}
+
 test "cli: dispatch_cli exit codes for serve, version, help, and unknown command" {
     provide {
         std.sys.SystemStdio,
@@ -391,6 +406,8 @@ test "cli: dispatch_cli exit codes for serve, version, help, and unknown command
         assert dispatch_cli(["version", "--json"]) == 0
         assert dispatch_cli(["--help"]) == 0
         assert dispatch_cli(["ca", "--help"]) == 0
+        assert dispatch_cli(["settings"]) == 2
+        assert dispatch_cli(["settings", "set"]) == 2
         assert dispatch_cli(["definitely-not-a-command"]) == 2
     }
 }

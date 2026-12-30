@@ -42,7 +42,7 @@ The single `homelab-mcp` binary also includes local administration, PKI, IAM, an
 - `config import|export|validate`: validate and sync `ObsConfig` JSON with the SQLite store.
 - `ca show|import|init-local|crl`: import an existing CA certificate, create a local EC P-256 CA, and export CRLs.
 - `client`, `cert`, `role`, and `iam evaluate`: manage principals, sign CSRs or issue `0600` PKCS#12 bundles, manage RBAC policies with last-admin protection, and evaluate policy decisions.
-- `upstream`, `module`, `audit list`, and `backup`: configure external upstreams, built-in observability modules, inspect the audit ring buffer, and create atomic `0600` SQLite backups.
+- `upstream`, `module`, `settings get|set`, `audit list`, and `backup`: configure external upstreams, built-in observability modules, lock or inspect `allow_command_mutations`, inspect the audit ring buffer, and create atomic `0600` SQLite backups.
 - `connect`: bridge a local stdio MCP client to a remote mTLS gateway over `/usr/bin/curl`.
 - `serve --config <path>`: run the persistent loopback HTTP gateway (Streamable HTTP `/mcp`, `/api/v1`, and embedded Style G admin UI). The gateway listens on `127.0.0.1` only and expects an external TLS/mTLS reverse proxy (Caddy) to terminate TLS and inject `X-Proxy-Secret` + `Client-Cert`.
 
@@ -58,6 +58,9 @@ See [ops/DEPLOYMENT.md](ops/DEPLOYMENT.md) for the single-binary release build, 
 - `ca_cert_path` / `ca_key_path`: optional CA paths for PKI operations.
 - `allowed_origins` / `allowed_hosts`: strict Origin/Host allowlists.
 - `admin_ui_enabled`: serves the embedded Style G UI when `true`.
+- `allow_command_mutations`: optional config lock; `false` forces command-mutating operations OFF regardless of the SQLite `gateway_settings.allow_command_mutations` value.
+
+Canonical admin actions are `admin:clients:manage`, `admin:certs:issue`, `admin:certs:revoke`, `admin:upstreams:manage`, `admin:iam:manage`, `admin:audit:read`, and `admin:auth:configure`; read-only GETs also accept `admin:<resource>:read`, and `admin:*` / `admin:<resource>:*` wildcards remain supported.
 
 The gateway uses no unaudited Blood TLS/JWT APIs; TLS/mTLS is terminated by Caddy with an operator-provided CA.
 
