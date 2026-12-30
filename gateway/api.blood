@@ -2405,8 +2405,26 @@ pub fn api_config_import(
         .Ok(s) => move s
         .Err(_) => return api_error(500u16, "store_error", "failed to read settings")
     }
-    if !command_mutations_enabled(state, settings) && (!cfg.probes.is_empty() || !cfg.upstreams.is_empty()) {
-        return api_error(403u16, "command_mutations_disabled", "command mutations are disabled")
+    if !command_mutations_enabled(state, settings) {
+        if !cfg.probes.is_empty() || !cfg.upstreams.is_empty() {
+            return api_error(403u16, "command_mutations_disabled", "command mutations are disabled")
+        }
+        let existing_probes = match try homelab_obs_store.list_probes() {
+            .Ok(ps) => move ps
+            .Err(_) => return api_error(500u16, "store_error", "failed to read probes")
+        }
+        if !existing_probes.is_empty() {
+            return api_error(403u16, "command_mutations_disabled", "command mutations are disabled")
+        }
+        let existing_upstreams = match try homelab_obs_store.list_upstreams() {
+            .Ok(us) => move us
+            .Err(_) => return api_error(500u16, "store_error", "failed to read upstreams")
+        }
+        for i in 0..existing_upstreams.len() {
+            if existing_upstreams[i].transport == "stdio" {
+                return api_error(403u16, "command_mutations_disabled", "command mutations are disabled")
+            }
+        }
     }
     match try homelab_obs_store.import_obs_config(cfg, now_rfc3339()) {
         .Ok(_) => ()

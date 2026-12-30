@@ -1409,10 +1409,21 @@ test "gateway: allow_command_mutations=false rejects upstream and probe deletes"
 
             let del_probe = http.Call.execute(
                 http.ClientRequest.delete("http://127.0.0.1/api/v1/modules/probes/probe-mut")
-                    .with_header("Cookie", cookie_val)?
-                    .with_header("X-CSRF-Token", csrf)?,
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?,
             )?
             assert del_probe.status == 403u16
+
+            // True-replace config import with empty probes/upstreams must not bypass the lock to wipe stored commands.
+            let empty_import = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/config/import")
+                    .with_header("Cookie", cookie_val)?
+                    .with_header("X-CSRF-Token", csrf)?
+                    .with_json_body(r#"{"probes":[],"upstreams":[]}"#),
+            )?
+            assert empty_import.status == 403u16
+            assert homelab_obs_store.get_upstream("up-mut")?.is_some()
+            assert homelab_obs_store.list_probes()?.len() == 1u64
             assert homelab_obs_store.list_probes()?.len() == 1
         }
     }
