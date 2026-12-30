@@ -100,6 +100,12 @@ test "store: ObsConfig import and export round-trip matches config.example.json"
         import_obs_config(cfg, "2026-01-01T00:00:00Z")?
         let exported = export_obs_config()?
         assert exported == cfg
+        // Imported external upstream tools default fail-closed to "mutating".
+        let imported_tools = list_tools()?
+        assert imported_tools.len() == 2u64
+        for i in 0..imported_tools.len() {
+            assert imported_tools[i].access_class == "mutating"
+        }
 
         // Re-importing with updated fields is idempotent and updates values in place.
         let cfg2 = homelab_obs_core.ObsConfig {
@@ -855,6 +861,31 @@ test "store: input validation, role CHECK bounds, and audit scrubbing" {
             _ => assert false
         }
 
+        // Tool names must be valid identifiers and never contain the upstream separator "__".
+        upsert_upstream(UpstreamRecord {
+            id: "up-valid",
+            command_or_url: "/usr/local/bin/mcp",
+            updated_at: "2026-01-01T00:00:00Z",
+        })?
+        match try upsert_tool(ToolRecord {
+            upstream_id: "up-valid",
+            tool_name: "bad__tool",
+            access_class: "read_only",
+        }) {
+            .Err(.Config(.InvalidName)) => ()
+            _ => assert false
+        }
+        match try upsert_tool(ToolRecord {
+            upstream_id: "up-valid",
+            tool_name: "-bad",
+            access_class: "read_only",
+        }) {
+            .Err(.Config(.InvalidName)) => ()
+            _ => assert false
+        }
+        let default_tool = ToolRecord { upstream_id: "up-valid", tool_name: "ok_tool" }
+        assert default_tool.access_class == "mutating"
+
         // Role CHECK constraints: max_output_bytes in 1024..262144, max_timeout_s in 1..20.
         match try upsert_role(RoleRecord {
             id: "role-bad-bytes",
@@ -897,5 +928,104 @@ test "store: input validation, role CHECK bounds, and audit scrubbing" {
         assert scrubbed.cred_id is .Some(cid) && cid.len() <= 32
         assert scrubbed.target is .Some(tgt) && !tgt.contains("another_secret_888") && tgt.len() <= 256
         assert scrubbed.deny_reason is .Some(dr) && !dr.contains("topsecretvalue123") && !dr.contains("\r") && !dr.contains("\n")
+    }
+}
+
+test "store: target-scoped admin:iam:manage allow does not count as effective admin" {
+    let migs = migrations()
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: move migs) } {
+        create_principal(PrincipalRecord {
+            id: "pr-scoped",
+            kind: "human",
+            auth_method: "oidc",
+            issuer: "local",
+            subject: "scoped-user",
+            display_name: "Scoped Admin",
+            enabled: true,
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        upsert_role(RoleRecord {
+            id: "role-scoped",
+            description: "Scoped IAM role",
+            require_read_only: false,
+        })?
+        assign_principal_role("pr-scoped", "role-scoped")?
+
+        add_role_policy(RolePolicyRecord {
+            id: "pol-scoped-allow",
+            role_id: "role-scoped",
+            effect: "allow",
+            action: "admin:iam:manage",
+            allowed_targets_json: .Some(r#"["svc1"]"#),
+        })?
+        assert !has_admin_iam_principal()?
+        assert count_effective_admins()? == 0u64
+
+        // Explicit empty JSON array ("[]") hydrates to Some([]) and denies untargeted admin calls.
+        assert delete_role_policy("pol-scoped-allow")?
+        add_role_policy(RolePolicyRecord {
+            id: "pol-empty-array",
+            role_id: "role-scoped",
+            effect: "allow",
+            action: "admin:iam:manage",
+            allowed_targets_json: .Some("[]"),
+        })?
+        assert !has_admin_iam_principal()?
+        assert count_effective_admins()? == 0u64
+
+        // Empty string and None hydrate to unrestricted targets.
+        assert delete_role_policy("pol-empty-array")?
+        add_role_policy(RolePolicyRecord {
+            id: "pol-empty-string",
+            role_id: "role-scoped",
+            effect: "allow",
+            action: "admin:iam:manage",
+            allowed_targets_json: .Some(""),
+        })?
+        assert has_admin_iam_principal()?
+        assert count_effective_admins()? == 1u64
+
+        // Empty-array deny ("[]") does not match untargeted admin requests, matching core policy.
+        add_role_policy(RolePolicyRecord {
+            id: "pol-empty-array-deny",
+            role_id: "role-scoped",
+            effect: "deny",
+            action: "admin:iam:manage",
+            allowed_targets_json: .Some("[]"),
+        })?
+        assert has_admin_iam_principal()?
+        assert count_effective_admins()? == 1u64
+        assert delete_role_policy("pol-empty-array-deny")?
+
+        // Malformed target JSON fails closed and does not count as unrestricted.
+        assert delete_role_policy("pol-empty-string")?
+        add_role_policy(RolePolicyRecord {
+            id: "pol-malformed-targets",
+            role_id: "role-scoped",
+            effect: "allow",
+            action: "admin:iam:manage",
+            allowed_targets_json: .Some("not-json"),
+        })?
+        assert !has_admin_iam_principal()?
+        assert count_effective_admins()? == 0u64
+
+        // Target-scoped allow with an explicit deny also remains zero.
+        assert delete_role_policy("pol-malformed-targets")?
+        add_role_policy(RolePolicyRecord {
+            id: "pol-scoped-again",
+            role_id: "role-scoped",
+            effect: "allow",
+            action: "admin:iam:manage",
+            allowed_targets_json: .Some(r#"["svc1"]"#),
+        })?
+        assert count_effective_admins()? == 0u64
+        add_role_policy(RolePolicyRecord {
+            id: "pol-deny-any",
+            role_id: "role-scoped",
+            effect: "deny",
+            action: "admin:iam:*",
+            allowed_targets_json: .None,
+        })?
+        assert !has_admin_iam_principal()?
     }
 }

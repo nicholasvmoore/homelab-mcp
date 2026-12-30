@@ -1,11 +1,11 @@
 {
-  "port": 8443,
+  "port": 8080,
   "db_path": "/var/lib/homelab-mcp/gateway.db",
   "proxy_secret_file": "/etc/homelab-mcp/proxy-secret",
-  "ca_cert_path": "/etc/homelab-mcp/ca.pem",
-  "ca_key_path": "/etc/homelab-mcp/ca.key",
+  "ca_cert_path": "/var/lib/homelab-mcp/pki/ca.crt",
+  "ca_key_path": "/var/lib/homelab-mcp/pki/ca.key",
   "allowed_origins": ["https://admin-mcp.example.internal"],
-  "allowed_hosts": ["mcp.example.internal", "127.0.0.1"],
+  "allowed_hosts": ["admin-mcp.example.internal", "mcp.example.internal", "127.0.0.1", "localhost"],
   "admin_ui_enabled": true,
   "max_body_bytes": 262144,
   "version": "0.0.1a"

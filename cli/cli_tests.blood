@@ -196,7 +196,7 @@ test "cli: hash_password_openssl hashes via stdin with random 16-char salt and r
 
 test "cli: bootstrap, break-glass, last-admin protection, and iam evaluate end-to-end in SQLite" {
     let migs = homelab_obs_store.migrations()
-    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: move migs) } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, sql.sqlite.MemoryWith(migrations: move migs) } {
         // 1. Bootstrap succeeds once and creates admin role, principal, credential, and audit entry.
         let boot = bootstrap_in_db("admin", "$$6$$testsalt12345678$$dummyhashvalue000000000000000000000000", .Some("lab-gw"), ":memory:")?
         assert boot.ok
@@ -232,6 +232,34 @@ test "cli: bootstrap, break-glass, last-admin protection, and iam evaluate end-t
             .Ok(_) => assert false
         }
         assert homelab_obs_store.has_admin_iam_principal()?
+
+        // Target-scoped admin:iam:manage allow in another role/principal must not count as an unrestricted admin.
+        homelab_obs_store.create_principal(homelab_obs_store.PrincipalRecord {
+            id: "scoped-admin",
+            kind: "human",
+            auth_method: "oidc",
+            issuer: "local",
+            subject: "scoped-admin",
+            display_name: "Scoped Admin",
+            enabled: true,
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        homelab_obs_store.upsert_role(homelab_obs_store.RoleRecord {
+            id: "role-scoped",
+            description: "Scoped IAM admin",
+            require_read_only: false,
+        })?
+        let _ = add_role_policy_in_db("role-scoped", "allow", "admin:iam:manage", .Some("pol-cli-scoped"), .Some("svc1"))?
+        assign_role_in_db("scoped-admin", "role-scoped")?
+        match try set_client_enabled_in_db("admin", false) {
+            .Err(CliError { message, .. }) => assert message.contains("last enabled admin")
+            .Ok(_) => assert false
+        }
+        match try delete_client_in_db("admin") {
+            .Err(CliError { message, .. }) => assert message.contains("last enabled admin")
+            .Ok(_) => assert false
+        }
+        assert homelab_obs_store.count_effective_admins()? == 1u64
 
         // 4. Break-glass updates password, re-enables disabled admin, revokes sessions, and logs break_glass audit event.
         homelab_obs_store.create_admin_session(homelab_obs_store.AdminSessionRecord {
@@ -337,6 +365,12 @@ test "cli: bootstrap, break-glass, last-admin protection, and iam evaluate end-t
         let cred_after = homelab_obs_store.get_admin_credential("admin")?
         assert cred_after is .Some(c) && c.password_hash == "$$6$$newsalt123456789$$newhashvalue00000000000000000000000000"
         assert homelab_obs_store.get_admin_session("tok-keep-on-rollback")?.is_some()
+
+        // Structured JSON audit lines (admin_mutation and break_glass) were emitted to stderr.
+        let err_text = std.sys.Stdio.Capture.stderr_text()?
+        assert err_text.contains("\"plane\":\"cli\"")
+        assert err_text.contains("\"event_type\":\"admin_mutation\"")
+        assert err_text.contains("\"event_type\":\"break_glass\"")
     }
 }
 

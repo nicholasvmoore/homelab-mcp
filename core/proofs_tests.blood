@@ -673,3 +673,17 @@ test "proof: sanitize_output redacts wire-escaped authorization header without b
     assert !out2.text.contains("secret_e2e_wire_auth_10")
     assert !out2.text.contains("secret_e2e_wire_8")
 }
+
+test "proof: sanitize_output redacts wire-escaped multiline JSON token values" {
+    let wire_ml = "{\\n  \\\"token\\\":\\n  \\\"secret_ml_16\\\"\\n}"
+    let out = sanitize_output(wire_ml, 4096)
+    assert out.redacted
+    assert !out.text.contains("secret_ml_16")
+    assert out.text.contains("[REDACTED]")
+
+    let wire_ml_before_colon = "{\\n  \\\"token\\\"\\n  :\\t\\r\\n  \\\"secret_ml_17\\\"\\n}"
+    let out2 = sanitize_output(wire_ml_before_colon, 4096)
+    assert out2.redacted
+    assert !out2.text.contains("secret_ml_17")
+    assert out2.text.contains("[REDACTED]")
+}

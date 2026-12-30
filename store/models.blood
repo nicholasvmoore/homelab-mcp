@@ -80,7 +80,7 @@ pub struct ToolRecord {
     pub upstream_id: str
     pub tool_name: str
     pub allowlisted: bool = false
-    pub access_class: str = "read_only"
+    pub access_class: str = "mutating"
     pub description: str = ""
     pub input_schema_json: str = "{}"
     pub schema_hash: str = ""

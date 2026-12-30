@@ -316,26 +316,15 @@ pub fn inspect_stdio_upstream(
                     .Ok(h) => move h
                     .Err(_) => ""
                 }
-                let access_class = match json_obj_get(item, "annotations") {
-                    .Some(ann) => {
-                        let ro = match json_obj_get(ann, "readOnlyHint") {
-                            .Some(v) => json_as_bool(v) ?? false
-                            .None => false
-                        }
-                        let destr = match json_obj_get(ann, "destructiveHint") {
-                            .Some(v) => json_as_bool(v) ?? false
-                            .None => false
-                        }
-                        if ro && !destr { "read_only" } else { "mutating" }
-                    }
-                    .None => "read_only"
-                }
+                // Never trust untrusted upstream annotations (e.g. readOnlyHint) to
+                // classify tools as read-only. Newly discovered external tools default
+                // fail-closed to "mutating" until a gateway admin explicitly marks them read_only.
                 out.push(DiscoveredUpstreamTool {
                     tool_name: tname,
                     description: desc,
                     input_schema_json: schema_json,
                     schema_hash,
-                    access_class,
+                    access_class: "mutating",
                 })
             }
         }
@@ -668,6 +657,14 @@ pub fn handle_oauth_protected_resource() -> http.Response {
     mcp_json_response(404u16, r#"{"error":"oidc_not_configured"}"#)
 }
 
+priv fn audit_cred_fingerprint(sha256_hex: str) -> str {
+    if sha256_hex.len() >= 16 {
+        sha256_hex[0..16].clone()
+    } else {
+        sha256_hex.clone()
+    }
+}
+
 pub fn handle_mcp_post(
     state: GatewayState,
     req: http.Request,
@@ -718,6 +715,24 @@ pub fn handle_mcp_post(
             return mcp_json_response(status, r#"{"error":"unauthorized"}"#)
         }
     }
+
+    let cred_fp = audit_cred_fingerprint(auth.cert_meta.sha256_hex.clone())
+    let _ = emit_audit_event(
+        state,
+        homelab_obs_store.AuditEventInput {
+            ts: now_rfc3339(),
+            event_id: make_event_id(),
+            plane: "auth",
+            event_type: "auth_ok",
+            principal_id: .Some(auth.principal.id.clone()),
+            auth_method: .Some("mtls"),
+            cred_id: .Some(cred_fp.clone()),
+            action: "mcp:authenticate",
+            decision: "allow",
+            outcome: "ok",
+        },
+        false,
+    )
 
     // 4. Parse JSON-RPC 2.0 request.
     let body_str = match try http.text(body_bytes, 0, body_bytes.len()) {
@@ -885,7 +900,7 @@ pub fn handle_mcp_post(
                         event_type: "authz_deny",
                         principal_id: .Some(auth.principal.id.clone()),
                         auth_method: .Some("mtls"),
-                        cred_id: .Some(auth.cert_id.clone()),
+                        cred_id: .Some(cred_fp.clone()),
                         action: "tool:$tool_name",
                         target: eval_target,
                         decision: "deny",
@@ -898,6 +913,23 @@ pub fn handle_mcp_post(
                 return jsonrpc_error_response(200u16, id_json, -32003, "access denied: $reason_text")
             }
             .Allow { max_output_bytes, max_timeout_s } => {
+                let _ = emit_audit_event(
+                    state,
+                    homelab_obs_store.AuditEventInput {
+                        ts: now_rfc3339(),
+                        event_id: make_event_id(),
+                        plane: "mcp",
+                        event_type: "authz_allow",
+                        principal_id: .Some(auth.principal.id.clone()),
+                        auth_method: .Some("mtls"),
+                        cred_id: .Some(cred_fp.clone()),
+                        action: "tool:$tool_name",
+                        target: eval_target.clone(),
+                        decision: "allow",
+                        outcome: "ok",
+                    },
+                    false,
+                )
                 let timer = std.time.Timer.start()
                 let clamped_upstreams: Vec<homelab_obs_core.UpstreamConfig> = []
                 for i in 0..obs_cfg.upstreams.len() {
@@ -942,7 +974,7 @@ pub fn handle_mcp_post(
                         event_type: "tool_call",
                         principal_id: .Some(auth.principal.id.clone()),
                         auth_method: .Some("mtls"),
-                        cred_id: .Some(auth.cert_id.clone()),
+                        cred_id: .Some(cred_fp.clone()),
                         action: "tool:$tool_name",
                         target: eval_target,
                         decision: "allow",

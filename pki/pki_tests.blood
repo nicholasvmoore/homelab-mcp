@@ -83,6 +83,11 @@ test "sign adversarial client CSR strips CA:TRUE, serverAuth, subject, and SAN" 
         assert signed.metadata.san_uri == .Some(assigned_san)
         assert signed.metadata.sha256_hex.len() == 64
         assert signed.metadata.sha256_b64url.len() == 43
+        // Serial must carry >= 128 bits (0x01 prefix + 16 CSPRNG bytes = 34 hex chars)
+        // and remain a strictly positive ASN.1 INTEGER (leading nibble 0..7).
+        assert signed.metadata.serial_hex.len() >= 32u64
+        let serial_first = signed.metadata.serial_hex.byte(0)
+        assert serial_first >= '0' && serial_first <= '7'
         assert signed.chain_pem.contains(signed.cert_pem)
 
         assert verify_cert_against_ca(signed.cert_pem, ca_cert)?
@@ -189,6 +194,7 @@ test "inspect_cert_der_b64 matches inspect_cert_pem SHA-256 fingerprint" {
         assert der_meta.sha256_b64url == pem_meta.sha256_b64url
         assert der_meta.serial_hex == pem_meta.serial_hex
         assert der_meta.is_ca == pem_meta.is_ca
+        assert verify_cert_der_b64_against_ca_pem(der_b64, ca_info.cert_pem)?
 
     }
 }

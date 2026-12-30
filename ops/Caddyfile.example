@@ -8,7 +8,7 @@
 #   - Bind homelab-mcp to loopback (127.0.0.1:8080) only.
 
 mcp.example.internal {
-	tls {
+	tls internal {
 		client_auth {
 			mode require_and_verify
 			trust_pool file {

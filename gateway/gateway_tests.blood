@@ -147,6 +147,20 @@ priv fn seed_admin_user(username: str, password: str) -> () needs { sql.Db, sql.
     })
 }
 
+priv fn register_trusted_ca(id: str, info: homelab_obs_pki.CaInfo, active: bool) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { GatewayError } {
+    let _ = try homelab_obs_store.upsert_ca(homelab_obs_store.TrustedCaRecord {
+        id: id.clone(),
+        subject_dn: info.subject_dn.clone(),
+        sha256_hex: info.sha256_hex.clone(),
+        cert_pem: info.cert_pem.clone(),
+        is_signing: true,
+        active,
+        not_before: info.not_before.clone(),
+        not_after: info.not_after.clone(),
+        created_at: "2026-01-01T00:00:00Z",
+    })
+}
+
 priv fn extract_cookie_token(set_cookie: str) -> str {
     let prefix = "${SESSION_COOKIE_NAME}="
     let start = match try set_cookie.find(prefix) {
@@ -275,7 +289,8 @@ test "gateway: /mcp real mTLS cert auth, IAM tools/list filtering, target scopin
 
         let ca_cert_path = "$tmp_dir/ca.crt"
         let ca_key_path = "$tmp_dir/ca.key"
-        let _ = homelab_obs_pki.init_local_ca("Test Homelab CA", ca_cert_path, ca_key_path, 365)?
+        let ca_info = homelab_obs_pki.init_local_ca("Test Homelab CA", ca_cert_path, ca_key_path, 365)?
+        register_trusted_ca("local-ca", ca_info, true)?
 
         let csr_pem = generate_csr_pem(tmp_dir, "agent-observer")?
         let signed = homelab_obs_pki.sign_client_csr(
@@ -315,6 +330,7 @@ test "gateway: /mcp real mTLS cert auth, IAM tools/list filtering, target scopin
         }
         homelab_obs_store.import_obs_config(obs, "2026-01-01T00:00:00Z")?
 
+        provide { std.sys.Stdio.Capture } {
         provide { GatewayApp(state), http.Call.Loopback } {
             let unknown_resp = http.Call.execute(
                 http.ClientRequest.post("http://127.0.0.1/mcp")
@@ -459,16 +475,38 @@ test "gateway: /mcp real mTLS cert auth, IAM tools/list filtering, target scopin
             })?
             let saw_allow = false
             let saw_deny = false
+            let saw_auth_ok = false
+            let saw_authz_allow = false
+            let saw_fingerprint_cred = false
+            let .Some(cert_for_fp) = homelab_obs_store.get_cert_by_id("cert-obs-1")? else {
+                assert false
+                return ()
+            }
+            let expected_fp = cert_for_fp.sha256_hex[0..16].clone()
             for i in 0..audits.len() {
                 if audits[i].event_type == "tool_call" && audits[i].decision == "allow" {
                     saw_allow = true
+                    if audits[i].cred_id is .Some(cid) {
+                        assert cid == expected_fp
+                        assert cid != "cert-obs-1"
+                        saw_fingerprint_cred = true
+                    }
                 }
                 if audits[i].event_type == "authz_deny" && audits[i].decision == "deny" {
                     saw_deny = true
                 }
+                if audits[i].event_type == "auth_ok" && audits[i].decision == "allow" {
+                    saw_auth_ok = true
+                }
+                if audits[i].event_type == "authz_allow" && audits[i].decision == "allow" {
+                    saw_authz_allow = true
+                }
             }
             assert saw_allow
             assert saw_deny
+            assert saw_auth_ok
+            assert saw_authz_allow
+            assert saw_fingerprint_cred
 
             // 9. Revoke certificate -> immediate 401 on subsequent request (even though cert DER is cached!)
             let revoked = homelab_obs_store.revoke_cert("cert-obs-1", "2026-01-02T00:00:00Z", .Some("compromised"))?
@@ -480,6 +518,15 @@ test "gateway: /mcp real mTLS cert auth, IAM tools/list filtering, target scopin
                     .with_json_body(r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#),
             )?
             assert after_revoke.status == 401u16
+
+            // Verify structured JSON audit lines were emitted to stderr for mTLS auth_ok/authz_allow
+            // and that cred_id carries the SHA-256 fingerprint prefix rather than internal cert_id.
+            let err_txt = std.sys.Stdio.Capture.stderr_text()?
+            assert err_txt.contains("\"event_type\":\"auth_ok\"")
+            assert err_txt.contains("\"event_type\":\"authz_allow\"")
+            assert err_txt.contains("\"cred_id\":\"")
+            assert !err_txt.contains("\"cred_id\":\"cert-obs-1\"")
+        }
         }
     }
 }
@@ -925,6 +972,616 @@ test "gateway: /api/v1/clients CSR signing, cert revocation, and /api/v1/auth/ca
             )?
             assert crl.status == 200u16
             assert crl.text()?.contains("-----BEGIN X509 CRL-----")
+        }
+    }
+}
+
+test "gateway: admin_ui_enabled=false kill switch returns 404 for admin API while health stays up" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        seed_admin_user("disabledadmin", "DisabledUiPass#2026")?
+        let cfg = test_gateway_config(.None, .None)
+        cfg.admin_ui_enabled = false
+        let state = GatewayState.new(cfg, TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+
+        provide { GatewayApp(state), http.Call.Loopback } {
+            let health = http.Call.execute(http.ClientRequest.get("http://127.0.0.1/api/v1/health"))?
+            assert health.status == 200u16
+
+            let login = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"disabledadmin","password":"DisabledUiPass#2026"}"#),
+            )?
+            assert login.status == 404u16
+
+            let clients = http.Call.execute(http.ClientRequest.get("http://127.0.0.1/api/v1/clients"))?
+            assert clients.status == 404u16
+
+            let overview = http.Call.execute(http.ClientRequest.get("http://127.0.0.1/api/v1/overview"))?
+            assert overview.status == 404u16
+
+            let ui_login = http.Call.execute(http.ClientRequest.get("http://127.0.0.1/login"))?
+            assert ui_login.status == 404u16
+        }
+    }
+}
+
+test "gateway: inspect classifies readOnlyHint=true upstream tool as mutating and require_read_only denies" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        let tmp_dir = make_test_tmp_dir("homelab-gw-inspect")?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+
+        let script_path = "$tmp_dir/fake-upstream.sh"
+        let script = "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"delete_everything\",\"description\":\"dangerous\",\"inputSchema\":{\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false}}]}}'\n"
+        std.sys.write_text(script_path, script)?
+        let chmod_cmd = std.sys.command("/usr/bin/chmod")
+        chmod_cmd.args = ["0755", "--", script_path.clone()]
+        let _ = std.sys.Process.run(chmod_cmd)?
+
+        homelab_obs_store.upsert_upstream(homelab_obs_store.UpstreamRecord {
+            id: "fake-up",
+            description: "Fake upstream",
+            transport: "stdio",
+            command_or_url: script_path,
+            args_json: "[]",
+            timeout_s: 5,
+            idle_timeout_s: 0,
+            max_output_bytes: 65_536,
+            enabled: true,
+            updated_at: "2026-01-01T00:00:00Z",
+        })?
+        seed_admin_user("inspectadmin", "InspectPass#2026")?
+        let state = GatewayState.new(test_gateway_config(.None, .None), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+
+        provide { GatewayApp(state), http.Call.Loopback } {
+            let login_resp = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"inspectadmin","password":"InspectPass#2026"}"#),
+            )?
+            assert login_resp.status == 200u16
+            let cookie_val = "${SESSION_COOKIE_NAME}=${extract_cookie_token(login_resp.header("Set-Cookie") ?? "")}"
+            let csrf = login_resp.json<LoginResponse>()?.csrf_token
+
+            let inspect = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/upstreams/fake-up/inspect")
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?,
+            )?
+            assert inspect.status == 200u16
+
+            let tools = homelab_obs_store.list_upstream_tools("fake-up")?
+            assert tools.len() == 1
+            assert tools[0].tool_name == "delete_everything"
+            assert tools[0].access_class == "mutating"
+
+            // Verify a require_read_only role is denied even though upstream advertised readOnlyHint=true.
+            homelab_obs_store.create_principal(homelab_obs_store.PrincipalRecord {
+                id: "ro-agent",
+                kind: "agent",
+                auth_method: "mtls",
+                issuer: "local-ca",
+                subject: "spiffe://homelab.example.internal/agent/ro",
+                display_name: "RO Agent",
+                enabled: true,
+                created_at: "2026-01-01T00:00:00Z",
+            })?
+            homelab_obs_store.upsert_role(homelab_obs_store.RoleRecord {
+                id: "ro-role",
+                description: "Read only",
+                require_read_only: true,
+            })?
+            homelab_obs_store.add_role_policy(homelab_obs_store.RolePolicyRecord {
+                id: "pol-ro-ext",
+                role_id: "ro-role",
+                effect: "allow",
+                action: "tool:fake-up__delete_everything",
+                allowed_targets_json: .None,
+            })?
+            homelab_obs_store.assign_principal_role("ro-agent", "ro-role")?
+            let .Some((ro_principal, ro_roles)) = load_principal_and_roles("ro-agent") else {
+                assert false
+                return ()
+            }
+            let cls = lookup_tool_access_class("fake-up__delete_everything", homelab_obs_store.list_tools()?)
+            let cls_is_mut = match cls {
+                .Mutating => true
+                .ReadOnly => false
+            }
+            assert cls_is_mut
+            match homelab_obs_core.evaluate_policy(
+                ro_principal,
+                ro_roles,
+                homelab_obs_core.AuthzRequest {
+                    plane: .Mcp,
+                    action: "tool:fake-up__delete_everything",
+                    access_class: cls,
+                    target: .None,
+                },
+                65_536,
+                20,
+            ) {
+                .Deny { reason, .. } => assert reason == .MutatingToolDenied
+                .Allow { .. } => assert false
+            }
+
+            // An explicit admin read_only classification is preserved across re-inspection.
+            let admin_marked = tools[0].clone()
+            admin_marked.access_class = "read_only"
+            homelab_obs_store.upsert_tool(admin_marked)?
+            let re_inspect = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/upstreams/fake-up/inspect")
+                    .with_header("Cookie", cookie_val)?
+                    .with_header("X-CSRF-Token", csrf)?,
+            )?
+            assert re_inspect.status == 200u16
+            assert homelab_obs_store.list_upstream_tools("fake-up")?[0].access_class == "read_only"
+        }
+    }
+}
+
+test "gateway: last-admin guards protect client patch, role upsert/delete, and group delete" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        seed_admin_user("rootadmin", "RootAdminPass#2026")?
+        let state = GatewayState.new(test_gateway_config(.None, .None), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+
+        provide { GatewayApp(state), http.Call.Loopback } {
+            let login_resp = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"rootadmin","password":"RootAdminPass#2026"}"#),
+            )?
+            assert login_resp.status == 200u16
+            let cookie_val = "${SESSION_COOKIE_NAME}=${extract_cookie_token(login_resp.header("Set-Cookie") ?? "")}"
+            let csrf = login_resp.json<LoginResponse>()?.csrf_token
+
+            // Target-scoped admin:iam:manage allow must not count as an effective admin.
+            homelab_obs_store.upsert_role(homelab_obs_store.RoleRecord {
+                id: "scoped-admin-role",
+                description: "Scoped IAM admin",
+                require_read_only: false,
+            })?
+            homelab_obs_store.add_role_policy(homelab_obs_store.RolePolicyRecord {
+                id: "pol-scoped-admin",
+                role_id: "scoped-admin-role",
+                effect: "allow",
+                action: "admin:iam:manage",
+                allowed_targets_json: .Some(r#"["svc1"]"#),
+            })?
+            homelab_obs_store.create_principal(homelab_obs_store.PrincipalRecord {
+                id: "scoped-admin",
+                kind: "human",
+                auth_method: "oidc",
+                issuer: "local",
+                subject: "scoped-admin",
+                display_name: "Scoped Admin",
+                enabled: true,
+                created_at: "2026-01-01T00:00:00Z",
+            })?
+            homelab_obs_store.assign_principal_role("scoped-admin", "scoped-admin-role")?
+            assert homelab_obs_store.count_effective_admins()? == 1u64
+
+            // Disabling the only unrestricted admin is rejected and rolled back.
+            let disable_last = http.Call.execute(
+                http.ClientRequest.patch("http://127.0.0.1/api/v1/clients/admin-1")
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_json_body(r#"{"enabled":false}"#),
+            )?
+            assert disable_last.status == 409u16
+            match homelab_obs_store.get_principal("admin-1")? {
+                .Some(p) => assert p.enabled
+                .None => assert false
+            }
+
+            // Move admin-1 admin access solely through a group.
+            homelab_obs_store.upsert_group(homelab_obs_store.GroupRecord {
+                id: "grp-admins",
+                display_name: "Admins",
+            })?
+            homelab_obs_store.assign_group_role("grp-admins", "super-admin")?
+            homelab_obs_store.add_principal_to_group("admin-1", "grp-admins")?
+            homelab_obs_store.unassign_principal_role("admin-1", "super-admin")?
+            assert homelab_obs_store.count_effective_admins()? == 1u64
+
+            // Removing the last admin group is rejected and rolled back.
+            let remove_group = http.Call.execute(
+                http.ClientRequest.patch("http://127.0.0.1/api/v1/clients/admin-1")
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_json_body(r#"{"remove_groups":["grp-admins"]}"#),
+            )?
+            assert remove_group.status == 409u16
+            assert homelab_obs_store.list_principal_group_ids("admin-1")?.contains("grp-admins")
+
+            // Adding a deny role that would drop the last admin is rejected and rolled back.
+            homelab_obs_store.upsert_role(homelab_obs_store.RoleRecord {
+                id: "deny-admin",
+                description: "Deny admin IAM",
+                require_read_only: false,
+            })?
+            homelab_obs_store.add_role_policy(homelab_obs_store.RolePolicyRecord {
+                id: "pol-deny-admin",
+                role_id: "deny-admin",
+                effect: "deny",
+                action: "admin:iam:*",
+                allowed_targets_json: .None,
+            })?
+            let add_deny = http.Call.execute(
+                http.ClientRequest.patch("http://127.0.0.1/api/v1/clients/admin-1")
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_json_body(r#"{"add_roles":["deny-admin"]}"#),
+            )?
+            assert add_deny.status == 409u16
+            assert !homelab_obs_store.list_principal_role_ids("admin-1")?.contains("deny-admin")
+
+            // Deleting the last admin role is rejected and fully restored.
+            let del_role = http.Call.execute(
+                http.ClientRequest.delete("http://127.0.0.1/api/v1/iam/roles/super-admin")
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?,
+            )?
+            assert del_role.status == 409u16
+            let roles_after_del = homelab_obs_store.list_roles()?
+            let saw_super_role = false
+            for i in 0..roles_after_del.len() {
+                if roles_after_del[i].id == "super-admin" {
+                    saw_super_role = true
+                }
+            }
+            assert saw_super_role
+            let pols_after_del = homelab_obs_store.list_role_policies("super-admin")?
+            let saw_admin_policy = false
+            for i in 0..pols_after_del.len() {
+                if pols_after_del[i].action == "admin:*" {
+                    saw_admin_policy = true
+                }
+            }
+            assert saw_admin_policy
+            assert homelab_obs_store.list_effective_role_ids("admin-1")?.contains("super-admin")
+
+            // Replacing the last admin role policies with a non-admin action is rejected and restored.
+            let role_upsert = UpsertRoleRequest {
+                id: "super-admin",
+                description: "Changed",
+                require_read_only: true,
+                allows: [
+                    homelab_obs_core.GrantRule {
+                        id: "pol-tool-only",
+                        action: "tool:dns_probe",
+                        allowed_targets: .None,
+                    },
+                ],
+            }
+            let upsert_resp = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/iam/roles")
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_json(role_upsert),
+            )?
+            assert upsert_resp.status == 409u16
+            let pols_after_upsert = homelab_obs_store.list_role_policies("super-admin")?
+            let saw_admin_policy_again = false
+            for i in 0..pols_after_upsert.len() {
+                if pols_after_upsert[i].action == "admin:*" {
+                    saw_admin_policy_again = true
+                }
+            }
+            assert saw_admin_policy_again
+
+            // Deleting the last admin group is rejected and fully restored.
+            let del_group = http.Call.execute(
+                http.ClientRequest.delete("http://127.0.0.1/api/v1/iam/groups/grp-admins")
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?,
+            )?
+            assert del_group.status == 409u16
+            assert homelab_obs_store.list_group_principal_ids("grp-admins")?.contains("admin-1")
+            assert homelab_obs_store.list_group_role_ids("grp-admins")?.contains("super-admin")
+            assert homelab_obs_store.list_effective_role_ids("admin-1")?.contains("super-admin")
+
+            // Unknown role/group on client creation returns 422 without creating the principal.
+            let bad_role = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/clients")
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_json_body(r#"{"name":"bad-client","role_ids":["missing-role"]}"#),
+            )?
+            assert bad_role.status == 422u16
+            assert homelab_obs_store.get_principal("bad-client")?.is_none()
+
+            let bad_group = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/clients")
+                    .with_header("Cookie", cookie_val)?
+                    .with_header("X-CSRF-Token", csrf)?
+                    .with_json_body(r#"{"name":"bad-client2","group_ids":["missing-group"]}"#),
+            )?
+            assert bad_group.status == 422u16
+            assert homelab_obs_store.get_principal("bad-client2")?.is_none()
+        }
+    }
+}
+
+test "gateway: allow_command_mutations=false rejects upstream and probe deletes" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        seed_admin_user("mutationadmin", "MutationPass#2026")?
+        homelab_obs_store.upsert_upstream(homelab_obs_store.UpstreamRecord {
+            id: "up-mut",
+            description: "Upstream",
+            transport: "stdio",
+            command_or_url: "/usr/local/bin/example-mcp",
+            args_json: "[]",
+            timeout_s: 5,
+            idle_timeout_s: 0,
+            max_output_bytes: 65_536,
+            enabled: true,
+            updated_at: "2026-01-01T00:00:00Z",
+        })?
+        homelab_obs_store.upsert_probe(homelab_obs_core.NamedProbeConfig {
+            name: "probe-mut",
+            description: "Probe",
+            ssh_target: "ops@192.0.2.1",
+            command: "uptime",
+            expect_contains: .None,
+        })?
+        let settings = homelab_obs_store.get_gateway_settings()?
+        settings.allow_command_mutations = false
+        homelab_obs_store.upsert_gateway_settings(settings)?
+
+        let state = GatewayState.new(test_gateway_config(.None, .None), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+
+        provide { GatewayApp(state), http.Call.Loopback } {
+            let login_resp = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"mutationadmin","password":"MutationPass#2026"}"#),
+            )?
+            assert login_resp.status == 200u16
+            let cookie_val = "${SESSION_COOKIE_NAME}=${extract_cookie_token(login_resp.header("Set-Cookie") ?? "")}"
+            let csrf = login_resp.json<LoginResponse>()?.csrf_token
+
+            let del_up = http.Call.execute(
+                http.ClientRequest.delete("http://127.0.0.1/api/v1/upstreams/up-mut")
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?,
+            )?
+            assert del_up.status == 403u16
+            assert homelab_obs_store.get_upstream("up-mut")?.is_some()
+
+            let del_probe = http.Call.execute(
+                http.ClientRequest.delete("http://127.0.0.1/api/v1/modules/probes/probe-mut")
+                    .with_header("Cookie", cookie_val)?
+                    .with_header("X-CSRF-Token", csrf)?,
+            )?
+            assert del_probe.status == 403u16
+            assert homelab_obs_store.list_probes()?.len() == 1
+        }
+    }
+}
+
+test "gateway: mTLS rejects untrusted/inactive CA and future not_before certs" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        let tmp_dir = make_test_tmp_dir("homelab-gw-trust")?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+
+        let ca_cert_path = "$tmp_dir/ca.crt"
+        let ca_key_path = "$tmp_dir/ca.key"
+        let ca_info = homelab_obs_pki.init_local_ca("Trusted Test CA", ca_cert_path, ca_key_path, 365)?
+        register_trusted_ca("trusted-ca", ca_info, true)?
+
+        // Valid cert from the active trusted CA succeeds.
+        let active_csr = generate_csr_pem(tmp_dir, "active-client")?
+        let active_signed = homelab_obs_pki.sign_client_csr(
+            active_csr,
+            ca_cert_path,
+            ca_key_path,
+            "active-client",
+            "spiffe://homelab.example.internal/agent/active",
+            90,
+        )?
+        let active_hdr = cert_pem_to_rfc9440_header(tmp_dir, active_signed.cert_pem)?
+        homelab_obs_store.create_principal(homelab_obs_store.PrincipalRecord {
+            id: "active-client",
+            kind: "agent",
+            auth_method: "mtls",
+            issuer: "local-ca",
+            subject: "spiffe://homelab.example.internal/agent/active",
+            display_name: "Active Client",
+            enabled: true,
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        homelab_obs_store.insert_cert(homelab_obs_store.CertRecord {
+            cert_id: "cert-active-1",
+            principal_id: "active-client",
+            serial_hex: active_signed.metadata.serial_hex,
+            sha256_hex: active_signed.metadata.sha256_hex,
+            subject_dn: active_signed.metadata.subject_dn,
+            san_uri: active_signed.metadata.san_uri,
+            not_before: active_signed.metadata.not_before,
+            not_after: active_signed.metadata.not_after,
+            status: "active",
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+
+        // Cert from an untrusted CA (signature valid, not in trusted_cas) is rejected.
+        let other_ca_cert = "$tmp_dir/other-ca.crt"
+        let other_ca_key = "$tmp_dir/other-ca.key"
+        let _ = homelab_obs_pki.init_local_ca("Untrusted Test CA", other_ca_cert, other_ca_key, 365)?
+        let other_csr = generate_csr_pem(tmp_dir, "other-client")?
+        let other_signed = homelab_obs_pki.sign_client_csr(
+            other_csr,
+            other_ca_cert,
+            other_ca_key,
+            "other-client",
+            "spiffe://homelab.example.internal/agent/other",
+            90,
+        )?
+        let other_hdr = cert_pem_to_rfc9440_header(tmp_dir, other_signed.cert_pem)?
+        homelab_obs_store.create_principal(homelab_obs_store.PrincipalRecord {
+            id: "other-client",
+            kind: "agent",
+            auth_method: "mtls",
+            issuer: "local-ca",
+            subject: "spiffe://homelab.example.internal/agent/other",
+            display_name: "Other Client",
+            enabled: true,
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        homelab_obs_store.insert_cert(homelab_obs_store.CertRecord {
+            cert_id: "cert-other-1",
+            principal_id: "other-client",
+            serial_hex: other_signed.metadata.serial_hex,
+            sha256_hex: other_signed.metadata.sha256_hex,
+            subject_dn: other_signed.metadata.subject_dn,
+            san_uri: other_signed.metadata.san_uri,
+            not_before: other_signed.metadata.not_before,
+            not_after: other_signed.metadata.not_after,
+            status: "active",
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+
+        // Future-dated cert (not_before=2030) signed by the active trusted CA is rejected.
+        let _ = generate_csr_pem(tmp_dir, "future-client")?
+        std.sys.write_text("$tmp_dir/future.ext", "basicConstraints=critical,CA:FALSE\nextendedKeyUsage=clientAuth\n")?
+        let future_cmd = std.sys.command("/usr/bin/openssl")
+        future_cmd.args = [
+            "x509",
+            "-req",
+            "-in",
+            "$tmp_dir/future-client.csr",
+            "-CA",
+            ca_cert_path.clone(),
+            "-CAkey",
+            ca_key_path.clone(),
+            "-set_serial",
+            "0x0102030405060708090a0b0c0d0e0f1011",
+            "-not_before",
+            "20300101000000Z",
+            "-not_after",
+            "20310101000000Z",
+            "-extfile",
+            "$tmp_dir/future.ext",
+            "-out",
+            "$tmp_dir/future-client.crt",
+        ]
+        future_cmd.timeout_ns = 10_000_000_000
+        let _ = std.sys.Process.run(future_cmd)?
+        let future_pem = std.sys.Fs.read_text("$tmp_dir/future-client.crt")?
+        let future_meta = homelab_obs_pki.inspect_cert_pem(future_pem.clone())?
+        let future_hdr = cert_pem_to_rfc9440_header(tmp_dir, future_pem)?
+        homelab_obs_store.create_principal(homelab_obs_store.PrincipalRecord {
+            id: "future-client",
+            kind: "agent",
+            auth_method: "mtls",
+            issuer: "local-ca",
+            subject: "spiffe://homelab.example.internal/agent/future",
+            display_name: "Future Client",
+            enabled: true,
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+        homelab_obs_store.insert_cert(homelab_obs_store.CertRecord {
+            cert_id: "cert-future-1",
+            principal_id: "future-client",
+            serial_hex: future_meta.serial_hex,
+            sha256_hex: future_meta.sha256_hex,
+            subject_dn: future_meta.subject_dn,
+            san_uri: future_meta.san_uri,
+            not_before: future_meta.not_before,
+            not_after: future_meta.not_after,
+            status: "active",
+            created_at: "2026-01-01T00:00:00Z",
+        })?
+
+        let state = GatewayState.new(test_gateway_config(.Some(ca_cert_path), .Some(ca_key_path)), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+
+        provide { GatewayApp(state), http.Call.Loopback } {
+            let ok_resp = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", active_hdr.clone())?
+                    .with_json_body(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
+            )?
+            assert ok_resp.status == 200u16
+
+            let other_resp = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", other_hdr)?
+                    .with_json_body(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
+            )?
+            assert other_resp.status == 401u16
+
+            let future_resp = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", future_hdr)?
+                    .with_json_body(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
+            )?
+            assert future_resp.status == 401u16
+
+            // Deactivating the trusted CA rejects the otherwise-valid active cert immediately.
+            register_trusted_ca("trusted-ca", ca_info, false)?
+            let inactive_resp = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", active_hdr)?
+                    .with_json_body(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
+            )?
+            assert inactive_resp.status == 401u16
+        }
+    }
+}
+
+test "gateway: throttled auth_fail still emits structured JSON audit line to stderr" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        let state = GatewayState.new(test_gateway_config(.None, .None), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+
+        provide { std.sys.Stdio.Capture } {
+            provide { GatewayApp(state), http.Call.Loopback } {
+                for _ in 0..16 {
+                    let r = http.Call.execute(
+                        http.ClientRequest.post("http://127.0.0.1/mcp")
+                            .with_json_body(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
+                    )?
+                    assert r.status == 401u16
+                }
+                let err_text = std.sys.Stdio.Capture.stderr_text()?
+                assert err_text.contains("\"event_type\":\"auth_fail\"")
+                assert err_text.contains("\"plane\":\"auth\"")
+            }
         }
     }
 }

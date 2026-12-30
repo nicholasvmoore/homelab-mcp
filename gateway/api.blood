@@ -361,6 +361,9 @@ priv fn require_admin_api(
     std.sys.Random,
     std.sys.Stdio,
 } {
+    if !state.cfg.admin_ui_enabled {
+        return .Err(http.Response.status(404u16))
+    }
     if !validate_host_header(req, state.cfg.allowed_hosts) {
         return .Err(api_error(403u16, "disallowed_host", "host header rejected"))
     }
@@ -391,7 +394,24 @@ priv fn require_admin_api(
         }
     }
     match authorize_admin_action(ctx, action) {
-        .Allow { .. } => .Ok(move ctx)
+        .Allow { .. } => {
+            let _ = emit_audit_event(
+                state,
+                homelab_obs_store.AuditEventInput {
+                    ts: now_rfc3339(),
+                    event_id: make_event_id(),
+                    plane: "admin",
+                    event_type: "authz_allow",
+                    principal_id: .Some(ctx.principal.id.clone()),
+                    auth_method: .Some("session"),
+                    action: action.clone(),
+                    decision: "allow",
+                    outcome: "ok",
+                },
+                false,
+            )
+            .Ok(move ctx)
+        }
         .Deny { reason, rule_id } => {
             let reason_str = match reason {
                 .PrincipalDisabled => "principal_disabled"
@@ -593,6 +613,9 @@ pub fn api_auth_login(
     state: GatewayState,
     req: http.Request,
 ) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    if !state.cfg.admin_ui_enabled {
+        return http.Response.status(404u16)
+    }
     if !validate_host_header(req, state.cfg.allowed_hosts) {
         return api_error(403u16, "disallowed_host", "host header rejected")
     }
@@ -790,13 +813,31 @@ pub fn api_clients_create(
     }
 
     if body.role is .Some(r) {
-        let _ = try homelab_obs_store.assign_principal_role(id, r)
+        match try homelab_obs_store.assign_principal_role(id, r) {
+            .Ok(_) => ()
+            .Err(_) => {
+                let _ = try homelab_obs_store.delete_principal(id)
+                return api_error(422u16, "invalid_role", "requested role does not exist")
+            }
+        }
     }
     for i in 0..body.role_ids.len() {
-        let _ = try homelab_obs_store.assign_principal_role(id, body.role_ids[i])
+        match try homelab_obs_store.assign_principal_role(id, body.role_ids[i]) {
+            .Ok(_) => ()
+            .Err(_) => {
+                let _ = try homelab_obs_store.delete_principal(id)
+                return api_error(422u16, "invalid_role", "requested role does not exist")
+            }
+        }
     }
     for i in 0..body.group_ids.len() {
-        let _ = try homelab_obs_store.add_principal_to_group(id, body.group_ids[i])
+        match try homelab_obs_store.add_principal_to_group(id, body.group_ids[i]) {
+            .Ok(_) => ()
+            .Err(_) => {
+                let _ = try homelab_obs_store.delete_principal(id)
+                return api_error(422u16, "invalid_group", "requested group does not exist")
+            }
+        }
     }
 
     let issued_cert: Option<homelab_obs_store.CertRecord> = .None
@@ -881,29 +922,44 @@ pub fn api_clients_patch(
     if body.enabled is .Some(en) {
         let _ = try homelab_obs_store.set_principal_enabled(id, en)
         if !en {
-            let still_has_admin = (try homelab_obs_store.has_admin_iam_principal()).ok() ?? false
-            if !still_has_admin {
-                let _ = try homelab_obs_store.set_principal_enabled(id, true)
+            let admin_count = (try homelab_obs_store.count_effective_admins()).ok() ?? 0u64
+            if admin_count == 0 {
+                let _ = try homelab_obs_store.set_principal_enabled(id, existing.enabled)
                 return api_error(409u16, "last_admin_guard", "cannot disable the last admin IAM principal")
             }
         }
     }
     for i in 0..body.add_roles.len() {
         let _ = try homelab_obs_store.assign_principal_role(id, body.add_roles[i])
+        let admin_count = (try homelab_obs_store.count_effective_admins()).ok() ?? 0u64
+        if admin_count == 0 {
+            let _ = try homelab_obs_store.unassign_principal_role(id, body.add_roles[i])
+            return api_error(409u16, "last_admin_guard", "cannot add role that removes the last admin IAM principal")
+        }
     }
     for i in 0..body.remove_roles.len() {
         let _ = try homelab_obs_store.unassign_principal_role(id, body.remove_roles[i])
-        let still_has_admin = (try homelab_obs_store.has_admin_iam_principal()).ok() ?? false
-        if !still_has_admin {
+        let admin_count = (try homelab_obs_store.count_effective_admins()).ok() ?? 0u64
+        if admin_count == 0 {
             let _ = try homelab_obs_store.assign_principal_role(id, body.remove_roles[i])
             return api_error(409u16, "last_admin_guard", "cannot remove role from last admin IAM principal")
         }
     }
     for i in 0..body.add_groups.len() {
         let _ = try homelab_obs_store.add_principal_to_group(id, body.add_groups[i])
+        let admin_count = (try homelab_obs_store.count_effective_admins()).ok() ?? 0u64
+        if admin_count == 0 {
+            let _ = try homelab_obs_store.remove_principal_from_group(id, body.add_groups[i])
+            return api_error(409u16, "last_admin_guard", "cannot add group that removes the last admin IAM principal")
+        }
     }
     for i in 0..body.remove_groups.len() {
         let _ = try homelab_obs_store.remove_principal_from_group(id, body.remove_groups[i])
+        let admin_count = (try homelab_obs_store.count_effective_admins()).ok() ?? 0u64
+        if admin_count == 0 {
+            let _ = try homelab_obs_store.add_principal_to_group(id, body.remove_groups[i])
+            return api_error(409u16, "last_admin_guard", "cannot remove group from last admin IAM principal")
+        }
     }
     let updated = (try homelab_obs_store.get_principal(id)).ok() ?? .Some(existing)
     audit_admin_mutation(state, ctx, "admin:clients:update", .Some(id), "ok")
@@ -1202,6 +1258,13 @@ pub fn api_upstreams_delete(
         .Ok(c) => move c
         .Err(resp) => return move resp
     }
+    let settings = match try homelab_obs_store.get_gateway_settings() {
+        .Ok(s) => move s
+        .Err(_) => return api_error(500u16, "store_error", "failed to read settings")
+    }
+    if !settings.allow_command_mutations {
+        return api_error(403u16, "command_mutations_disabled", "command mutations are disabled by policy")
+    }
     let .Some(name) = req.param(0) else {
         return api_error(400u16, "bad_request", "missing upstream name")
     }
@@ -1241,9 +1304,13 @@ pub fn api_upstreams_inspect(
     for i in 0..discovered.len() {
         let d = discovered[i]
         let prev_allowed = false
+        let access_class = "mutating"
         for j in 0..existing_tools.len() {
             if existing_tools[j].tool_name == d.tool_name {
                 prev_allowed = existing_tools[j].allowlisted
+                // Preserve an explicit admin-set access class across re-inspection;
+                // newly discovered tools always fail closed to "mutating".
+                access_class = existing_tools[j].access_class.clone()
                 break
             }
         }
@@ -1251,7 +1318,7 @@ pub fn api_upstreams_inspect(
             upstream_id: name.clone(),
             tool_name: d.tool_name.clone(),
             allowlisted: prev_allowed,
-            access_class: d.access_class.clone(),
+            access_class,
             description: d.description.clone(),
             input_schema_json: d.input_schema_json.clone(),
             schema_hash: d.schema_hash.clone(),
@@ -1434,6 +1501,15 @@ pub fn api_modules_delete(
     let .Some(name) = req.param(1) else {
         return api_error(400u16, "bad_request", "missing module item name")
     }
+    if kind == "probes" {
+        let settings = match try homelab_obs_store.get_gateway_settings() {
+            .Ok(s) => move s
+            .Err(_) => return api_error(500u16, "store_error", "failed to read settings")
+        }
+        if !settings.allow_command_mutations {
+            return api_error(403u16, "command_mutations_disabled", "probe command mutations are disabled")
+        }
+    }
     let ok = match kind {
         "resolvers" => (try homelab_obs_store.delete_resolver(name)).ok() ?? false
         "prometheus" => (try homelab_obs_store.delete_prometheus(name)).ok() ?? false
@@ -1503,11 +1579,27 @@ pub fn api_iam_roles_upsert(
         max_timeout_s: body.max_timeout_s,
         require_read_only: body.require_read_only,
     }
+    let old_role: Option<homelab_obs_store.RoleRecord> = match try homelab_obs_store.list_roles() {
+        .Ok(rs) => {
+            let found: Option<homelab_obs_store.RoleRecord> = .None
+            for i in 0..rs.len() {
+                if rs[i].id == body.id {
+                    found = .Some(rs[i].clone())
+                    break
+                }
+            }
+            found
+        }
+        .Err(_) => return api_error(500u16, "store_error", "failed to load role")
+    }
+    let old_policies = match try homelab_obs_store.list_role_policies(body.id) {
+        .Ok(ps) => move ps
+        .Err(_) => return api_error(500u16, "store_error", "failed to load role policies")
+    }
     match try homelab_obs_store.upsert_role(rr.clone()) {
         .Ok(_) => ()
         .Err(_) => return api_error(500u16, "store_error", "failed to save role")
     }
-    let old_policies = (try homelab_obs_store.list_role_policies(body.id)).ok() ?? []
     for i in 0..old_policies.len() {
         let _ = try homelab_obs_store.delete_role_policy(old_policies[i].id)
     }
@@ -1539,6 +1631,27 @@ pub fn api_iam_roles_upsert(
             allowed_targets_json: tjson,
         })
     }
+    let admin_count = (try homelab_obs_store.count_effective_admins()).ok() ?? 0u64
+    if admin_count == 0 {
+        // Roll back: remove new policies, restore previous role record and policies
+        // (or delete a newly created role so no partial policy change survives).
+        let current_policies = (try homelab_obs_store.list_role_policies(body.id)).ok() ?? []
+        for i in 0..current_policies.len() {
+            let _ = try homelab_obs_store.delete_role_policy(current_policies[i].id)
+        }
+        match old_role {
+            .Some(prev) => {
+                let _ = try homelab_obs_store.upsert_role(prev)
+                for i in 0..old_policies.len() {
+                    let _ = try homelab_obs_store.add_role_policy(old_policies[i].clone())
+                }
+            }
+            .None => {
+                let _ = try homelab_obs_store.delete_role(body.id)
+            }
+        }
+        return api_error(409u16, "last_admin_guard", "role policy update would remove the last admin IAM principal")
+    }
     let policies = (try homelab_obs_store.list_role_policies(body.id)).ok() ?? []
     audit_admin_mutation(state, ctx, "admin:iam:roles:upsert", .Some(body.id), "ok")
     api_json_response(200u16, RoleWithPoliciesDto { role: rr, policies })
@@ -1555,9 +1668,50 @@ pub fn api_iam_roles_delete(
     let .Some(id) = req.param(0) else {
         return api_error(400u16, "bad_request", "missing role id")
     }
-    for i in 0..ctx.effective_roles.len() {
-        if ctx.effective_roles[i].id == id {
-            return api_error(409u16, "last_admin_guard", "cannot delete a role currently held by the active admin")
+    let roles = match try homelab_obs_store.list_roles() {
+        .Ok(rs) => move rs
+        .Err(_) => return api_error(500u16, "store_error", "failed to load roles")
+    }
+    let old_role: Option<homelab_obs_store.RoleRecord> = .None
+    for i in 0..roles.len() {
+        if roles[i].id == id {
+            old_role = .Some(roles[i].clone())
+            break
+        }
+    }
+    let .Some(prev_role) = old_role else {
+        return api_error(404u16, "not_found", "role not found")
+    }
+    let old_policies = match try homelab_obs_store.list_role_policies(id) {
+        .Ok(ps) => move ps
+        .Err(_) => return api_error(500u16, "store_error", "failed to load role policies")
+    }
+    let principals = match try homelab_obs_store.list_principals() {
+        .Ok(ps) => move ps
+        .Err(_) => return api_error(500u16, "store_error", "failed to load principals")
+    }
+    let old_principals: Vec<str> = []
+    for i in 0..principals.len() {
+        let assigned = (try homelab_obs_store.list_principal_role_ids(principals[i].id)).ok() ?? []
+        for j in 0..assigned.len() {
+            if assigned[j] == id {
+                old_principals.push(principals[i].id.clone())
+                break
+            }
+        }
+    }
+    let groups = match try homelab_obs_store.list_groups() {
+        .Ok(gs) => move gs
+        .Err(_) => return api_error(500u16, "store_error", "failed to load groups")
+    }
+    let old_groups: Vec<str> = []
+    for i in 0..groups.len() {
+        let assigned = (try homelab_obs_store.list_group_role_ids(groups[i].id)).ok() ?? []
+        for j in 0..assigned.len() {
+            if assigned[j] == id {
+                old_groups.push(groups[i].id.clone())
+                break
+            }
         }
     }
     let ok = match try homelab_obs_store.delete_role(id) {
@@ -1566,6 +1720,20 @@ pub fn api_iam_roles_delete(
     }
     if !ok {
         return api_error(404u16, "not_found", "role not found")
+    }
+    let admin_count = (try homelab_obs_store.count_effective_admins()).ok() ?? 0u64
+    if admin_count == 0 {
+        let _ = try homelab_obs_store.upsert_role(prev_role)
+        for i in 0..old_policies.len() {
+            let _ = try homelab_obs_store.add_role_policy(old_policies[i].clone())
+        }
+        for i in 0..old_principals.len() {
+            let _ = try homelab_obs_store.assign_principal_role(old_principals[i], id)
+        }
+        for i in 0..old_groups.len() {
+            let _ = try homelab_obs_store.assign_group_role(old_groups[i], id)
+        }
+        return api_error(409u16, "last_admin_guard", "cannot delete role held by the last admin IAM principal")
     }
     audit_admin_mutation(state, ctx, "admin:iam:roles:delete", .Some(id), "ok")
     api_json_response(200u16, OkResponse { ok: true })
@@ -1632,12 +1800,39 @@ pub fn api_iam_groups_delete(
     let .Some(id) = req.param(0) else {
         return api_error(400u16, "bad_request", "missing group id")
     }
+    let groups = match try homelab_obs_store.list_groups() {
+        .Ok(gs) => move gs
+        .Err(_) => return api_error(500u16, "store_error", "failed to load groups")
+    }
+    let old_group: Option<homelab_obs_store.GroupRecord> = .None
+    for i in 0..groups.len() {
+        if groups[i].id == id {
+            old_group = .Some(groups[i].clone())
+            break
+        }
+    }
+    let .Some(prev_group) = old_group else {
+        return api_error(404u16, "not_found", "group not found")
+    }
+    let old_members = (try homelab_obs_store.list_group_principal_ids(id)).ok() ?? []
+    let old_roles = (try homelab_obs_store.list_group_role_ids(id)).ok() ?? []
     let ok = match try homelab_obs_store.delete_group(id) {
         .Ok(v) => v
         .Err(_) => return api_error(500u16, "store_error", "failed to delete group")
     }
     if !ok {
         return api_error(404u16, "not_found", "group not found")
+    }
+    let admin_count = (try homelab_obs_store.count_effective_admins()).ok() ?? 0u64
+    if admin_count == 0 {
+        let _ = try homelab_obs_store.upsert_group(prev_group)
+        for i in 0..old_roles.len() {
+            let _ = try homelab_obs_store.assign_group_role(id, old_roles[i])
+        }
+        for i in 0..old_members.len() {
+            let _ = try homelab_obs_store.add_principal_to_group(old_members[i], id)
+        }
+        return api_error(409u16, "last_admin_guard", "cannot delete group held by the last admin IAM principal")
     }
     audit_admin_mutation(state, ctx, "admin:iam:groups:delete", .Some(id), "ok")
     api_json_response(200u16, OkResponse { ok: true })
