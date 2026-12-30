@@ -1029,3 +1029,42 @@ test "store: target-scoped admin:iam:manage allow does not count as effective ad
         assert !has_admin_iam_principal()?
     }
 }
+
+test "store: migration v1 checksum remains immutable for v0.0.1a databases" {
+    let migs = migrations()
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: move migs) } {
+        init_schema()?
+        let rows = sql.tx_with(sql.TxMode.ReadOnly, |mut tx: sql.Tx| -> Vec<SingleStrRow> {
+            tx.query_as<SingleStrRow>(sql"""
+                SELECT checksum AS val FROM schema_migrations WHERE version = 1
+            """)?
+        })?
+        assert rows.len() == 1
+        assert rows[0].val == "b67475b194fb29fe5bff5ed440c3ffc1aaaf1743e357f538c3b98b7dcdfab6b1"
+    }
+}
+
+test "store: sanitize_audit_record_fallback neutralizes control bytes before redaction and matches caps" {
+    let long_cred = "0123456789abcdef0123456789abcdef0123456789abcdef"
+    let rec = sanitize_audit_record_fallback(AuditEventInput {
+        ts: "2026-01-01T00:00:00Z",
+        event_id: "evt-ctrl",
+        plane: "cli",
+        event_type: "admin_mutation",
+        principal_id: .Some("pr-1"),
+        auth_method: .None,
+        cred_id: .Some(long_cred),
+        action: "Bearer\u{0001}leaked_ctrl_secret_123",
+        target: .Some("token=\u{0002}leaked_target_456"),
+        decision: "deny",
+        deny_reason: .Some("Bearer\u{0001}leaked_reason_789"),
+        rule_id: .None,
+        outcome: "error",
+    })
+    assert rec.redacted
+    assert rec.truncated
+    assert !rec.action.contains("leaked_ctrl_secret_123")
+    assert rec.action.contains("[REDACTED]")
+    assert rec.cred_id is .Some(cid) && cid.len() <= 32
+    assert rec.deny_reason is .Some(dr) && !dr.contains("leaked_reason_789") && dr.len() <= 128
+}

@@ -953,6 +953,11 @@ pub fn hash_password_openssl(password: str) -> str needs { std.sys.Process, std.
     move hash_str
 }
 
+priv fn emit_cli_audit_fallback(move ev: homelab_obs_store.AuditEventInput) needs { std.sys.Stdio } {
+    let rec = homelab_obs_store.sanitize_audit_record_fallback(ev)
+    std.sys.Stdio.eprintln(std.json.encode(rec))
+}
+
 priv fn emit_cli_audit(
     event_type: str,
     principal_id: Option<str>,
@@ -983,7 +988,7 @@ priv fn emit_cli_audit(
             std.sys.Stdio.eprintln(std.json.encode(rec))
         }
         .Err(e) => {
-            std.sys.Stdio.eprintln(std.json.encode(fallback))
+            emit_cli_audit_fallback(move fallback)
             fail map_store_err("audit", e)
         }
     }

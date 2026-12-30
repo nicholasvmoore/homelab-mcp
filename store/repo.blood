@@ -161,9 +161,10 @@ priv fn strip_control_chars(s: str) -> str {
 }
 
 priv fn scrub_audit_str(raw: str, max_bytes: u64) -> (str, bool, bool) {
+    let had_ctrl = has_control_char(raw)
     let cleaned = strip_control_chars(raw)
     let out = homelab_obs_core.sanitize_output(cleaned, max_bytes)
-    (out.text, out.truncated, out.redacted)
+    (out.text, out.truncated, out.redacted || had_ctrl)
 }
 
 priv fn scrub_audit_opt(raw: Option<str>, max_bytes: u64) -> (Option<str>, bool, bool) {
@@ -1214,7 +1215,9 @@ pub fn prune_expired_sessions(now_s: i64) -> i64 needs { sql.Db, sql.sqlite.Sqli
 
 // --- Fixed-Slot Audit Ring ---
 
-pub fn append_audit_event(ev: AuditEventInput) -> AuditRecord needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+/// Scrub and bound an AuditEventInput with the exact same control-char neutralization,
+/// secret redaction, and field length caps used by persisted audit ring rows.
+pub fn sanitize_audit_record_fallback(ev: AuditEventInput) -> AuditRecord {
     let (ts, t1, r1) = scrub_audit_str(ev.ts, 64)
     let (event_id, t2, r2) = scrub_audit_str(ev.event_id, 128)
     let (plane, t3, r3) = scrub_audit_str(ev.plane, 32)
@@ -1230,6 +1233,48 @@ pub fn append_audit_event(ev: AuditEventInput) -> AuditRecord needs { sql.Db, sq
     let (outcome, t13, r13) = scrub_audit_str(ev.outcome, 64)
     let truncated = ev.truncated || t1 || t2 || t3 || t4 || t5 || t6 || t7 || t8 || t9 || t10 || t11 || t12 || t13
     let redacted = ev.redacted || r1 || r2 || r3 || r4 || r5 || r6 || r7 || r8 || r9 || r10 || r11 || r12 || r13
+    AuditRecord {
+        slot: 0u64,
+        seq: 0u64,
+        ts,
+        event_id,
+        plane,
+        event_type,
+        principal_id,
+        auth_method,
+        cred_id,
+        action,
+        target,
+        decision,
+        deny_reason,
+        rule_id,
+        outcome,
+        duration_ms: ev.duration_ms,
+        output_bytes: ev.output_bytes,
+        truncated,
+        redacted,
+    }
+}
+
+pub fn append_audit_event(ev: AuditEventInput) -> AuditRecord needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let scrubbed = sanitize_audit_record_fallback(ev)
+    let ts = scrubbed.ts
+    let event_id = scrubbed.event_id
+    let plane = scrubbed.plane
+    let event_type = scrubbed.event_type
+    let principal_id = scrubbed.principal_id
+    let auth_method = scrubbed.auth_method
+    let cred_id = scrubbed.cred_id
+    let action = scrubbed.action
+    let target = scrubbed.target
+    let decision = scrubbed.decision
+    let deny_reason = scrubbed.deny_reason
+    let rule_id = scrubbed.rule_id
+    let outcome = scrubbed.outcome
+    let truncated = scrubbed.truncated
+    let redacted = scrubbed.redacted
+    let duration_ms = scrubbed.duration_ms
+    let output_bytes = scrubbed.output_bytes
 
     try {
         sql.tx_write(|mut tx: sql.Tx| -> AuditRecord {
