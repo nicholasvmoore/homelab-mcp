@@ -423,16 +423,6 @@ priv fn active_cert_ids_for_principal(principal_id: str) -> Vec<str> needs { sql
     ids
 }
 
-priv fn revoke_cert_ids(ids: Vec<str>, revoked_at: str, reason: str) -> Result<(), str> needs { sql.Db, sql.sqlite.Sqlite } {
-    for i in 0..ids.len() {
-        match try homelab_obs_store.revoke_cert(ids[i].clone(), revoked_at.clone(), .Some(reason.clone())) {
-            .Ok(_) => ()
-            .Err(_) => return .Err("failed to revoke previous certificate '${ids[i]}'")
-        }
-    }
-    .Ok(())
-}
-
 priv fn require_revoke_permission(
     state: GatewayState,
     ctx: AdminSessionContext,
@@ -503,7 +493,10 @@ priv fn issue_p12_response(
     }
     let now_ts = now_rfc3339()
     let cert_id = new_cert_id(p.id.clone())
-    let (p12_bytes, meta) = match try homelab_obs_pki.issue_client_p12(ca_cert, ca_key, p.id.clone(), p.subject.clone(), ttl_days, password) {
+    let p12_res = std.sync.Shared.with_mutex(state.ca_lock, |mut _lock: bool| -> Result<(Vec<u8>, homelab_obs_pki.CertMetadata), homelab_obs_pki.PkiError> {
+        try homelab_obs_pki.issue_client_p12(ca_cert, ca_key, p.id.clone(), p.subject.clone(), ttl_days, password)
+    })
+    let (p12_bytes, meta) = match p12_res {
         .Ok((bytes, m)) => (move bytes, move m)
         .Err(homelab_obs_pki.PkiError { message }) => return api_error(422u16, "p12_failed", message)
     }
@@ -520,18 +513,17 @@ priv fn issue_p12_response(
         created_at: now_ts.clone(),
         issuer_ca_id: .Some(signing_id.clone()),
     }
-    match try homelab_obs_store.insert_cert(crec) {
+    let save_res = if revoke_previous {
+        try homelab_obs_store.insert_cert_and_revoke_previous(crec, previous_active, now_ts, "rotated")
+    } else {
+        try homelab_obs_store.insert_cert(crec)
+    }
+    match save_res {
         .Ok(_) => ()
         .Err(.Conflict) => return api_error(409u16, "conflict", "certificate already registered")
-        .Err(_) => return api_error(500u16, "store_error", "failed to insert certificate")
-    }
-    if revoke_previous {
-        match revoke_cert_ids(previous_active, now_ts, "rotated") {
-            .Ok(_) => ()
-            .Err(msg) => {
-                audit_admin_mutation(state, ctx, audit_action, .Some(cert_id), "error")
-                return api_error(500u16, "revoke_failed", msg)
-            }
+        .Err(_) => {
+            audit_admin_mutation(state, ctx, audit_action, .Some(cert_id), "error")
+            return api_error(500u16, "store_error", "failed to save certificate")
         }
     }
     audit_admin_mutation(state, ctx, audit_action, .Some(cert_id), "ok")
@@ -1192,7 +1184,10 @@ pub fn api_clients_create(
             }
         }
         let ttl = body.ttl_days ?? 90u64
-        let signed = match try homelab_obs_pki.sign_client_csr(csr, ca_cert, ca_key, id, subject, ttl) {
+        let signed_res = std.sync.Shared.with_mutex(state.ca_lock, |mut _lock: bool| -> Result<homelab_obs_pki.SignedCertResult, homelab_obs_pki.PkiError> {
+            try homelab_obs_pki.sign_client_csr(csr, ca_cert, ca_key, id.clone(), subject.clone(), ttl)
+        })
+        let signed = match signed_res {
             .Ok(s) => move s
             .Err(homelab_obs_pki.PkiError { message }) => {
                 let _ = try homelab_obs_store.delete_principal(id)
@@ -1360,7 +1355,10 @@ pub fn api_clients_issue_cert(
         }
         let ttl = body.ttl_days ?? 90u64
         let san = body.san_uri ?? p.subject
-        let signed = match try homelab_obs_pki.sign_client_csr(csr, ca_cert, ca_key, p.id, san, ttl) {
+        let signed_res = std.sync.Shared.with_mutex(state.ca_lock, |mut _lock: bool| -> Result<homelab_obs_pki.SignedCertResult, homelab_obs_pki.PkiError> {
+            try homelab_obs_pki.sign_client_csr(csr, ca_cert, ca_key, p.id.clone(), san, ttl)
+        })
+        let signed = match signed_res {
             .Ok(s) => move s
             .Err(homelab_obs_pki.PkiError { message }) => return api_error(422u16, "csr_sign_failed", message)
         }
@@ -1543,7 +1541,10 @@ pub fn api_clients_rotate(
         if ttl < 1 || ttl > 365 {
             return api_error(422u16, "invalid_ttl", "ttl_days must be in 1..=365")
         }
-        let signed = match try homelab_obs_pki.sign_client_csr(csr, ca_cert, ca_key, p.id.clone(), p.subject.clone(), ttl) {
+        let signed_res = std.sync.Shared.with_mutex(state.ca_lock, |mut _lock: bool| -> Result<homelab_obs_pki.SignedCertResult, homelab_obs_pki.PkiError> {
+            try homelab_obs_pki.sign_client_csr(csr, ca_cert, ca_key, p.id.clone(), p.subject.clone(), ttl)
+        })
+        let signed = match signed_res {
             .Ok(s) => move s
             .Err(homelab_obs_pki.PkiError { message }) => return api_error(422u16, "csr_sign_failed", message)
         }
@@ -1561,18 +1562,17 @@ pub fn api_clients_rotate(
             created_at: now_ts.clone(),
             issuer_ca_id: .Some(signing_id),
         }
-        match try homelab_obs_store.insert_cert(crec.clone()) {
+        let save_res = if body.revoke_previous {
+            try homelab_obs_store.insert_cert_and_revoke_previous(crec.clone(), previous_active, now_ts, "rotated")
+        } else {
+            try homelab_obs_store.insert_cert(crec.clone())
+        }
+        match save_res {
             .Ok(_) => ()
             .Err(.Conflict) => return api_error(409u16, "conflict", "certificate already registered")
-            .Err(_) => return api_error(500u16, "store_error", "failed to insert certificate")
-        }
-        if body.revoke_previous {
-            match revoke_cert_ids(previous_active, now_ts, "rotated") {
-                .Ok(_) => ()
-                .Err(msg) => {
-                    audit_admin_mutation(state, ctx, "admin:certs:rotate", .Some(crec.cert_id.clone()), "error")
-                    return api_error(500u16, "revoke_failed", msg)
-                }
+            .Err(_) => {
+                audit_admin_mutation(state, ctx, "admin:certs:rotate", .Some(crec.cert_id.clone()), "error")
+                return api_error(500u16, "store_error", "failed to save rotated certificate")
             }
         }
         audit_admin_mutation(state, ctx, "admin:certs:rotate", .Some(crec.cert_id.clone()), "ok")
@@ -1605,18 +1605,17 @@ pub fn api_clients_rotate(
             created_at: now_ts.clone(),
             issuer_ca_id: .None,
         }
-        match try homelab_obs_store.insert_cert(crec.clone()) {
+        let save_res = if body.revoke_previous {
+            try homelab_obs_store.insert_cert_and_revoke_previous(crec.clone(), previous_active, now_ts, "rotated")
+        } else {
+            try homelab_obs_store.insert_cert(crec.clone())
+        }
+        match save_res {
             .Ok(_) => ()
             .Err(.Conflict) => return api_error(409u16, "conflict", "certificate already registered")
-            .Err(_) => return api_error(500u16, "store_error", "failed to insert certificate")
-        }
-        if body.revoke_previous {
-            match revoke_cert_ids(previous_active, now_ts, "rotated") {
-                .Ok(_) => ()
-                .Err(msg) => {
-                    audit_admin_mutation(state, ctx, "admin:certs:rotate", .Some(crec.cert_id.clone()), "error")
-                    return api_error(500u16, "revoke_failed", msg)
-                }
+            .Err(_) => {
+                audit_admin_mutation(state, ctx, "admin:certs:rotate", .Some(crec.cert_id.clone()), "error")
+                return api_error(500u16, "store_error", "failed to save rotated certificate")
             }
         }
         audit_admin_mutation(state, ctx, "admin:certs:rotate", .Some(crec.cert_id.clone()), "ok")
@@ -2749,6 +2748,20 @@ pub fn api_auth_ca_get(
     })
 }
 
+priv fn write_file_atomic_mode(path: str, data: Vec<u8>, mode: u32) -> bool needs { std.sys.Fs } {
+    let staged = match try std.sys.AtomicFile.create(path, mode) {
+        .Ok(s) => move s
+        .Err(_) => return false
+    }
+    match try staged.write_all(data.view_of()) {
+        .Ok(_) => (try std.sys.AtomicFile.commit_durable(move staged, .Stable)).is_ok()
+        .Err(_) => {
+            std.sys.AtomicFile.abort(move staged)
+            false
+        }
+    }
+}
+
 pub fn api_auth_ca_rotate(
     state: GatewayState,
     req: http.Request,
@@ -2765,68 +2778,93 @@ pub fn api_auth_ca_rotate(
         .Ok(c) => move c
         .Err(resp) => return move resp
     }
-    let (ca_cert_path, ca_key_path, old_signing_id) = match require_local_ca_context(state) {
-        .Ok(v) => v
-        .Err(resp) => return move resp
-    }
     let suffix = match try generate_random_hex(4) {
         .Ok(h) => move h
         .Err(_) => return api_error(500u16, "random_failed", "failed to generate CA id")
     }
     let new_id = "local-ca-$suffix"
     let cn = "homelab-obs-mcp Local CA $suffix"
-    // Stage new CA material under unique sibling paths first so live CA files are
-    // untouched if generation or SQLite registration fails.
-    let staged_cert_path = "${ca_cert_path}.new.${suffix}"
-    let staged_key_path = "${ca_key_path}.new.${suffix}"
-    let info = match try homelab_obs_pki.init_local_ca(cn, staged_cert_path.clone(), staged_key_path.clone(), 3650u64) {
-        .Ok(i) => move i
-        .Err(homelab_obs_pki.PkiError { message }) => {
-            let _ = try std.sys.Fs.remove(staged_cert_path)
-            let _ = try std.sys.Fs.remove(staged_key_path)
-            return api_error(500u16, "ca_rotate_failed", message)
-        }
-    }
-    let now_ts = now_rfc3339()
-    let rec = homelab_obs_store.TrustedCaRecord {
-        id: new_id.clone(),
-        subject_dn: info.subject_dn,
-        sha256_hex: info.sha256_hex,
-        cert_pem: info.cert_pem,
-        is_signing: true,
-        active: true,
-        not_before: info.not_before,
-        not_after: info.not_after,
-        created_at: now_ts,
-    }
-    match try homelab_obs_store.upsert_ca(rec) {
-        .Ok(_) => ()
-        .Err(_) => {
-            let _ = try std.sys.Fs.remove(staged_cert_path)
-            let _ = try std.sys.Fs.remove(staged_key_path)
-            return api_error(500u16, "store_error", "failed to register rotated CA")
-        }
-    }
-    let key_renamed = (try std.sys.Fs.rename(staged_key_path.clone(), ca_key_path.clone())).is_ok()
-    let cert_renamed = if key_renamed {
-        (try std.sys.Fs.rename(staged_cert_path.clone(), ca_cert_path.clone())).is_ok()
-    } else {
-        false
-    }
-    if !key_renamed || !cert_renamed {
-        let _ = try std.sys.Fs.remove(staged_cert_path)
-        let _ = try std.sys.Fs.remove(staged_key_path)
-        // Best-effort DB rollback to previous signing CA on rename failure.
-        let prev_cas = (try homelab_obs_store.list_cas()).ok() ?? []
-        for i in 0..prev_cas.len() {
-            if prev_cas[i].id == old_signing_id {
-                let restore = prev_cas[i].clone()
-                restore.is_signing = true
-                let _ = try homelab_obs_store.upsert_ca(restore)
-                break
+    // Serialize CA rotation with CA signing/CRL operations, archive the previous
+    // signing CA's cert/key atomically (0600 for key) for per-CA CRLs and rollback.
+    let rot_res: Result<(), http.Response> = std.sync.Shared.with_mutex(
+        state.ca_lock,
+        |mut _lock: bool| -> Result<(), http.Response> {
+            let (ca_cert_path, ca_key_path, old_signing_id) = match require_local_ca_context(state) {
+                .Ok(v) => v
+                .Err(resp) => return .Err(move resp)
             }
-        }
-        return api_error(500u16, "ca_rotate_failed", "failed to atomically swap rotated CA files")
+            let prev_cert_bytes = match try std.sys.Fs.read(ca_cert_path.clone()) {
+                .Ok(b) => move b
+                .Err(_) => return .Err(api_error(500u16, "ca_rotate_failed", "failed to read current CA cert for archival"))
+            }
+            let prev_key_bytes = match try std.sys.Fs.read(ca_key_path.clone()) {
+                .Ok(b) => move b
+                .Err(_) => return .Err(api_error(500u16, "ca_rotate_failed", "failed to read current CA key for archival"))
+            }
+            let archived_cert_path = "${ca_cert_path}.${old_signing_id}"
+            let archived_key_path = "${ca_key_path}.${old_signing_id}"
+            if !write_file_atomic_mode(archived_cert_path.clone(), prev_cert_bytes.clone(), 0o644u32) {
+                return .Err(api_error(500u16, "ca_rotate_failed", "failed to archive previous CA cert"))
+            }
+            if !write_file_atomic_mode(archived_key_path.clone(), prev_key_bytes.clone(), 0o600u32) {
+                let _ = try std.sys.Fs.remove(archived_cert_path)
+                return .Err(api_error(500u16, "ca_rotate_failed", "failed to archive previous CA key"))
+            }
+
+            let staged_cert_path = "${ca_cert_path}.new.${suffix}"
+            let staged_key_path = "${ca_key_path}.new.${suffix}"
+            let info = match try homelab_obs_pki.init_local_ca(cn, staged_cert_path.clone(), staged_key_path.clone(), 3650u64) {
+                .Ok(i) => move i
+                .Err(homelab_obs_pki.PkiError { message }) => {
+                    let _ = try std.sys.Fs.remove(staged_cert_path)
+                    let _ = try std.sys.Fs.remove(staged_key_path)
+                    let _ = try std.sys.Fs.remove(archived_cert_path)
+                    let _ = try std.sys.Fs.remove(archived_key_path)
+                    return .Err(api_error(500u16, "ca_rotate_failed", message))
+                }
+            }
+            let key_renamed = (try std.sys.Fs.rename(staged_key_path.clone(), ca_key_path.clone())).is_ok()
+            let cert_renamed = if key_renamed {
+                (try std.sys.Fs.rename(staged_cert_path.clone(), ca_cert_path.clone())).is_ok()
+            } else {
+                false
+            }
+            if !key_renamed || !cert_renamed {
+                let _ = try std.sys.Fs.remove(staged_cert_path)
+                let _ = try std.sys.Fs.remove(staged_key_path)
+                let _ = write_file_atomic_mode(ca_key_path.clone(), prev_key_bytes.clone(), 0o600u32)
+                let _ = write_file_atomic_mode(ca_cert_path.clone(), prev_cert_bytes.clone(), 0o644u32)
+                let _ = try std.sys.Fs.remove(archived_cert_path)
+                let _ = try std.sys.Fs.remove(archived_key_path)
+                return .Err(api_error(500u16, "ca_rotate_failed", "failed to atomically swap rotated CA files"))
+            }
+            let now_ts = now_rfc3339()
+            let rec = homelab_obs_store.TrustedCaRecord {
+                id: new_id.clone(),
+                subject_dn: info.subject_dn,
+                sha256_hex: info.sha256_hex,
+                cert_pem: info.cert_pem,
+                is_signing: true,
+                active: true,
+                not_before: info.not_before,
+                not_after: info.not_after,
+                created_at: now_ts,
+            }
+            match try homelab_obs_store.upsert_ca(rec) {
+                .Ok(_) => .Ok(())
+                .Err(_) => {
+                    let _ = write_file_atomic_mode(ca_key_path.clone(), prev_key_bytes, 0o600u32)
+                    let _ = write_file_atomic_mode(ca_cert_path.clone(), prev_cert_bytes, 0o644u32)
+                    let _ = try std.sys.Fs.remove(archived_cert_path)
+                    let _ = try std.sys.Fs.remove(archived_key_path)
+                    .Err(api_error(500u16, "store_error", "failed to register rotated CA"))
+                }
+            }
+        },
+    )
+    match rot_res {
+        .Ok(_) => ()
+        .Err(resp) => return move resp
     }
     audit_admin_mutation(state, ctx, "admin:auth:ca:rotate", .Some(new_id), "ok")
     let cas = (try homelab_obs_store.list_cas()).ok() ?? []
@@ -2930,32 +2968,54 @@ pub fn api_auth_crl_get(
         .Ok(c) => move c
         .Err(resp) => return move resp
     }
-    let (ca_cert, ca_key, _signing_id) = match require_local_ca_context(state) {
-        .Ok(v) => v
-        .Err(resp) => return move resp
-    }
     let q = parse_query_pairs(req)
     let ca_filter = http.Form.get_cloned(q.view_of(), "ca_id")
-    let revoked_recs = match ca_filter {
-        .Some(cid) => {
-            if (try homelab_obs_core.validate_ident(cid)).is_err() {
-                return api_error(422u16, "invalid_ca_id", "invalid ca_id query parameter")
-            }
-            (try homelab_obs_store.list_revoked_certs_for_ca(cid)).ok() ?? []
+    if ca_filter is .Some(ref_cid) {
+        if (try homelab_obs_core.validate_ident(ref_cid)).is_err() {
+            return api_error(422u16, "invalid_ca_id", "invalid ca_id query parameter")
         }
-        .None => (try homelab_obs_store.list_revoked_certs_for_active_cas()).ok() ?? []
     }
-    let revoked: Vec<homelab_obs_pki.CrlRevokedEntry> = []
-    for i in 0..revoked_recs.len() {
-        revoked.push(homelab_obs_pki.CrlRevokedEntry {
-            serial_hex: revoked_recs[i].serial_hex.clone(),
-            revoked_at: revoked_recs[i].revoked_at.clone(),
-        })
-    }
-    let (num, _ts) = (try homelab_obs_store.get_crl_state()).ok() ?? (1u64, "")
-    let crl_pem = match try homelab_obs_pki.generate_crl_pem(ca_cert, ca_key, revoked, num) {
+    let crl_res: Result<str, http.Response> = std.sync.Shared.with_mutex(
+        state.ca_lock,
+        |mut _lock: bool| -> Result<str, http.Response> {
+            let (base_cert, base_key, signing_id) = match require_local_ca_context(state) {
+                .Ok(v) => v
+                .Err(resp) => return .Err(move resp)
+            }
+            let (target_ca_id, issuer_cert, issuer_key) = match ca_filter {
+                .Some(cid) => {
+                    if cid == signing_id {
+                        (signing_id, base_cert, base_key)
+                    } else {
+                        let arch_cert = "${base_cert}.${cid}"
+                        let arch_key = "${base_key}.${cid}"
+                        if (try std.sys.Fs.stat(arch_cert.clone())).is_err() || (try std.sys.Fs.stat(arch_key.clone())).is_err() {
+                            return .Err(api_error(404u16, "ca_key_not_found", "no local CRL signing key archived for ca_id"))
+                        }
+                        (cid, arch_cert, arch_key)
+                    }
+                }
+                .None => (signing_id, base_cert, base_key)
+            }
+            // Strictly issuer-scoped X.509 CRL for target_ca_id.
+            let revoked_recs = (try homelab_obs_store.list_revoked_certs_for_ca(target_ca_id)).ok() ?? []
+            let revoked: Vec<homelab_obs_pki.CrlRevokedEntry> = []
+            for i in 0..revoked_recs.len() {
+                revoked.push(homelab_obs_pki.CrlRevokedEntry {
+                    serial_hex: revoked_recs[i].serial_hex.clone(),
+                    revoked_at: revoked_recs[i].revoked_at.clone(),
+                })
+            }
+            let (num, _ts) = (try homelab_obs_store.get_crl_state()).ok() ?? (1u64, "")
+            match try homelab_obs_pki.generate_crl_pem(issuer_cert, issuer_key, revoked, num) {
+                .Ok(p) => .Ok(move p)
+                .Err(homelab_obs_pki.PkiError { message }) => .Err(api_error(500u16, "crl_failed", message))
+            }
+        },
+    )
+    let crl_pem = match crl_res {
         .Ok(p) => move p
-        .Err(homelab_obs_pki.PkiError { message }) => return api_error(500u16, "crl_failed", message)
+        .Err(resp) => return move resp
     }
     http.Response {
         status: 200u16,
@@ -2973,26 +3033,35 @@ pub fn api_auth_crl_rotate(
         .Ok(c) => move c
         .Err(resp) => return move resp
     }
-    let (ca_cert, ca_key, _signing_id) = match require_local_ca_context(state) {
-        .Ok(v) => v
-        .Err(resp) => return move resp
-    }
     let ts = now_rfc3339()
-    let next_num = match try homelab_obs_store.increment_crl_number(ts.clone()) {
+    let rot_res: Result<u64, http.Response> = std.sync.Shared.with_mutex(
+        state.ca_lock,
+        |mut _lock: bool| -> Result<u64, http.Response> {
+            let (ca_cert, ca_key, signing_id) = match require_local_ca_context(state) {
+                .Ok(v) => v
+                .Err(resp) => return .Err(move resp)
+            }
+            let next_num = match try homelab_obs_store.increment_crl_number(ts.clone()) {
+                .Ok(n) => n
+                .Err(_) => return .Err(api_error(500u16, "store_error", "failed to persist CRL number"))
+            }
+            let revoked_recs = (try homelab_obs_store.list_revoked_certs_for_ca(signing_id)).ok() ?? []
+            let revoked: Vec<homelab_obs_pki.CrlRevokedEntry> = []
+            for i in 0..revoked_recs.len() {
+                revoked.push(homelab_obs_pki.CrlRevokedEntry {
+                    serial_hex: revoked_recs[i].serial_hex.clone(),
+                    revoked_at: revoked_recs[i].revoked_at.clone(),
+                })
+            }
+            match try homelab_obs_pki.generate_crl_pem(ca_cert, ca_key, revoked, next_num) {
+                .Ok(_) => .Ok(next_num)
+                .Err(homelab_obs_pki.PkiError { message }) => .Err(api_error(500u16, "crl_failed", message))
+            }
+        },
+    )
+    let next_num = match rot_res {
         .Ok(n) => n
-        .Err(_) => return api_error(500u16, "store_error", "failed to persist CRL number")
-    }
-    let revoked_recs = (try homelab_obs_store.list_revoked_certs_for_active_cas()).ok() ?? []
-    let revoked: Vec<homelab_obs_pki.CrlRevokedEntry> = []
-    for i in 0..revoked_recs.len() {
-        revoked.push(homelab_obs_pki.CrlRevokedEntry {
-            serial_hex: revoked_recs[i].serial_hex.clone(),
-            revoked_at: revoked_recs[i].revoked_at.clone(),
-        })
-    }
-    let _ = match try homelab_obs_pki.generate_crl_pem(ca_cert, ca_key, revoked, next_num) {
-        .Ok(p) => move p
-        .Err(homelab_obs_pki.PkiError { message }) => return api_error(500u16, "crl_failed", message)
+        .Err(resp) => return move resp
     }
     std.sync.Shared.with_mutex(state.crl_number, |mut n: u64| -> () { n = next_num })
     std.sync.Shared.with_mutex(state.crl_updated_at, |mut s: str| -> () { s = ts.clone() })

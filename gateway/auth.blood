@@ -1110,12 +1110,14 @@ pub fn authenticate_admin_request(
         // GET/auth paths never write to SQLite; expired rows are pruned lazily on login.
         fail AuthFailure { status: 401, reason: "session_expired" }
     }
-    // Enforce idle timeout entirely in memory (zero DB writes on GET).
+    // Enforce idle timeout in memory on active GETs (zero DB writes on active requests);
+    // once idle-expired, tombstone in memory AND revoke in SQLite so subsequent requests
+    // and process restarts cannot bypass idle expiry.
     let idle_expired = std.sync.Shared.with_mutex(state.session_last_active, |mut m: Map<str, i64>| -> bool {
         match m.lookup(token_hash.clone()) {
             .Some(last) => {
-                if now_s - last > ADMIN_SESSION_IDLE_TTL_S {
-                    let _ = m.remove(token_hash.clone())
+                if last < 0i64 || now_s - last > ADMIN_SESSION_IDLE_TTL_S {
+                    m.insert(token_hash.clone(), -1i64)
                     true
                 } else {
                     m.insert(token_hash.clone(), now_s)
@@ -1123,15 +1125,21 @@ pub fn authenticate_admin_request(
                 }
             }
             .None => {
-                if m.len() >= 4096 {
-                    m.clear()
+                if now_s - session.created_at_s > ADMIN_SESSION_IDLE_TTL_S {
+                    m.insert(token_hash.clone(), -1i64)
+                    true
+                } else {
+                    if m.len() >= 4096 {
+                        m.clear()
+                    }
+                    m.insert(token_hash.clone(), now_s)
+                    false
                 }
-                m.insert(token_hash.clone(), now_s)
-                false
             }
         }
     })
     if idle_expired {
+        let _ = try homelab_obs_store.delete_admin_session(token_hash.clone())
         fail AuthFailure { status: 401, reason: "session_idle_timeout" }
     }
     let .Some((principal, roles)) = load_principal_and_roles(session.principal_id) else {

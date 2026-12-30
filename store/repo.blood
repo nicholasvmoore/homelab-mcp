@@ -1070,6 +1070,42 @@ pub fn insert_cert(c: CertRecord) needs { sql.Db, sql.sqlite.Sqlite } fails { St
     """)?
 }
 
+/// Atomically insert a new certificate and revoke the listed previous certificates
+/// inside one SQLite write transaction so partial rotation states cannot occur.
+pub fn insert_cert_and_revoke_previous(
+    c: CertRecord,
+    previous_ids: Vec<str>,
+    revoked_at: str,
+    reason: str,
+) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            let _ = tx.exec(sql"""
+                INSERT INTO principal_credentials (
+                    cert_id, principal_id, serial_hex, sha256_hex, subject_dn, san_uri,
+                    not_before, not_after, status, revoked_at, revoked_reason, created_at,
+                    issuer_ca_id
+                ) VALUES (
+                    ${c.cert_id}, ${c.principal_id}, ${c.serial_hex}, ${c.sha256_hex},
+                    ${c.subject_dn}, ${c.san_uri}, ${c.not_before}, ${c.not_after},
+                    ${c.status}, ${c.revoked_at}, ${c.revoked_reason}, ${c.created_at},
+                    ${c.issuer_ca_id}
+                )
+            """)?
+            for i in 0..previous_ids.len() {
+                let prev_id = previous_ids[i]
+                let _ = tx.exec(sql"""
+                    UPDATE principal_credentials
+                    SET status = 'revoked', revoked_at = $revoked_at, revoked_reason = $reason
+                    WHERE cert_id = $prev_id AND status = 'active'
+                """)?
+            }
+        })?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+}
+
 pub fn get_cert_by_sha256(sha256_hex: str) -> Option<CertRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
     query_opt_q<CertRecord>(sql"""
         SELECT cert_id, principal_id, serial_hex, sha256_hex, subject_dn, san_uri,

@@ -2813,7 +2813,7 @@ test "gateway: idle session timeout is memory-only and re-login rotates old sess
             )?
             assert me1.status == 200u16
 
-            // Simulate idle expiry in memory and verify GET rejects without DB writes.
+            // Simulate idle expiry in memory and verify repeated GETs stay permanently rejected.
             let old_ts = now_epoch_s() - ADMIN_SESSION_IDLE_TTL_S - 10i64
             std.sync.Shared.with_mutex(state.session_last_active, |mut m: Map<str, i64>| -> () {
                 m.insert(hash1.clone(), old_ts)
@@ -2824,7 +2824,13 @@ test "gateway: idle session timeout is memory-only and re-login rotates old sess
             )?
             assert me_idle.status == 401u16
             assert me_idle.text()?.contains("session_idle_timeout")
-            assert homelab_obs_store.get_admin_session(hash1.clone())?.is_some()
+            // Second attempt with the same idle-expired cookie must also be rejected (not re-admitted).
+            let me_idle_retry = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/auth/me")
+                    .with_header("Cookie", cookie1.clone())?,
+            )?
+            assert me_idle_retry.status == 401u16
+            assert homelab_obs_store.get_admin_session(hash1.clone())?.is_none()
 
             // Re-login carrying the old cookie rotates/revokes the old session hash.
             let login2 = http.Call.execute(
@@ -3283,33 +3289,35 @@ test "gateway: p12 one-time stream, rotate endpoint revocation, and overlapping 
             assert key_stat.kind == .File
             assert (key_stat.mode & 63u16) == 0u16
 
-            // Published CRL after CA rotation still retains revoked certs from the retained active CA.
+            // Default CRL after CA rotation is strictly issuer-scoped to the new signing CA,
+            // while ?ca_id=local-ca signs a valid X.509 CRL with the archived old CA key containing its revocations.
             let serial_upper_buf = std.bytes.Bytes.with_capacity(first_cert.serial_hex.len())
             for i in 0..first_cert.serial_hex.len() {
                 let b = first_cert.serial_hex.byte(i)
                 serial_upper_buf.push_byte(if b >= 'a' && b <= 'f' { b - 32u8 } else { b })
             }
             let serial_upper = serial_upper_buf.to_str() ?? ""
-            let post_rot_crl = http.Call.execute(
+            let new_ca_crl = http.Call.execute(
                 http.ClientRequest.get("http://127.0.0.1/api/v1/auth/ca/crl")
                     .with_header("Cookie", cookie.clone())?,
             )?
-            assert post_rot_crl.status == 200u16
-            let post_crl_path = "$tmp_dir/post_rot.crl"
-            std.sys.write_text(post_crl_path, post_rot_crl.text()?)?
-            let post_crl_text = run_openssl_args(["crl", "-in", post_crl_path, "-text", "-noout"])?
-            assert post_crl_text.contains(serial_upper)
+            assert new_ca_crl.status == 200u16
+            let new_crl_path = "$tmp_dir/new_ca.crl"
+            std.sys.write_text(new_crl_path, new_ca_crl.text()?)?
+            let new_crl_text = run_openssl_args(["crl", "-in", new_crl_path, "-text", "-noout"])?
+            assert !new_crl_text.contains(serial_upper)
 
-            // Explicit ?ca_id=<new_ca_id> scopes the CRL to the new CA only.
-            let scoped_crl = http.Call.execute(
-                http.ClientRequest.get("http://127.0.0.1/api/v1/auth/ca/crl?ca_id=${new_ca_id}")
+            let old_ca_crl = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/auth/ca/crl?ca_id=local-ca")
                     .with_header("Cookie", cookie)?,
             )?
-            assert scoped_crl.status == 200u16
-            let scoped_crl_path = "$tmp_dir/scoped_rot.crl"
-            std.sys.write_text(scoped_crl_path, scoped_crl.text()?)?
-            let scoped_crl_text = run_openssl_args(["crl", "-in", scoped_crl_path, "-text", "-noout"])?
-            assert !scoped_crl_text.contains(serial_upper)
+            assert old_ca_crl.status == 200u16
+            let old_crl_path = "$tmp_dir/old_ca.crl"
+            std.sys.write_text(old_crl_path, old_ca_crl.text()?)?
+            // Verify signature of old-CA CRL against the archived old CA certificate!
+            let _ = run_openssl_args(["crl", "-in", old_crl_path.clone(), "-CAfile", "${ca_cert_path}.local-ca", "-noout"])?
+            let old_crl_text = run_openssl_args(["crl", "-in", old_crl_path, "-text", "-noout"])?
+            assert old_crl_text.contains(serial_upper)
         }
     }
 }
