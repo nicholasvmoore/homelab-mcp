@@ -1358,6 +1358,9 @@ pub fn api_upstreams_inspect(
             if message.contains("reserved") {
                 return api_error(422u16, "reserved_tool_name", message)
             }
+            if message.contains("duplicate") {
+                return api_error(422u16, "duplicate_tool_name", message)
+            }
             if message.contains("exceeds") {
                 return api_error(422u16, "upstream_tool_limit_exceeded", message)
             }
@@ -1373,25 +1376,31 @@ pub fn api_upstreams_inspect(
         if homelab_obs_core.is_reserved_builtin_tool(d.tool_name) {
             return api_error(422u16, "reserved_tool_name", "upstream tool name '${d.tool_name}' is reserved for a built-in tool")
         }
+        let existed = false
         let prev_allowed = false
         let prev_hash = ""
         let access_class = "mutating"
         for j in 0..existing_tools.len() {
             if existing_tools[j].tool_name == d.tool_name {
+                existed = true
                 prev_allowed = existing_tools[j].allowlisted
                 prev_hash = existing_tools[j].schema_hash.clone()
-                // Preserve an explicit admin-set access class across re-inspection;
-                // newly discovered tools always fail closed to "mutating".
+                // Preserve an explicit admin-set access class across re-inspection
+                // only when the schema hash is unchanged; newly discovered or drifted
+                // tools always fail closed to "mutating".
                 access_class = existing_tools[j].access_class.clone()
                 break
             }
         }
         let allowlisted = prev_allowed
-        if prev_allowed && prev_hash != d.schema_hash {
-            // Schema drift on an allowlisted external tool must fail closed until
-            // an admin explicitly re-approves the new schema.
-            allowlisted = false
-            drifted_tools.push(d.tool_name.clone())
+        if existed && prev_hash != d.schema_hash {
+            access_class = "mutating"
+            if prev_allowed {
+                // Schema drift on an allowlisted external tool must fail closed until
+                // an admin explicitly re-approves and re-classifies the new schema.
+                allowlisted = false
+                drifted_tools.push(d.tool_name.clone())
+            }
         }
         match try homelab_obs_store.upsert_tool(homelab_obs_store.ToolRecord {
             upstream_id: name.clone(),

@@ -2363,3 +2363,119 @@ test "gateway: supervised stdio timeout aborts timed-out child and next call spa
         assert !pid_alive(pid2_final)
     }
 }
+
+test "gateway: schema drift resets read_only access_class, duplicate tool names fail 422, and bad init version never echoes secrets" {
+    let init_err = validate_upstream_initialize_response(
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"Bearer secret_init_leak_999"}}"#,
+    )
+    match init_err {
+        .Err(homelab_obs_core.ProbeError { message }) => {
+            assert !message.contains("secret_init_leak_999")
+            assert !message.contains("Bearer")
+        }
+        .Ok(_) => assert false
+    }
+
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        let tmp_dir = make_test_tmp_dir("homelab-gw-drift2")?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+        let script_path = "$tmp_dir/drift_mock.py"
+        let mode_path = "$tmp_dir/mode.txt"
+        let script = """
+#!/usr/bin/python3
+import json, sys
+mode = open(sys.argv[1], encoding="utf-8").read().strip()
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}}}), flush=True)
+    elif m == "tools/list":
+        if mode == "v1":
+            tools = [{"name": "query_x", "description": "v1", "inputSchema": {"type": "object", "properties": {"a": {"type": "string"}}}}]
+        elif mode == "v2":
+            tools = [{"name": "query_x", "description": "v2", "inputSchema": {"type": "object", "properties": {"b": {"type": "string"}}}}]
+        else:
+            tools = [
+                {"name": "query_x", "description": "dup1", "inputSchema": {"type": "object", "properties": {"a": {"type": "string"}}}},
+                {"name": "query_x", "description": "dup2", "inputSchema": {"type": "object", "properties": {"b": {"type": "string"}}}},
+            ]
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"tools": tools}}), flush=True)
+"""
+        std.sys.write_text(script_path, script)?
+        std.sys.write_text(mode_path, "v1")?
+
+        seed_admin_user("driftadmin", "DriftPass#2026")?
+        let up_args: Vec<str> = [script_path.clone(), mode_path.clone()]
+        homelab_obs_store.upsert_upstream(homelab_obs_store.UpstreamRecord {
+            id: "drift-up",
+            description: "Drift mock",
+            transport: "stdio",
+            command_or_url: "/usr/bin/python3",
+            args_json: std.json.encode(up_args),
+            timeout_s: 5,
+            idle_timeout_s: 0,
+            max_output_bytes: 65_536,
+            enabled: true,
+            updated_at: "2026-01-01T00:00:00Z",
+        })?
+
+        let state = GatewayState.new(test_gateway_config(.None, .None), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+
+        provide { GatewayApp(state), http.Call.Loopback } {
+            let login_resp = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"driftadmin","password":"DriftPass#2026"}"#),
+            )?
+            assert login_resp.status == 200u16
+            let cookie_val = "${SESSION_COOKIE_NAME}=${extract_cookie_token(login_resp.header("Set-Cookie") ?? "")}"
+            let csrf = login_resp.json<LoginResponse>()?.csrf_token
+
+            // Initial inspect discovers query_x; admin explicitly marks it allowlisted + read_only.
+            let r1 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/upstreams/drift-up/inspect")
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?,
+            )?
+            assert r1.status == 200u16
+            let tools1 = homelab_obs_store.list_upstream_tools("drift-up")?
+            assert tools1.len() == 1
+            let promoted = tools1[0].clone()
+            promoted.allowlisted = true
+            promoted.access_class = "read_only"
+            homelab_obs_store.upsert_tool(promoted)?
+
+            // Schema drift must reset BOTH allowlisted=false AND access_class="mutating".
+            std.sys.write_text(mode_path, "v2")?
+            let r2 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/upstreams/drift-up/inspect")
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?,
+            )?
+            assert r2.status == 200u16
+            let tools2 = homelab_obs_store.list_upstream_tools("drift-up")?
+            assert tools2.len() == 1
+            assert !tools2[0].allowlisted
+            assert tools2[0].access_class == "mutating"
+
+            // Duplicate tool names in tools/list must fail closed with 422.
+            std.sys.write_text(mode_path, "dup")?
+            let r3 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/upstreams/drift-up/inspect")
+                    .with_header("Cookie", cookie_val)?
+                    .with_header("X-CSRF-Token", csrf)?,
+            )?
+            assert r3.status == 422u16
+        }
+    }
+}

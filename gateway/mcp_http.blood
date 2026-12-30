@@ -266,10 +266,26 @@ pub struct SupervisedUpstreamChild {
 
 pub struct UpstreamSupervisor {
     pub children: std.Vec<SupervisedUpstreamChild>,
+    pub generations: Map<str, u64>,
+    pub shutting_down: bool,
 }
 
 pub fn UpstreamSupervisor.new() -> UpstreamSupervisor {
-    UpstreamSupervisor { children: std.Vec.new_linear<SupervisedUpstreamChild>() }
+    UpstreamSupervisor {
+        children: std.Vec.new_linear<SupervisedUpstreamChild>(),
+        generations: Map.new<str, u64>(),
+        shutting_down: false,
+    }
+}
+
+priv fn has_supervised_child(sup: UpstreamSupervisor, upstream_id: str) -> bool {
+    let views = sup.children.view_linear()
+    for i in 0..views.len() {
+        if views[i].upstream_id == upstream_id {
+            return true
+        }
+    }
+    false
 }
 
 priv fn abort_supervised_slot(move slot: SupervisedUpstreamChild) needs { std.sys.Process } {
@@ -327,6 +343,8 @@ pub fn UpstreamSupervisor.reap_expired(mut sup: UpstreamSupervisor, now_ns: i64)
 }
 
 pub fn UpstreamSupervisor.evict(mut sup: UpstreamSupervisor, upstream_id: str) needs { std.sys.Process } {
+    let prev_gen = sup.generations.get(upstream_id.clone()) ?? 0u64
+    let _ = sup.generations.insert(upstream_id.clone(), prev_gen + 1u64)
     match remove_supervised_child(mut sup, upstream_id) {
         .Some(slot) => abort_supervised_slot(move slot),
         .None => ()
@@ -334,6 +352,7 @@ pub fn UpstreamSupervisor.evict(mut sup: UpstreamSupervisor, upstream_id: str) n
 }
 
 pub fn UpstreamSupervisor.abort_all(mut sup: UpstreamSupervisor) needs { std.sys.Process } {
+    sup.shutting_down = true
     while sup.children.len_linear() > 0 {
         let slot = match try sup.children.remove(0u64) {
             .Ok(s) => move s
@@ -344,7 +363,7 @@ pub fn UpstreamSupervisor.abort_all(mut sup: UpstreamSupervisor) needs { std.sys
 }
 
 pub fn UpstreamSupervisor.abort_and_release(move sup: UpstreamSupervisor) needs { std.sys.Process } {
-    let UpstreamSupervisor { children } = move sup
+    let UpstreamSupervisor { children, generations: _, shutting_down: _ } = move sup
     std.Vec.drain_with(move children, |move slot: SupervisedUpstreamChild| -> () {
         abort_supervised_slot(move slot)
     })
@@ -502,7 +521,7 @@ priv fn validate_upstream_initialize_response(line: str) -> Result<(), homelab_o
         .Some(pv) => match json_as_str(pv) {
             .Some(s) => {
                 if !is_supported_mcp_protocol_version(s.clone()) {
-                    return .Err(homelab_obs_core.ProbeError { message: "unsupported upstream MCP protocol version: $s" })
+                    return .Err(homelab_obs_core.ProbeError { message: "unsupported upstream MCP protocol version" })
                 }
             }
             .None => return .Err(homelab_obs_core.ProbeError { message: "invalid upstream protocolVersion in initialize response" })
@@ -662,33 +681,72 @@ pub fn supervised_upstream_call(
     }
     let fingerprint = upstream_child_fingerprint(up)
     let timeout_ns = up.timeout_s * 1_000_000_000
-    std.sync.Shared.with_mutex(state.upstream_supervisor, |mut sup: UpstreamSupervisor| -> Result<str, homelab_obs_core.ProbeError> {
-        let now_i = std.sys.Clock.now().to_i64()
-        sup.reap_expired(now_i)
-        let maybe_existing = remove_supervised_child(mut sup, up.id.clone())
-        let slot_res: Result<SupervisedUpstreamChild, homelab_obs_core.ProbeError> = match maybe_existing {
-            .Some(slot) => {
-                if slot.fingerprint == fingerprint {
-                    .Ok(move slot)
-                } else {
-                    abort_supervised_slot(move slot)
-                    spawn_supervised_slot(up.clone(), fingerprint.clone())
-                }
+
+    // Checkout phase: hold the global supervisor mutex only to reap expired idle
+    // entries, read the current eviction generation, and detach any reusable slot.
+    // All blocking spawn/initialize/I/O runs completely outside the mutex so slow
+    // upstreams never block unrelated upstreams, admin evictions, or shutdown.
+    let (shutting_down, gen, maybe_existing) = std.sync.Shared.with_mutex(
+        state.upstream_supervisor,
+        |mut sup: UpstreamSupervisor| -> (bool, u64, Option<SupervisedUpstreamChild>) {
+            let now_i = std.sys.Clock.now().to_i64()
+            sup.reap_expired(now_i)
+            if sup.shutting_down {
+                return (true, 0u64, .None)
             }
-            .None => spawn_supervised_slot(up.clone(), fingerprint.clone())
+            let cur_gen = sup.generations.get(up.id.clone()) ?? 0u64
+            let slot = remove_supervised_child(mut sup, up.id.clone())
+            (false, cur_gen, move slot)
+        },
+    )
+    if shutting_down {
+        match move maybe_existing {
+            .Some(discarded) => abort_supervised_slot(move discarded),
+            .None => (),
         }
-        match slot_res {
-            .Ok(slot) => match call_supervised_slot(move slot, tool_name.clone(), args_json.clone(), timeout_ns) {
-                .Ok(pair) => {
-                    let (updated, resp) = pair
-                    sup.children.push_linear(move updated)
-                    .Ok(move resp)
+        return .Err(homelab_obs_core.ProbeError { message: "gateway is shutting down" })
+    }
+
+    let slot_res: Result<SupervisedUpstreamChild, homelab_obs_core.ProbeError> = match move maybe_existing {
+        .Some(slot) => {
+            if slot.fingerprint == fingerprint {
+                .Ok(move slot)
+            } else {
+                abort_supervised_slot(move slot)
+                spawn_supervised_slot(up.clone(), fingerprint.clone())
+            }
+        }
+        .None => spawn_supervised_slot(up.clone(), fingerprint.clone())
+    }
+
+    match slot_res {
+        .Ok(slot) => match call_supervised_slot(move slot, tool_name.clone(), args_json.clone(), timeout_ns) {
+            .Ok(pair) => {
+                let (updated, resp) = pair
+                // Return phase: re-insert only if not shutting down, not evicted while
+                // in-flight, and no newer slot already occupies this upstream ID.
+                let leftover: Option<SupervisedUpstreamChild> = std.sync.Shared.with_mutex(
+                    state.upstream_supervisor,
+                    |mut sup: UpstreamSupervisor| -> Option<SupervisedUpstreamChild> {
+                        let cur_gen = sup.generations.get(up.id.clone()) ?? 0u64
+                        if !sup.shutting_down && cur_gen == gen && !has_supervised_child(sup, up.id.clone()) {
+                            sup.children.push_linear(move updated)
+                            .None
+                        } else {
+                            .Some(move updated)
+                        }
+                    },
+                )
+                match move leftover {
+                    .Some(discarded) => abort_supervised_slot(move discarded),
+                    .None => (),
                 }
-                .Err(e) => .Err(move e)
-            },
+                .Ok(move resp)
+            }
             .Err(e) => .Err(move e)
-        }
-    })
+        },
+        .Err(e) => .Err(move e)
+    }
 }
 
 priv fn dispatch_upstream_via_supervisor(
@@ -796,6 +854,11 @@ pub fn inspect_stdio_upstream(
                 }
                 if homelab_obs_core.is_reserved_builtin_tool(tname) {
                     fail GatewayError { message: "upstream tool name '$tname' is reserved for a built-in tool" }
+                }
+                for j in 0..out.len() {
+                    if out[j].tool_name == tname {
+                        fail GatewayError { message: "upstream tools/list returned duplicate tool name" }
+                    }
                 }
                 let desc = match json_obj_get(item, "description") {
                     .Some(v) => json_as_str(v) ?? ""
