@@ -1,5 +1,13 @@
 namespace homelab_obs_gateway
 
+pub const MCP_PROTOCOL_VERSION_DEFAULT: str = "2025-11-25"
+pub const MAX_INSPECT_UPSTREAM_TOOLS: u64 = 256
+pub const MAX_INSPECT_TOOL_SCHEMA_BYTES: u64 = 32_768
+
+pub fn is_supported_mcp_protocol_version(version: str) -> bool {
+    version == "2025-11-25" || version == "2025-03-26" || version == "2024-11-05"
+}
+
 priv fn minimal_upstream_env() -> Vec<str> {
     [
         "PATH=/usr/local/bin:/usr/bin:/bin",
@@ -240,6 +248,485 @@ priv fn json_as_bool(val: std.json.Value) -> Option<bool> {
     }
 }
 
+// --- Request-Driven Stdio Upstream Supervisor ---
+//
+// Purely request-driven: no background threads, timers, or polling loops.
+// `idle_timeout_s == 0` spawns an ephemeral child per call; `idle_timeout_s > 0`
+// keeps one initialized, serialized child per upstream ID until it is evicted,
+// reaped lazily on the next request, or aborted during shutdown.
+
+pub struct SupervisedUpstreamChild {
+    pub upstream_id: str
+    pub fingerprint: str
+    pub child: std.sys.IoChild,
+    pub next_id: u64,
+    pub last_used_ns: i64,
+    pub idle_timeout_ns: i64,
+}
+
+pub struct UpstreamSupervisor {
+    pub children: std.Vec<SupervisedUpstreamChild>,
+}
+
+pub fn UpstreamSupervisor.new() -> UpstreamSupervisor {
+    UpstreamSupervisor { children: std.Vec.new_linear<SupervisedUpstreamChild>() }
+}
+
+priv fn abort_supervised_slot(move slot: SupervisedUpstreamChild) needs { std.sys.Process } {
+    let SupervisedUpstreamChild {
+        upstream_id: _,
+        fingerprint: _,
+        child,
+        next_id: _,
+        last_used_ns: _,
+        idle_timeout_ns: _,
+    } = move slot
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn remove_supervised_child(
+    mut sup: UpstreamSupervisor,
+    upstream_id: str,
+) -> Option<SupervisedUpstreamChild> {
+    let idx: Option<u64> = .None
+    {
+        let views = sup.children.view_linear()
+        for i in 0..views.len() {
+            if views[i].upstream_id == upstream_id {
+                idx = .Some(i)
+                break
+            }
+        }
+    }
+    match idx {
+        .Some(i) => match try sup.children.remove(i) {
+            .Ok(slot) => .Some(move slot)
+            .Err(_) => .None
+        }
+        .None => .None
+    }
+}
+
+pub fn UpstreamSupervisor.reap_expired(mut sup: UpstreamSupervisor, now_ns: i64) needs { std.sys.Process } {
+    let i: u64 = 0
+    while i < sup.children.len_linear() {
+        let expired = {
+            let views = sup.children.view_linear()
+            let s = views[i]
+            now_ns >= s.last_used_ns && (now_ns - s.last_used_ns) >= s.idle_timeout_ns
+        }
+        if expired {
+            match try sup.children.remove(i) {
+                .Ok(slot) => abort_supervised_slot(move slot)
+                .Err(_) => break
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+pub fn UpstreamSupervisor.evict(mut sup: UpstreamSupervisor, upstream_id: str) needs { std.sys.Process } {
+    match remove_supervised_child(mut sup, upstream_id) {
+        .Some(slot) => abort_supervised_slot(move slot),
+        .None => ()
+    }
+}
+
+pub fn UpstreamSupervisor.abort_all(mut sup: UpstreamSupervisor) needs { std.sys.Process } {
+    while sup.children.len_linear() > 0 {
+        let slot = match try sup.children.remove(0u64) {
+            .Ok(s) => move s
+            .Err(_) => break
+        }
+        abort_supervised_slot(move slot)
+    }
+}
+
+pub fn UpstreamSupervisor.abort_and_release(move sup: UpstreamSupervisor) needs { std.sys.Process } {
+    let UpstreamSupervisor { children } = move sup
+    std.Vec.drain_with(move children, |move slot: SupervisedUpstreamChild| -> () {
+        abort_supervised_slot(move slot)
+    })
+}
+
+pub fn GatewayState.evict_upstream(state: GatewayState, upstream_id: str) needs { std.sys.Clock, std.sys.Process } {
+    std.sync.Shared.with_mutex(state.upstream_supervisor, |mut sup: UpstreamSupervisor| -> () {
+        let now_i = std.sys.Clock.now().to_i64()
+        sup.reap_expired(now_i)
+        sup.evict(upstream_id.clone())
+    })
+}
+
+pub fn GatewayState.shutdown_upstreams(state: GatewayState) needs { std.sys.Process } {
+    std.sync.Shared.with_mutex(state.upstream_supervisor, |mut sup: UpstreamSupervisor| -> () {
+        sup.abort_all()
+    })
+}
+
+priv fn upstream_child_fingerprint(up: homelab_obs_store.UpstreamRecord) -> str {
+    "${up.command_or_url}\n${up.args_json}\n${up.timeout_s}\n${up.max_output_bytes}"
+}
+
+/// Returns 0 for a well-formed non-matching line, 1 for the matching response,
+/// and 2..=4 for framing errors.
+priv fn parse_response_line_for_id(line: str, want_id: u64) -> u8 {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return 0u8
+    }
+    if !trimmed.starts_with("{") {
+        return 2u8
+    }
+    let val = match try std.json.decode<std.json.Value>(trimmed) {
+        .Ok(v) => move v
+        .Err(_) => return 3u8
+    }
+    if !(val is .Object { .. }) {
+        return 4u8
+    }
+    let version_ok = match json_obj_get(val, "jsonrpc") {
+        .Some(v) => (json_as_str(v) ?? "") == "2.0"
+        .None => false
+    }
+    let id_ok = match json_obj_get(val, "id") {
+        .Some(v) => match v {
+            .Number { value } => value.text == "${want_id}"
+            _ => false
+        }
+        .None => false
+    }
+    let has_outcome = json_obj_get(val, "result").is_some() || json_obj_get(val, "error").is_some()
+    if version_ok && id_ok && has_outcome {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+priv fn read_jsonrpc_response_within(
+    mut child: std.sys.IoChild,
+    want_id: u64,
+    timeout_ns: u64,
+    max_bytes: u64,
+) -> Result<str, homelab_obs_core.ProbeError> needs { std.sys.Clock, std.sys.Process } {
+    let start = std.sys.Clock.now()
+    let deadline = start + timeout_ns
+    let buf = std.bytes.Bytes.new()
+    let line_start: u64 = 0
+    let found: Option<str> = .None
+    let err: Option<homelab_obs_core.ProbeError> = .None
+    while err.is_none() && found.is_none() {
+        // Consume any complete newline-framed lines already buffered before reading again.
+        while err.is_none() && found.is_none() {
+            let nl_opt: Option<u64> = .None
+            let view = buf.view_of()
+            let j = line_start
+            while j < buf.len() {
+                if view[j] == 10u8 {
+                    nl_opt = .Some(j)
+                    break
+                }
+                j += 1
+            }
+            let .Some(nl) = nl_opt else {
+                break
+            }
+            let line_bytes = view[line_start..nl]
+            let line = match try std.text.from_utf8_slice(line_bytes) {
+                .Ok(s) => move s
+                .Err(_) => {
+                    err = .Some(homelab_obs_core.ProbeError { message: "upstream emitted invalid UTF-8" })
+                    break
+                }
+            }
+            line_start = nl + 1
+            let match_code = parse_response_line_for_id(line.clone(), want_id)
+            if match_code == 1u8 {
+                found = .Some(line.trim().clone())
+            } else if match_code == 2u8 {
+                err = .Some(homelab_obs_core.ProbeError { message: "upstream framing error: non-JSON line on stdout" })
+            } else if match_code == 3u8 {
+                err = .Some(homelab_obs_core.ProbeError { message: "upstream framing error: malformed JSON line" })
+            } else if match_code == 4u8 {
+                err = .Some(homelab_obs_core.ProbeError { message: "upstream framing error: non-object JSON-RPC line" })
+            }
+        }
+        if err.is_some() || found.is_some() {
+            break
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            err = .Some(homelab_obs_core.ProbeError { message: "upstream response timed out for id=$want_id" })
+            break
+        }
+        let remaining = deadline - now
+        let chunk = std.bytes.Bytes.new()
+        match try child.read_stdout_within(mut chunk, remaining) {
+            .Ok(0) => {
+                err = .Some(homelab_obs_core.ProbeError { message: "upstream closed stdout before response id=$want_id" })
+            }
+            .Ok(_n) => {
+                if chunk.len() > max_bytes || buf.len() + chunk.len() > max_bytes {
+                    err = .Some(homelab_obs_core.ProbeError { message: "upstream response exceeded output cap" })
+                } else {
+                    buf.push_bytes(chunk.view_of())
+                }
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                err = .Some(homelab_obs_core.ProbeError { message: "upstream io error: $kind" })
+            }
+        }
+    }
+    match err {
+        .Some(e) => .Err(move e)
+        .None => match found {
+            .Some(line) => .Ok(move line)
+            .None => .Err(homelab_obs_core.ProbeError { message: "upstream returned no response for id=$want_id" })
+        }
+    }
+}
+
+priv fn validate_upstream_initialize_response(line: str) -> Result<(), homelab_obs_core.ProbeError> {
+    let val = match try std.json.decode<std.json.Value>(line) {
+        .Ok(v) => move v
+        .Err(_) => return .Err(homelab_obs_core.ProbeError { message: "upstream initialize response was invalid JSON" })
+    }
+    if json_obj_get(val, "error") is .Some(_) {
+        return .Err(homelab_obs_core.ProbeError { message: "upstream initialize returned JSON-RPC error" })
+    }
+    let .Some(result) = json_obj_get(val, "result") else {
+        return .Err(homelab_obs_core.ProbeError { message: "upstream initialize response missing result" })
+    }
+    match json_obj_get(result, "protocolVersion") {
+        .Some(pv) => match json_as_str(pv) {
+            .Some(s) => {
+                if !is_supported_mcp_protocol_version(s.clone()) {
+                    return .Err(homelab_obs_core.ProbeError { message: "unsupported upstream MCP protocol version: $s" })
+                }
+            }
+            .None => return .Err(homelab_obs_core.ProbeError { message: "invalid upstream protocolVersion in initialize response" })
+        },
+        .None => ()
+    }
+    .Ok(())
+}
+
+priv fn spawn_supervised_slot(
+    up: homelab_obs_store.UpstreamRecord,
+    fingerprint: str,
+) -> Result<SupervisedUpstreamChild, homelab_obs_core.ProbeError> needs { std.sys.Clock, std.sys.Process } {
+    let args = match try std.json.decode<Vec<str>>(up.args_json) {
+        .Ok(a) => move a
+        .Err(_) => return .Err(homelab_obs_core.ProbeError { message: "invalid upstream args_json" })
+    }
+    let cmd = std.sys.command(up.command_or_url)
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    cmd.env = .Some(minimal_upstream_env())
+    cmd.timeout_ns = 0
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => move c
+        .Err(std.sys.IoError { kind, .. }) => {
+            return .Err(homelab_obs_core.ProbeError { message: "failed to spawn upstream: $kind" })
+        }
+    }
+    let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"homelab-obs-gateway\",\"version\":\"0.0.1a\"}}}"
+    let notif = r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#
+    let payload = "${init}\n${notif}\n"
+    let payload_bytes = std.bytes.of_str(payload)
+    match try child.write_all(payload_bytes.view_of()) {
+        .Ok(_) => ()
+        .Err(std.sys.IoError { kind, .. }) => {
+            std.sys.IoChild.abort(move child)
+            return .Err(homelab_obs_core.ProbeError { message: "upstream initialize write failed: $kind" })
+        }
+    }
+    let timeout_ns = up.timeout_s * 1_000_000_000
+    let init_res: Result<str, homelab_obs_core.ProbeError> = read_jsonrpc_response_within(
+        mut child,
+        1u64,
+        timeout_ns,
+        homelab_obs_core.MAX_SANITIZE_INPUT_BYTES,
+    )
+    match init_res {
+        .Ok(resp_line) => match validate_upstream_initialize_response(resp_line) {
+            .Ok(_) => {
+                let now_i = std.sys.Clock.now().to_i64()
+                .Ok(SupervisedUpstreamChild {
+                    upstream_id: up.id.clone(),
+                    fingerprint: fingerprint.clone(),
+                    child: move child,
+                    next_id: 2u64,
+                    last_used_ns: now_i,
+                    idle_timeout_ns: up.idle_timeout_s.to_i64() * 1_000_000_000i64,
+                })
+            }
+            .Err(e) => {
+                std.sys.IoChild.abort(move child)
+                .Err(move e)
+            }
+        }
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            .Err(move e)
+        }
+    }
+}
+
+priv fn call_supervised_slot(
+    move slot: SupervisedUpstreamChild,
+    tool_name: str,
+    args_json: str,
+    timeout_ns: u64,
+) -> Result<(SupervisedUpstreamChild, str), homelab_obs_core.ProbeError> needs { std.sys.Clock, std.sys.Process } {
+    let call_id = slot.next_id
+    let name_json = std.json.encode(tool_name)
+    let req_line = "{\"jsonrpc\":\"2.0\",\"id\":$call_id,\"method\":\"tools/call\",\"params\":{\"name\":$name_json,\"arguments\":$args_json}}\n"
+    let payload = std.bytes.of_str(req_line)
+    match try slot.child.write_all(payload.view_of()) {
+        .Ok(_) => ()
+        .Err(std.sys.IoError { kind, .. }) => {
+            abort_supervised_slot(move slot)
+            return .Err(homelab_obs_core.ProbeError { message: "upstream write failed: $kind" })
+        }
+    }
+    match read_jsonrpc_response_within(
+        mut slot.child,
+        call_id,
+        timeout_ns,
+        homelab_obs_core.MAX_SANITIZE_INPUT_BYTES,
+    ) {
+        .Ok(resp) => {
+            let updated = SupervisedUpstreamChild {
+                upstream_id: slot.upstream_id.clone(),
+                fingerprint: slot.fingerprint.clone(),
+                child: move slot.child,
+                next_id: call_id + 1u64,
+                last_used_ns: std.sys.Clock.now().to_i64(),
+                idle_timeout_ns: slot.idle_timeout_ns,
+            }
+            .Ok((move updated, move resp))
+        }
+        .Err(e) => {
+            abort_supervised_slot(move slot)
+            .Err(move e)
+        }
+    }
+}
+
+pub fn run_ephemeral_upstream_call(
+    up: homelab_obs_store.UpstreamRecord,
+    tool_name: str,
+    args_json: str,
+) -> Result<str, homelab_obs_core.ProbeError> needs { std.sys.Process } {
+    let args = match try std.json.decode<Vec<str>>(up.args_json) {
+        .Ok(a) => move a
+        .Err(_) => return .Err(homelab_obs_core.ProbeError { message: "invalid upstream args_json" })
+    }
+    let envelope = homelab_obs_core.build_mcp_call_envelope(tool_name, args_json)
+    let stdout = match try run_cmd_bounded(
+        up.command_or_url,
+        args,
+        .Some(envelope),
+        .Some(minimal_upstream_env()),
+        up.timeout_s * 1_000_000_000,
+        homelab_obs_core.MAX_SANITIZE_INPUT_BYTES,
+    ) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(move e)
+    }
+    match homelab_obs_core.extract_mcp_call_response(stdout) {
+        .Some(line) => .Ok(move line)
+        .None => .Err(homelab_obs_core.ProbeError { message: "upstream returned no response for id=2" })
+    }
+}
+
+pub fn supervised_upstream_call(
+    state: GatewayState,
+    up: homelab_obs_store.UpstreamRecord,
+    tool_name: str,
+    args_json: str,
+) -> Result<str, homelab_obs_core.ProbeError> needs { std.sys.Clock, std.sys.Process } {
+    if up.idle_timeout_s == 0 {
+        return run_ephemeral_upstream_call(up, tool_name, args_json)
+    }
+    let fingerprint = upstream_child_fingerprint(up)
+    let timeout_ns = up.timeout_s * 1_000_000_000
+    std.sync.Shared.with_mutex(state.upstream_supervisor, |mut sup: UpstreamSupervisor| -> Result<str, homelab_obs_core.ProbeError> {
+        let now_i = std.sys.Clock.now().to_i64()
+        sup.reap_expired(now_i)
+        let maybe_existing = remove_supervised_child(mut sup, up.id.clone())
+        let slot_res: Result<SupervisedUpstreamChild, homelab_obs_core.ProbeError> = match maybe_existing {
+            .Some(slot) => {
+                if slot.fingerprint == fingerprint {
+                    .Ok(move slot)
+                } else {
+                    abort_supervised_slot(move slot)
+                    spawn_supervised_slot(up.clone(), fingerprint.clone())
+                }
+            }
+            .None => spawn_supervised_slot(up.clone(), fingerprint.clone())
+        }
+        match slot_res {
+            .Ok(slot) => match call_supervised_slot(move slot, tool_name.clone(), args_json.clone(), timeout_ns) {
+                .Ok(pair) => {
+                    let (updated, resp) = pair
+                    sup.children.push_linear(move updated)
+                    .Ok(move resp)
+                }
+                .Err(e) => .Err(move e)
+            },
+            .Err(e) => .Err(move e)
+        }
+    })
+}
+
+priv fn dispatch_upstream_via_supervisor(
+    state: GatewayState,
+    clamped_cfg: homelab_obs_core.ObsConfig,
+    up_name: str,
+    sub_tool: str,
+    full_name: str,
+    args_json: str,
+) -> mcp.Tool.Result needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process } {
+    let .Some(u_cfg) = homelab_obs_core.find_upstream(clamped_cfg, up_name) else {
+        return mcp.Tool.Result.error("tool not available: $full_name")
+    }
+    if !homelab_obs_core.is_upstream_tool_allowed(u_cfg, sub_tool) {
+        return mcp.Tool.Result.error("tool not available: $full_name")
+    }
+    let valid_args = match try homelab_obs_core.validate_upstream_args(args_json) {
+        .Ok(a) => move a
+        .Err(e) => return mcp.Tool.Result.error("invalid upstream arguments: $e")
+    }
+    let up_rec = match try homelab_obs_store.get_upstream(up_name) {
+        .Ok(.Some(r)) => move r
+        .Ok(.None) => return mcp.Tool.Result.error("upstream $up_name failed: upstream not found")
+        .Err(_) => return mcp.Tool.Result.error("upstream $up_name failed: store error")
+    }
+    if !up_rec.enabled || up_rec.transport != "stdio" {
+        return mcp.Tool.Result.error("upstream $up_name failed: upstream disabled or unsupported transport")
+    }
+    up_rec.timeout_s = u_cfg.timeout_s
+    let raw = match supervised_upstream_call(state, up_rec, sub_tool, valid_args) {
+        .Ok(out) => move out
+        .Err(homelab_obs_core.ProbeError { message }) => {
+            return mcp.Tool.Result.error("upstream $up_name failed: $message")
+        }
+    }
+    homelab_obs_core.format_upstream_call_response(clamped_cfg, up_name, raw)
+}
+
 /// Spawn a stdio upstream once on demand, run `initialize` -> `notifications/initialized` -> `tools/list`,
 /// and parse discovered tools without ever enabling any background polling.
 pub fn inspect_stdio_upstream(
@@ -292,6 +779,9 @@ pub fn inspect_stdio_upstream(
     let out: Vec<DiscoveredUpstreamTool> = []
     match tools_val {
         .List { items } => {
+            if items.len() > MAX_INSPECT_UPSTREAM_TOOLS {
+                fail GatewayError { message: "upstream tool count exceeds 256 tools" }
+            }
             for i in 0..items.len() {
                 let item = items[i]
                 let tname_opt: Option<str> = match json_obj_get(item, "name") {
@@ -315,9 +805,15 @@ pub fn inspect_stdio_upstream(
                     .Some(v) => std.json.encode(v)
                     .None => "{}"
                 }
+                if schema_json.len() > MAX_INSPECT_TOOL_SCHEMA_BYTES {
+                    fail GatewayError { message: "upstream tool '$tname' input schema exceeds 32768 bytes" }
+                }
                 let schema_hash = match try sha256_hex(schema_json) {
                     .Ok(h) => move h
                     .Err(_) => ""
+                }
+                if out.len() >= MAX_INSPECT_UPSTREAM_TOOLS {
+                    fail GatewayError { message: "upstream tool count exceeds 256 tools" }
                 }
                 // Never trust untrusted upstream annotations (e.g. readOnlyHint) to
                 // classify tools as read-only. Newly discovered external tools default
@@ -347,6 +843,15 @@ priv fn mcp_json_response(status: u16, body: str) -> http.Response {
     }
 }
 
+priv fn mcp_json_response_with_protocol(status: u16, body: str, protocol_version: str) -> http.Response {
+    http.Response {
+        status,
+        content_type: "application/json; charset=utf-8",
+        headers: "Mcp-Protocol-Version: ${protocol_version}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n",
+        body: http.Body.Text(body.clone()),
+    }
+}
+
 priv fn jsonrpc_error_response(http_status: u16, id_json: str, code: i64, message: str) -> http.Response {
     let msg_json = std.json.encode(message)
     let body = "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":$code,\"message\":$msg_json}}"
@@ -356,6 +861,11 @@ priv fn jsonrpc_error_response(http_status: u16, id_json: str, code: i64, messag
 priv fn jsonrpc_result_response(id_json: str, result_json: str) -> http.Response {
     let body = "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":$result_json}"
     mcp_json_response(200u16, body)
+}
+
+priv fn jsonrpc_result_response_with_protocol(id_json: str, result_json: str, protocol_version: str) -> http.Response {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":$result_json}"
+    mcp_json_response_with_protocol(200u16, body, protocol_version)
 }
 
 priv fn deny_reason_str(r: homelab_obs_core.DenyReason) -> str {
@@ -656,6 +1166,15 @@ pub fn handle_mcp_get() -> http.Response {
     }
 }
 
+pub fn handle_mcp_delete() -> http.Response {
+    http.Response {
+        status: 405u16,
+        content_type: "application/json; charset=utf-8",
+        headers: "Allow: POST\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n",
+        body: http.Body.Text(r#"{"error":"method_not_allowed","allow":"POST"}"#),
+    }
+}
+
 pub fn handle_oauth_protected_resource() -> http.Response {
     mcp_json_response(404u16, r#"{"error":"oidc_not_configured"}"#)
 }
@@ -688,6 +1207,15 @@ pub fn handle_mcp_post(
     }
     if !validate_mcp_origin(req, state.cfg.allowed_origins) {
         return mcp_json_response(403u16, r#"{"error":"disallowed_origin"}"#)
+    }
+    match request_single_header(req, "Mcp-Protocol-Version") {
+        .Ok(.Some(version)) => {
+            if !is_supported_mcp_protocol_version(version.trim()) {
+                return mcp_json_response(400u16, r#"{"error":"unsupported_mcp_protocol_version"}"#)
+            }
+        }
+        .Ok(.None) => ()
+        .Err(_) => return mcp_json_response(400u16, r#"{"error":"invalid_mcp_protocol_version"}"#)
     }
 
     // 2. Enforce body size ceiling.
@@ -795,10 +1323,27 @@ pub fn handle_mcp_post(
     }
 
     if method == "initialize" {
+        let requested_version: Option<str> = match json_obj_get(rpc_val, "params") {
+            .Some(params) => match json_obj_get(params, "protocolVersion") {
+                .Some(v) => json_as_str(v)
+                .None => .None
+            }
+            .None => .None
+        }
+        let negotiated = match requested_version {
+            .Some(v) => {
+                if is_supported_mcp_protocol_version(v.clone()) {
+                    move v
+                } else {
+                    MCP_PROTOCOL_VERSION_DEFAULT.clone()
+                }
+            }
+            .None => MCP_PROTOCOL_VERSION_DEFAULT.clone()
+        }
         let srv_name = std.json.encode(obs_cfg.server_name)
         let srv_ver = std.json.encode(state.cfg.version)
-        let res = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":$srv_name,\"version\":$srv_ver}}"
-        return jsonrpc_result_response(id_json, res)
+        let res = "{\"protocolVersion\":\"$negotiated\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":$srv_name,\"version\":$srv_ver}}"
+        return jsonrpc_result_response_with_protocol(id_json, res, negotiated)
     }
 
     if method == "tools/list" {
@@ -962,7 +1507,21 @@ pub fn handle_mcp_post(
                     upstreams: move clamped_upstreams,
                     tailscale_enabled: obs_cfg.tailscale_enabled,
                 }
-                let tool_res = homelab_obs_core.dispatch_raw(clamped_cfg, tool_name, exec_args_json)
+                let tool_res = if homelab_obs_core.is_reserved_builtin_tool(tool_name) {
+                    homelab_obs_core.dispatch_raw(clamped_cfg, tool_name, exec_args_json)
+                } else {
+                    match homelab_obs_core.split_upstream_tool(tool_name) {
+                        .Some((up_name, sub_tool)) => dispatch_upstream_via_supervisor(
+                            state,
+                            clamped_cfg,
+                            up_name,
+                            sub_tool,
+                            tool_name,
+                            exec_args_json,
+                        ),
+                        .None => homelab_obs_core.dispatch_raw(clamped_cfg, tool_name, exec_args_json),
+                    }
+                }
                 let duration_ms = timer.elapsed_ms()
                 let outcome = match tool_res.status {
                     .Ok => "ok"

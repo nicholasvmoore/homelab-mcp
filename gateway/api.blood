@@ -134,6 +134,14 @@ pub struct UpstreamWithToolsDto {
 
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
+pub struct InspectUpstreamResponse {
+    pub tools: Vec<DiscoveredUpstreamTool>
+    pub drifted_tools: Vec<str> = []
+    pub removed_tools: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct UpsertUpstreamRequest {
     pub id: Option<str> = .None
     pub description: str = ""
@@ -1293,6 +1301,7 @@ pub fn api_upstreams_upsert(
         .Err(.Config(e)) => return api_error(422u16, "invalid_upstream", "$e")
         .Err(_) => return api_error(500u16, "store_error", "failed to save upstream")
     }
+    state.evict_upstream(id.clone())
     audit_admin_mutation(state, ctx, "admin:upstreams:upsert", .Some(id), "ok")
     api_json_response(200u16, rec)
 }
@@ -1322,6 +1331,7 @@ pub fn api_upstreams_delete(
     if !ok {
         return api_error(404u16, "not_found", "upstream not found")
     }
+    state.evict_upstream(name.clone())
     audit_admin_mutation(state, ctx, "admin:upstreams:delete", .Some(name), "ok")
     api_json_response(200u16, OkResponse { ok: true })
 }
@@ -1348,31 +1358,45 @@ pub fn api_upstreams_inspect(
             if message.contains("reserved") {
                 return api_error(422u16, "reserved_tool_name", message)
             }
+            if message.contains("exceeds") {
+                return api_error(422u16, "upstream_tool_limit_exceeded", message)
+            }
             return api_error(502u16, "inspect_failed", message)
         }
     }
     let existing_tools = (try homelab_obs_store.list_upstream_tools(name)).ok() ?? []
     let ts = now_rfc3339()
+    let drifted_tools: Vec<str> = []
+    let present_names: Vec<str> = []
     for i in 0..discovered.len() {
         let d = discovered[i]
         if homelab_obs_core.is_reserved_builtin_tool(d.tool_name) {
             return api_error(422u16, "reserved_tool_name", "upstream tool name '${d.tool_name}' is reserved for a built-in tool")
         }
         let prev_allowed = false
+        let prev_hash = ""
         let access_class = "mutating"
         for j in 0..existing_tools.len() {
             if existing_tools[j].tool_name == d.tool_name {
                 prev_allowed = existing_tools[j].allowlisted
+                prev_hash = existing_tools[j].schema_hash.clone()
                 // Preserve an explicit admin-set access class across re-inspection;
                 // newly discovered tools always fail closed to "mutating".
                 access_class = existing_tools[j].access_class.clone()
                 break
             }
         }
+        let allowlisted = prev_allowed
+        if prev_allowed && prev_hash != d.schema_hash {
+            // Schema drift on an allowlisted external tool must fail closed until
+            // an admin explicitly re-approves the new schema.
+            allowlisted = false
+            drifted_tools.push(d.tool_name.clone())
+        }
         match try homelab_obs_store.upsert_tool(homelab_obs_store.ToolRecord {
             upstream_id: name.clone(),
             tool_name: d.tool_name.clone(),
-            allowlisted: prev_allowed,
+            allowlisted,
             access_class,
             description: d.description.clone(),
             input_schema_json: d.input_schema_json.clone(),
@@ -1383,9 +1407,21 @@ pub fn api_upstreams_inspect(
             .Err(.Config(_)) => return api_error(422u16, "reserved_tool_name", "upstream tool name '${d.tool_name}' is rejected")
             .Err(_) => return api_error(500u16, "store_error", "failed to save discovered tool")
         }
+        present_names.push(d.tool_name.clone())
+    }
+    let removed_tools = match try homelab_obs_store.delete_missing_upstream_tools(name.clone(), present_names) {
+        .Ok(rm) => move rm
+        .Err(_) => return api_error(500u16, "store_error", "failed to prune vanished upstream tools")
+    }
+    for i in 0..drifted_tools.len() {
+        std.sys.Stdio.eprintln("homelab-obs-gateway: upstream '$name' tool '${drifted_tools[i]}' schema drifted; allowlist reset")
     }
     audit_admin_mutation(state, ctx, "admin:upstreams:inspect", .Some(name), "ok")
-    api_json_response(200u16, discovered)
+    api_json_response(200u16, InspectUpstreamResponse {
+        tools: discovered,
+        drifted_tools,
+        removed_tools,
+    })
 }
 
 pub fn api_upstreams_toggle_tool(
@@ -2431,6 +2467,7 @@ pub fn api_config_import(
         .Err(.Config(e)) => return api_error(422u16, "invalid_config", "$e")
         .Err(_) => return api_error(500u16, "store_error", "failed to import config")
     }
+    state.shutdown_upstreams()
     audit_admin_mutation(state, ctx, "admin:config:import", .Some("obs_config"), "ok")
     api_json_response(200u16, OkResponse { ok: true })
 }

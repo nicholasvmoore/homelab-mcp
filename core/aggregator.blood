@@ -157,6 +157,17 @@ priv fn mcp_response_error_text(line: str) -> Option<str> {
     }
 }
 
+/// Format a raw upstream JSON-RPC response line into a bounded, redacted MCP tool result.
+/// Shared by the in-process UpstreamRunner path and the gateway stdio supervisor path.
+pub fn format_upstream_call_response(cfg: ObsConfig, upstream_name: str, raw: str) -> mcp.Tool.Result {
+    if mcp_response_error_text(raw) is .Some(err_json) {
+        let clean_err = sanitize_output(err_json, cfg.max_output_bytes)
+        return mcp.Tool.Result.error("upstream $upstream_name returned JSON-RPC error: ${clean_err.text}")
+    }
+    let clean = sanitize_output(raw, cfg.max_output_bytes)
+    mcp.Tool.Result.text(std.json.encode(clean))
+}
+
 pub fn handle_upstream_call(cfg: ObsConfig, full_name: str, args_json: str) -> mcp.Tool.Result needs { UpstreamRunner } {
     let .Some((upstream_name, tool_name)) = split_upstream_tool(full_name) else {
         return mcp.Tool.Result.error("tool not available: $full_name")
@@ -175,10 +186,5 @@ pub fn handle_upstream_call(cfg: ObsConfig, full_name: str, args_json: str) -> m
         .Ok(out) => move out
         .Err(ProbeError { message }) => return mcp.Tool.Result.error("upstream $upstream_name failed: $message")
     }
-    if mcp_response_error_text(raw) is .Some(err_json) {
-        let clean_err = sanitize_output(err_json, cfg.max_output_bytes)
-        return mcp.Tool.Result.error("upstream $upstream_name returned JSON-RPC error: ${clean_err.text}")
-    }
-    let clean = sanitize_output(raw, cfg.max_output_bytes)
-    mcp.Tool.Result.text(std.json.encode(clean))
+    format_upstream_call_response(cfg, upstream_name, raw)
 }

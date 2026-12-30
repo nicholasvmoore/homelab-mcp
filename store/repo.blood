@@ -866,6 +866,42 @@ pub fn list_upstream_tools(upstream_id: str) -> Vec<ToolRecord> needs { sql.Db, 
     """)?
 }
 
+/// Delete every stored tool for `upstream_id` whose name is absent from
+/// `present_tool_names` (tools that vanished from the upstream `tools/list`).
+/// Returns the removed tool names in deterministic ascending order.
+pub fn delete_missing_upstream_tools(upstream_id: str, present_tool_names: Vec<str>) -> Vec<str> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> Vec<str> {
+            let existing = tx.query_as<SingleStrRow>(sql"""
+                SELECT tool_name AS val
+                FROM tools
+                WHERE upstream_id = ${upstream_id}
+                ORDER BY tool_name ASC
+            """)?
+            let removed: Vec<str> = []
+            for row in existing {
+                let keep = false
+                for i in 0..present_tool_names.len() {
+                    if present_tool_names[i] == row.val {
+                        keep = true
+                        break
+                    }
+                }
+                if !keep {
+                    let _ = tx.exec(sql"""
+                        DELETE FROM tools
+                        WHERE upstream_id = ${upstream_id} AND tool_name = ${row.val}
+                    """)?
+                    removed.push(row.val.clone())
+                }
+            }
+            move removed
+        })?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+}
+
 // --- Principals & Groups ---
 
 pub fn create_principal(p: PrincipalRecord) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {

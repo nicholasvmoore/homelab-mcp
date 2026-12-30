@@ -1747,3 +1747,619 @@ test "gateway: GatewayConfig.allow_command_mutations lock precedence and scoped 
         }
     }
 }
+
+// --- Phase 1 gateway supervisor / protocol / inspect tests ---
+
+priv fn pid_alive(pid: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/kill")
+    cmd.args = ["-0", pid.clone()]
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LANG=C"])
+    cmd.timeout_ns = 2_000_000_000
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => match out.status {
+            .Code { code: 0 } => true
+            _ => false
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn read_pidfile_lines(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let exists = match try std.sys.Fs.exists(path) {
+        .Ok(v) => v
+        .Err(_) => false
+    }
+    if !exists {
+        return []
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => return []
+    }
+    let out: Vec<str> = []
+    for line in raw.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            out.push(t.clone())
+        }
+    }
+    move out
+}
+
+priv fn seed_gateway_mtls_client(
+    tmp_dir: str,
+    ca_cert_path: str,
+    ca_key_path: str,
+    client_id: str,
+    spiffe: str,
+    role_id: str,
+    require_read_only: bool,
+    allow_actions: Vec<str>,
+) -> str needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Process, std.sys.Random } fails { GatewayError } {
+    let csr_pem = generate_csr_pem(tmp_dir, client_id)?
+    let signed = match try homelab_obs_pki.sign_client_csr(
+        csr_pem,
+        ca_cert_path,
+        ca_key_path,
+        client_id.clone(),
+        spiffe.clone(),
+        90,
+    ) {
+        .Ok(s) => move s
+        .Err(homelab_obs_pki.PkiError { message }) => return fail GatewayError { message }
+    }
+    let rfc9440 = cert_pem_to_rfc9440_header(tmp_dir, signed.cert_pem)?
+    let _ = try homelab_obs_store.create_principal(homelab_obs_store.PrincipalRecord {
+        id: client_id.clone(),
+        kind: "agent",
+        auth_method: "mtls",
+        issuer: "local-ca",
+        subject: spiffe.clone(),
+        display_name: client_id.clone(),
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z",
+    })
+    let _ = try homelab_obs_store.insert_cert(homelab_obs_store.CertRecord {
+        cert_id: "cert-${client_id}",
+        principal_id: client_id.clone(),
+        serial_hex: signed.metadata.serial_hex,
+        sha256_hex: signed.metadata.sha256_hex,
+        subject_dn: signed.metadata.subject_dn,
+        san_uri: signed.metadata.san_uri,
+        not_before: signed.metadata.not_before,
+        not_after: signed.metadata.not_after,
+        status: "active",
+        created_at: "2026-01-01T00:00:00Z",
+    })
+    let _ = try homelab_obs_store.upsert_role(homelab_obs_store.RoleRecord {
+        id: role_id.clone(),
+        description: "Gateway test role",
+        require_read_only,
+    })
+    for i in 0..allow_actions.len() {
+        let _ = try homelab_obs_store.add_role_policy(homelab_obs_store.RolePolicyRecord {
+            id: "pol-${role_id}-${i}",
+            role_id: role_id.clone(),
+            effect: "allow",
+            action: allow_actions[i].clone(),
+            allowed_targets_json: .None,
+        })
+    }
+    let _ = try homelab_obs_store.assign_principal_role(client_id.clone(), role_id.clone())
+    move rfc9440
+}
+
+test "gateway: MCP protocol version header/negotiation and DELETE /mcp 405" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        let tmp_dir = make_test_tmp_dir("homelab-gw-proto")?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+        let ca_cert_path = "$tmp_dir/ca.crt"
+        let ca_key_path = "$tmp_dir/ca.key"
+        let ca_info = homelab_obs_pki.init_local_ca("Test Protocol CA", ca_cert_path, ca_key_path, 365)?
+        register_trusted_ca("local-ca", ca_info, true)?
+        let rfc9440 = seed_gateway_mtls_client(
+            tmp_dir,
+            ca_cert_path,
+            ca_key_path,
+            "proto-client",
+            "spiffe://homelab.example.internal/agent/proto",
+            "proto-role",
+            true,
+            [],
+        )?
+        let state = GatewayState.new(test_gateway_config(.Some(ca_cert_path), .Some(ca_key_path)), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+
+        provide { GatewayApp(state), http.Call.Loopback } {
+            let del = http.Call.execute(http.ClientRequest.delete("http://127.0.0.1/mcp"))?
+            assert del.status == 405u16
+            assert (del.header("Allow") ?? "") == "POST"
+
+            let versions: [str] = ["2025-11-25", "2025-03-26", "2024-11-05"]
+            for v in versions {
+                let r = http.Call.execute(
+                    http.ClientRequest.post("http://127.0.0.1/mcp")
+                        .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                        .with_header("Client-Cert", rfc9440.clone())?
+                        .with_header("Mcp-Protocol-Version", v.clone())?
+                        .with_json_body(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
+                )?
+                assert r.status == 200u16
+            }
+
+            let bad = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", rfc9440.clone())?
+                    .with_header("Mcp-Protocol-Version", "1999-01-01")?
+                    .with_json_body(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
+            )?
+            assert bad.status == 400u16
+
+            let init_2024 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", rfc9440.clone())?
+                    .with_header("Mcp-Protocol-Version", "2024-11-05")?
+                    .with_json_body(r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#),
+            )?
+            assert init_2024.status == 200u16
+            assert (init_2024.header("Mcp-Protocol-Version") ?? "") == "2024-11-05"
+            let init_2024_txt = init_2024.text()?
+            assert init_2024_txt.contains("\"protocolVersion\":\"2024-11-05\"")
+
+            let init_2025_03 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", rfc9440.clone())?
+                    .with_header("Mcp-Protocol-Version", "2025-03-26")?
+                    .with_json_body(r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#),
+            )?
+            assert init_2025_03.status == 200u16
+            assert (init_2025_03.header("Mcp-Protocol-Version") ?? "") == "2025-03-26"
+            assert init_2025_03.text()?.contains("\"protocolVersion\":\"2025-03-26\"")
+
+            let init_unknown = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", rfc9440)?
+                    .with_json_body(r#"{"jsonrpc":"2.0","id":4,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#),
+            )?
+            assert init_unknown.status == 200u16
+            assert (init_unknown.header("Mcp-Protocol-Version") ?? "") == "2025-11-25"
+            assert init_unknown.text()?.contains("\"protocolVersion\":\"2025-11-25\"")
+        }
+    }
+}
+
+test "gateway: inspect resets allowlist on schema drift, removes vanished tools, and enforces caps" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        let tmp_dir = make_test_tmp_dir("homelab-gw-drift")?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+
+        let script_path = "$tmp_dir/inspect_mock.py"
+        let script = """
+#!/usr/bin/python3
+import json, pathlib, sys
+tools = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}, "serverInfo": {"name": "inspect-mock", "version": "1.0"}}}), flush=True)
+    elif method == "tools/list":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"tools": tools}}), flush=True)
+"""
+        std.sys.write_text(script_path, script)?
+
+        let spec_path = "$tmp_dir/tools.json"
+        let spec1 = r#"[{"name":"alpha","description":"alpha tool","inputSchema":{"type":"object","properties":{"x":{"type":"string"}}}},{"name":"beta","description":"beta tool","inputSchema":{"type":"object","properties":{}}}]"#
+        std.sys.write_text(spec_path, spec1)?
+
+        let up_args: Vec<str> = [script_path.clone(), spec_path.clone()]
+        let args_json = std.json.encode(up_args)
+        homelab_obs_store.upsert_upstream(homelab_obs_store.UpstreamRecord {
+            id: "drift-up",
+            description: "Inspect drift upstream",
+            transport: "stdio",
+            command_or_url: "/usr/bin/python3",
+            args_json,
+            timeout_s: 5,
+            idle_timeout_s: 0,
+            max_output_bytes: 65_536,
+            enabled: true,
+            updated_at: "2026-01-01T00:00:00Z",
+        })?
+
+        seed_admin_user("driftadmin", "DriftPass#2026")?
+        let state = GatewayState.new(test_gateway_config(.None, .None), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+
+        provide { GatewayApp(state), http.Call.Loopback } {
+            let login_resp = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"driftadmin","password":"DriftPass#2026"}"#),
+            )?
+            assert login_resp.status == 200u16
+            let cookie_val = "${SESSION_COOKIE_NAME}=${extract_cookie_token(login_resp.header("Set-Cookie") ?? "")}"
+            let csrf = login_resp.json<LoginResponse>()?.csrf_token
+
+            let inspect1 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/upstreams/drift-up/inspect")
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?,
+            )?
+            assert inspect1.status == 200u16
+            let inspect1_body = inspect1.json<InspectUpstreamResponse>()?
+            assert inspect1_body.tools.len() == 2
+            assert inspect1_body.drifted_tools.len() == 0
+            assert inspect1_body.removed_tools.len() == 0
+            let tools1 = homelab_obs_store.list_upstream_tools("drift-up")?
+            assert tools1.len() == 2
+            assert tools1[0].tool_name == "alpha"
+            assert tools1[1].tool_name == "beta"
+            let hash_alpha_v1 = tools1[0].schema_hash.clone()
+
+            for tool_to_allow in ["alpha", "beta"] {
+                let toggle = http.Call.execute(
+                    http.ClientRequest.post("http://127.0.0.1/api/v1/upstreams/tools/toggle")
+                        .with_header("Cookie", cookie_val.clone())?
+                        .with_header("X-CSRF-Token", csrf.clone())?
+                        .with_json_body("{\"upstream\":\"drift-up\",\"tool\":\"$tool_to_allow\",\"allowed\":true}"),
+                )?
+                assert toggle.status == 200u16
+            }
+            let tools1b = homelab_obs_store.list_upstream_tools("drift-up")?
+            assert tools1b[0].allowlisted
+            assert tools1b[1].allowlisted
+
+            // Change alpha's schema and remove beta entirely.
+            let spec2 = r#"[{"name":"alpha","description":"alpha tool v2","inputSchema":{"type":"object","properties":{"x":{"type":"string"},"y":{"type":"integer"}}}}]"#
+            std.sys.write_text(spec_path, spec2)?
+
+            let inspect2 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/upstreams/drift-up/inspect")
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?,
+            )?
+            assert inspect2.status == 200u16
+            let inspect2_body = inspect2.json<InspectUpstreamResponse>()?
+            assert inspect2_body.tools.len() == 1
+            assert inspect2_body.drifted_tools.len() == 1
+            assert inspect2_body.drifted_tools.contains("alpha")
+            assert inspect2_body.removed_tools.len() == 1
+            assert inspect2_body.removed_tools.contains("beta")
+            let tools2 = homelab_obs_store.list_upstream_tools("drift-up")?
+            assert tools2.len() == 1
+            assert tools2[0].tool_name == "alpha"
+            assert !tools2[0].allowlisted
+            assert tools2[0].schema_hash != hash_alpha_v1
+
+            // More than 256 discovered tools fails closed with 422.
+            let many = std.bytes.Bytes.new()
+            many.push_str("[")
+            for i in 0..257 {
+                if i > 0 { many.push_byte(',') }
+                many.push_str("{\"name\":\"tool_$i\",\"description\":\"t\",\"inputSchema\":{\"type\":\"object\"}}")
+            }
+            many.push_str("]")
+            std.sys.write_text(spec_path, many.to_str() ?? "[]")?
+            let too_many = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/upstreams/drift-up/inspect")
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?,
+            )?
+            assert too_many.status == 422u16
+
+            // A single tool input schema over 32_768 bytes fails closed with 422.
+            let huge = std.bytes.Bytes.with_capacity(33_000)
+            for _ in 0..33_000 {
+                huge.push_byte('a')
+            }
+            let huge_s = huge.to_str() ?? ""
+            let big_spec = "[{\"name\":\"alpha\",\"description\":\"big\",\"inputSchema\":{\"type\":\"object\",\"description\":\"$huge_s\"}}]"
+            std.sys.write_text(spec_path, big_spec)?
+            let too_big = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/upstreams/drift-up/inspect")
+                    .with_header("Cookie", cookie_val)?
+                    .with_header("X-CSRF-Token", csrf)?,
+            )?
+            assert too_big.status == 422u16
+        }
+    }
+}
+
+priv fn write_supervised_mock_upstream(script_path: str) -> () needs { std.sys.Fs } fails { GatewayError } {
+    let script = """
+#!/usr/bin/python3
+import json, os, sys, time
+pidfile = sys.argv[1]
+with open(pidfile, "a", encoding="utf-8") as f:
+    f.write(str(os.getpid()) + chr(10))
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "supervised-mock", "version": "1.0"}}}), flush=True)
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/call":
+        params = msg.get("params", {})
+        tool = params.get("name", "")
+        tool_args = params.get("arguments", {})
+        sleep_ms = tool_args.get("sleep_ms", 0)
+        if isinstance(sleep_ms, (int, float)) and sleep_ms > 0:
+            time.sleep(float(sleep_ms) / 1000.0)
+        text = "pid=%d call=%s tool=%s" % (os.getpid(), mid, tool)
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": text}]}}), flush=True)
+"""
+    try {
+        std.sys.write_text(script_path, script)?
+    } catch {
+        _ => fail GatewayError { message: "failed to write supervised mock upstream script" }
+    }
+}
+
+test "gateway: supervised stdio upstream reuses child across calls and finalize_gateway_shutdown terminates it and checkpoints WAL" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+    } {
+        let tmp_dir = make_test_tmp_dir("homelab-gw-super")?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+        let script_path = "$tmp_dir/supervised_mock.py"
+        write_supervised_mock_upstream(script_path)?
+        let pidfile = "$tmp_dir/pids.txt"
+        let ca_cert_path = "$tmp_dir/ca.crt"
+        let ca_key_path = "$tmp_dir/ca.key"
+        let ca_info = homelab_obs_pki.init_local_ca("Test Supervisor CA", ca_cert_path, ca_key_path, 365)?
+        let up_args: Vec<str> = [script_path.clone(), pidfile.clone()]
+        let args_json = std.json.encode(up_args)
+        let db_path = "$tmp_dir/state.db"
+
+    provide {
+        sql.sqlite.Open(db_path, sql.sqlite.OpenOptions { readers: 4, busy_ms: 5000 }),
+    } {
+        let _ = homelab_obs_store.init_schema()?
+        register_trusted_ca("local-ca", ca_info, true)?
+        let rfc9440 = seed_gateway_mtls_client(
+            tmp_dir,
+            ca_cert_path,
+            ca_key_path,
+            "super-client",
+            "spiffe://homelab.example.internal/agent/super",
+            "super-role",
+            false,
+            ["tool:live-up:*"],
+        )?
+        homelab_obs_store.upsert_upstream(homelab_obs_store.UpstreamRecord {
+            id: "live-up",
+            description: "Live supervised upstream",
+            transport: "stdio",
+            command_or_url: "/usr/bin/python3",
+            args_json,
+            timeout_s: 5,
+            idle_timeout_s: 60,
+            max_output_bytes: 65_536,
+            enabled: true,
+            updated_at: "2026-01-01T00:00:00Z",
+        })?
+        homelab_obs_store.upsert_tool(homelab_obs_store.ToolRecord {
+            upstream_id: "live-up",
+            tool_name: "echo",
+            allowlisted: true,
+            access_class: "mutating",
+            description: "Echo tool",
+            input_schema_json: "{}",
+            schema_hash: "echo-v1",
+            last_refreshed_at: .None,
+        })?
+
+        let state = GatewayState.new(test_gateway_config(.Some(ca_cert_path), .Some(ca_key_path)), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+
+        provide { GatewayApp(state), http.Call.Loopback } {
+            let call_body = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"live-up__echo","arguments":{}}}"#
+            let r1 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", rfc9440.clone())?
+                    .with_json_body(call_body),
+            )?
+            assert r1.status == 200u16
+            let t1 = r1.text()?
+            assert t1.contains("call=2")
+            assert t1.contains("tool=echo")
+            let pids1 = read_pidfile_lines(pidfile)
+            assert pids1.len() == 1
+            let pid1 = pids1[0].clone()
+            assert t1.contains("pid=$pid1")
+            assert pid_alive(pid1)
+
+            let r2 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", rfc9440)?
+                    .with_json_body(call_body),
+            )?
+            assert r2.status == 200u16
+            let t2 = r2.text()?
+            assert t2.contains("call=3")
+            assert t2.contains("pid=$pid1")
+            let pids2 = read_pidfile_lines(pidfile)
+            assert pids2.len() == 1
+            assert pids2[0] == pid1
+        }
+
+        let shutdown_res = finalize_gateway_shutdown(state)
+        match shutdown_res {
+            .Ok(st) => {
+                assert st.busy == 0
+                if st.log >= 0 {
+                    assert st.checkpointed == st.log
+                }
+            }
+            .Err(_) => assert false
+        }
+        let pid1 = read_pidfile_lines(pidfile)[0].clone()
+        assert !pid_alive(pid1)
+    }
+    }
+}
+
+test "gateway: supervised stdio timeout aborts timed-out child and next call spawns fresh child; ephemeral spawn works" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        let tmp_dir = make_test_tmp_dir("homelab-gw-timeout")?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+        let script_path = "$tmp_dir/supervised_mock.py"
+        write_supervised_mock_upstream(script_path)?
+        let pidfile = "$tmp_dir/pids.txt"
+        let ca_cert_path = "$tmp_dir/ca.crt"
+        let ca_key_path = "$tmp_dir/ca.key"
+        let ca_info = homelab_obs_pki.init_local_ca("Test Timeout CA", ca_cert_path, ca_key_path, 365)?
+        register_trusted_ca("local-ca", ca_info, true)?
+        let rfc9440 = seed_gateway_mtls_client(
+            tmp_dir,
+            ca_cert_path,
+            ca_key_path,
+            "timeout-client",
+            "spiffe://homelab.example.internal/agent/timeout",
+            "timeout-role",
+            false,
+            ["tool:slow-up:*", "tool:ephem-up:*"],
+        )?
+        let up_args: Vec<str> = [script_path.clone(), pidfile.clone()]
+        let args_json = std.json.encode(up_args)
+        homelab_obs_store.upsert_upstream(homelab_obs_store.UpstreamRecord {
+            id: "slow-up",
+            description: "Slow supervised upstream",
+            transport: "stdio",
+            command_or_url: "/usr/bin/python3",
+            args_json: args_json.clone(),
+            timeout_s: 1,
+            idle_timeout_s: 60,
+            max_output_bytes: 65_536,
+            enabled: true,
+            updated_at: "2026-01-01T00:00:00Z",
+        })?
+        homelab_obs_store.upsert_tool(homelab_obs_store.ToolRecord {
+            upstream_id: "slow-up",
+            tool_name: "echo",
+            allowlisted: true,
+            access_class: "mutating",
+            description: "Echo tool",
+            input_schema_json: "{}",
+            schema_hash: "echo-v1",
+            last_refreshed_at: .None,
+        })?
+        homelab_obs_store.upsert_upstream(homelab_obs_store.UpstreamRecord {
+            id: "ephem-up",
+            description: "Ephemeral upstream",
+            transport: "stdio",
+            command_or_url: "/usr/bin/python3",
+            args_json,
+            timeout_s: 5,
+            idle_timeout_s: 0,
+            max_output_bytes: 65_536,
+            enabled: true,
+            updated_at: "2026-01-01T00:00:00Z",
+        })?
+        homelab_obs_store.upsert_tool(homelab_obs_store.ToolRecord {
+            upstream_id: "ephem-up",
+            tool_name: "echo",
+            allowlisted: true,
+            access_class: "mutating",
+            description: "Echo tool",
+            input_schema_json: "{}",
+            schema_hash: "echo-v1",
+            last_refreshed_at: .None,
+        })?
+
+        let state = GatewayState.new(test_gateway_config(.Some(ca_cert_path), .Some(ca_key_path)), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+
+        provide { GatewayApp(state), http.Call.Loopback } {
+            let slow_timeout_req = r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"slow-up__echo","arguments":{"sleep_ms":5000}}}"#
+            let r_timeout = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", rfc9440.clone())?
+                    .with_json_body(slow_timeout_req),
+            )?
+            assert r_timeout.status == 200u16
+            let timeout_txt = r_timeout.text()?
+            assert timeout_txt.contains("\"isError\":true")
+            assert timeout_txt.contains("timed out")
+            let pids1 = read_pidfile_lines(pidfile)
+            assert pids1.len() == 1
+            let pid1 = pids1[0].clone()
+            assert !pid_alive(pid1)
+
+            // After a timeout the child is evicted; the next call must spawn a fresh child
+            // whose JSON-RPC id sequence restarts at 2.
+            let slow_fast_req = r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"slow-up__echo","arguments":{"sleep_ms":0}}}"#
+            let r_fast = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", rfc9440.clone())?
+                    .with_json_body(slow_fast_req),
+            )?
+            assert r_fast.status == 200u16
+            let fast_txt = r_fast.text()?
+            assert !fast_txt.contains("\"isError\":true")
+            assert fast_txt.contains("call=2")
+            let pids2 = read_pidfile_lines(pidfile)
+            assert pids2.len() == 2
+            let pid2 = pids2[1].clone()
+            assert pid2 != pid1
+            assert pid_alive(pid2)
+            assert fast_txt.contains("pid=$pid2")
+
+            let ephem_req = r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"ephem-up__echo","arguments":{"sleep_ms":0}}}"#
+            let r_ephem = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", rfc9440)?
+                    .with_json_body(ephem_req),
+            )?
+            assert r_ephem.status == 200u16
+            let ephem_txt = r_ephem.text()?
+            assert ephem_txt.contains("call=2")
+            let pids3 = read_pidfile_lines(pidfile)
+            assert pids3.len() == 3
+            let pid3 = pids3[2].clone()
+            assert pid3 != pid2
+            assert !pid_alive(pid3)
+        }
+
+        let pids_final = read_pidfile_lines(pidfile)
+        let pid2_final = pids_final[1].clone()
+        state.shutdown_upstreams()
+        assert !pid_alive(pid2_final)
+    }
+}
