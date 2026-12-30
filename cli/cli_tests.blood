@@ -406,6 +406,7 @@ test "cli: dispatch_cli exit codes for serve, version, help, and unknown command
         assert dispatch_cli(["version", "--json"]) == 0
         assert dispatch_cli(["--help"]) == 0
         assert dispatch_cli(["ca", "--help"]) == 0
+        assert dispatch_cli(["ca", "import", "--id", "test", "--cert", "/nonexistent", "--signing"]) == 2
         assert dispatch_cli(["settings"]) == 2
         assert dispatch_cli(["settings", "set"]) == 2
         assert dispatch_cli(["definitely-not-a-command"]) == 2
