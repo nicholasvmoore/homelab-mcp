@@ -998,14 +998,21 @@ priv fn action_matches_admin_iam(action: str) -> bool {
 priv fn unrestricted_admin_targets(raw: Option<str>) -> bool {
     match raw {
         .None => true
+        .Some(s) => s.trim().is_empty()
+    }
+}
+
+priv fn deny_matches_untargeted_admin(raw: Option<str>) -> bool {
+    match raw {
+        .None => true
         .Some(s) => {
             let trimmed = s.trim()
             if trimmed.is_empty() {
                 return true
             }
             match try std.json.decode<Vec<str>>(trimmed) {
-                .Ok(targets) => targets.len() == 0
-                .Err(_) => false
+                .Ok(targets) => !targets.is_empty()
+                .Err(_) => true
             }
         }
     }
@@ -1036,7 +1043,9 @@ priv fn has_admin_iam_excluding(
             }
             for pol in pols {
                 if action_matches_admin_iam(pol.action) {
-                    if pol.effect == "deny" { has_deny = true }
+                    if pol.effect == "deny" && deny_matches_untargeted_admin(pol.allowed_targets_json.clone()) {
+                        has_deny = true
+                    }
                     if pol.effect == "allow" && unrestricted_admin_targets(pol.allowed_targets_json.clone()) {
                         has_allow = true
                     }

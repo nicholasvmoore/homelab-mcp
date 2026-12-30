@@ -961,7 +961,7 @@ test "store: target-scoped admin:iam:manage allow does not count as effective ad
         assert !has_admin_iam_principal()?
         assert count_effective_admins()? == 0u64
 
-        // Empty array and empty string are unrestricted targets.
+        // Explicit empty JSON array ("[]") hydrates to Some([]) and denies untargeted admin calls.
         assert delete_role_policy("pol-scoped-allow")?
         add_role_policy(RolePolicyRecord {
             id: "pol-empty-array",
@@ -970,9 +970,10 @@ test "store: target-scoped admin:iam:manage allow does not count as effective ad
             action: "admin:iam:manage",
             allowed_targets_json: .Some("[]"),
         })?
-        assert has_admin_iam_principal()?
-        assert count_effective_admins()? == 1u64
+        assert !has_admin_iam_principal()?
+        assert count_effective_admins()? == 0u64
 
+        // Empty string and None hydrate to unrestricted targets.
         assert delete_role_policy("pol-empty-array")?
         add_role_policy(RolePolicyRecord {
             id: "pol-empty-string",
@@ -983,6 +984,18 @@ test "store: target-scoped admin:iam:manage allow does not count as effective ad
         })?
         assert has_admin_iam_principal()?
         assert count_effective_admins()? == 1u64
+
+        // Empty-array deny ("[]") does not match untargeted admin requests, matching core policy.
+        add_role_policy(RolePolicyRecord {
+            id: "pol-empty-array-deny",
+            role_id: "role-scoped",
+            effect: "deny",
+            action: "admin:iam:manage",
+            allowed_targets_json: .Some("[]"),
+        })?
+        assert has_admin_iam_principal()?
+        assert count_effective_admins()? == 1u64
+        assert delete_role_policy("pol-empty-array-deny")?
 
         // Malformed target JSON fails closed and does not count as unrestricted.
         assert delete_role_policy("pol-empty-string")?

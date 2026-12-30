@@ -32,6 +32,7 @@ pub struct GatewayState {
     pub cert_trust_cache: std.sync.Shared<std.sync.Mutex<Map<str, bool>>>
     pub login_limiter: std.sync.Shared<std.sync.Mutex<ratelimit.KeyedLimiter<str>>>
     pub auth_fail_audit_limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>
+    pub auth_fail_stderr_limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>
     pub crl_number: std.sync.Shared<std.sync.Mutex<u64>>
     pub crl_updated_at: std.sync.Shared<std.sync.Mutex<str>>
 }
@@ -123,6 +124,10 @@ pub fn GatewayState.new(cfg: GatewayConfig, proxy_secret: str) -> GatewayState n
         rate: ratelimit.Rate.per_minute(10),
         burst: 10,
     })
+    let auth_fail_stderr_lim = ratelimit.Limiter.new(ratelimit.Config {
+        rate: ratelimit.Rate.per_minute(30),
+        burst: 15,
+    })
     let now_s = std.time.wall_ns() / 1_000_000_000i64
     GatewayState {
         cfg: cfg.clone(),
@@ -132,6 +137,7 @@ pub fn GatewayState.new(cfg: GatewayConfig, proxy_secret: str) -> GatewayState n
         cert_trust_cache: std.sync.Shared.new_mutex<Map<str, bool>>(Map.new<str, bool>()),
         login_limiter: std.sync.Shared.new_mutex<ratelimit.KeyedLimiter<str>>(move login_lim),
         auth_fail_audit_limiter: std.sync.Shared.new_mutex<ratelimit.Limiter>(move auth_fail_lim),
+        auth_fail_stderr_limiter: std.sync.Shared.new_mutex<ratelimit.Limiter>(move auth_fail_stderr_lim),
         crl_number: std.sync.Shared.new_mutex<u64>(1u64),
         crl_updated_at: std.sync.Shared.new_mutex<str>("never"),
     }
@@ -146,6 +152,7 @@ pub fn GatewayState.release(move s: GatewayState) {
         cert_trust_cache,
         login_limiter,
         auth_fail_audit_limiter,
+        auth_fail_stderr_limiter,
         crl_number,
         crl_updated_at,
     } = move s
@@ -153,6 +160,7 @@ pub fn GatewayState.release(move s: GatewayState) {
     std.sync.Shared.release_mutex<Map<str, bool>>(move cert_trust_cache)
     std.sync.Shared.release_mutex<ratelimit.KeyedLimiter<str>>(move login_limiter)
     std.sync.Shared.release_mutex<ratelimit.Limiter>(move auth_fail_audit_limiter)
+    std.sync.Shared.release_mutex<ratelimit.Limiter>(move auth_fail_stderr_limiter)
     std.sync.Shared.release_mutex<u64>(move crl_number)
     std.sync.Shared.release_mutex<str>(move crl_updated_at)
 }

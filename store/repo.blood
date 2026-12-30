@@ -1078,9 +1078,20 @@ pub fn list_effective_role_ids(principal_id: str) -> Vec<str> needs { sql.Db, sq
 
 // --- Admin Auth ---
 
-/// A policy target list is unrestricted only when absent, empty, or an empty JSON array.
-/// Any non-empty target scope fails closed and does not count as an unrestricted admin grant.
+/// A policy allow target list is unrestricted only when absent or empty/whitespace,
+/// matching `gateway/auth.blood` hydration (`None`) and `core/policy.blood`
+/// (`allow_rule_permits_target`, which denies untargeted calls for `Some([])`).
 priv fn unrestricted_admin_targets(raw: Option<str>) -> bool {
+    match raw {
+        .None => true
+        .Some(s) => s.trim().is_empty()
+    }
+}
+
+/// Matches `core/policy.blood` `deny_rule_matches_target` for an untargeted admin request.
+/// Absent/empty (`None`), non-empty target arrays, and malformed JSON fail closed as matching deny;
+/// an explicit empty JSON array (`[]` -> `Some([])`) does not match untargeted requests.
+priv fn deny_matches_untargeted_admin(raw: Option<str>) -> bool {
     match raw {
         .None => true
         .Some(s) => {
@@ -1089,8 +1100,8 @@ priv fn unrestricted_admin_targets(raw: Option<str>) -> bool {
                 return true
             }
             match try std.json.decode<Vec<str>>(trimmed) {
-                .Ok(targets) => targets.len() == 0
-                .Err(_) => false
+                .Ok(targets) => !targets.is_empty()
+                .Err(_) => true
             }
         }
     }
@@ -1131,7 +1142,9 @@ pub fn count_effective_admins() -> u64 needs { sql.Db, sql.sqlite.Sqlite } fails
                             || pol.action == "admin:iam:*"
                             || pol.action == "admin:*"
                         if matches {
-                            if pol.effect == "deny" { has_deny = true }
+                            if pol.effect == "deny" && deny_matches_untargeted_admin(pol.allowed_targets_json.clone()) {
+                                has_deny = true
+                            }
                             if pol.effect == "allow" && unrestricted_admin_targets(pol.allowed_targets_json) {
                                 has_allow = true
                             }
