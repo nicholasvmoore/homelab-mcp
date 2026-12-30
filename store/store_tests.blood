@@ -1029,3 +1029,17 @@ test "store: target-scoped admin:iam:manage allow does not count as effective ad
         assert !has_admin_iam_principal()?
     }
 }
+
+test "store: migration v1 checksum remains immutable for v0.0.1a databases" {
+    let migs = migrations()
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: move migs) } {
+        init_schema()?
+        let rows = sql.tx_with(sql.TxMode.ReadOnly, |mut tx: sql.Tx| -> Vec<SingleStrRow> {
+            tx.query_as<SingleStrRow>(sql"""
+                SELECT checksum AS val FROM schema_migrations WHERE version = 1
+            """)?
+        })?
+        assert rows.len() == 1
+        assert rows[0].val == "b67475b194fb29fe5bff5ed440c3ffc1aaaf1743e357f538c3b98b7dcdfab6b1"
+    }
+}

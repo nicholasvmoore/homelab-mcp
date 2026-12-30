@@ -953,6 +953,71 @@ pub fn hash_password_openssl(password: str) -> str needs { std.sys.Process, std.
     move hash_str
 }
 
+priv fn scrub_cli_audit_str(s: str, max_len: u64) -> (str, bool, bool) {
+    let san = homelab_obs_core.sanitize_output(s, max_len)
+    let out = std.bytes.Bytes.with_capacity(san.text.len())
+    for i in 0..san.text.len() {
+        let b = san.text.byte(i)
+        if b < 0x20 || b == 0x7F {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let clean = out.to_str() ?? ""
+    (move clean, san.truncated, san.redacted)
+}
+
+priv fn scrub_cli_audit_opt(opt: Option<str>, max_len: u64) -> (Option<str>, bool, bool) {
+    match opt {
+        .None => (.None, false, false)
+        .Some(s) => {
+            let (clean, tr, rd) = scrub_cli_audit_str(s, max_len)
+            (.Some(move clean), tr, rd)
+        }
+    }
+}
+
+priv fn emit_cli_audit_fallback(move ev: homelab_obs_store.AuditEventInput) needs { std.sys.Stdio } {
+    let (ts, t0, r0) = scrub_cli_audit_str(ev.ts, 64)
+    let (event_id, t1, r1) = scrub_cli_audit_str(ev.event_id, 128)
+    let (plane, t2, r2) = scrub_cli_audit_str(ev.plane, 32)
+    let (event_type, t3, r3) = scrub_cli_audit_str(ev.event_type, 64)
+    let (principal_id, t4, r4) = scrub_cli_audit_opt(ev.principal_id, 128)
+    let (auth_method, t5, r5) = scrub_cli_audit_opt(ev.auth_method, 32)
+    let (cred_id, t6, r6) = scrub_cli_audit_opt(ev.cred_id, 128)
+    let (action, t7, r7) = scrub_cli_audit_str(ev.action, 256)
+    let (target, t8, r8) = scrub_cli_audit_opt(ev.target, 256)
+    let (decision, t9, r9) = scrub_cli_audit_str(ev.decision, 32)
+    let (deny_reason, t10, r10) = scrub_cli_audit_opt(ev.deny_reason, 256)
+    let (rule_id, t11, r11) = scrub_cli_audit_opt(ev.rule_id, 128)
+    let (outcome, t12, r12) = scrub_cli_audit_str(ev.outcome, 64)
+    let truncated = ev.truncated || t0 || t1 || t2 || t3 || t4 || t5 || t6 || t7 || t8 || t9 || t10 || t11 || t12
+    let redacted = ev.redacted || r0 || r1 || r2 || r3 || r4 || r5 || r6 || r7 || r8 || r9 || r10 || r11 || r12
+    let rec = homelab_obs_store.AuditRecord {
+        slot: 0u64,
+        seq: 0u64,
+        ts,
+        event_id,
+        plane,
+        event_type,
+        principal_id,
+        auth_method,
+        cred_id,
+        action,
+        target,
+        decision,
+        deny_reason,
+        rule_id,
+        outcome,
+        duration_ms: ev.duration_ms,
+        output_bytes: ev.output_bytes,
+        truncated,
+        redacted,
+    }
+    std.sys.Stdio.eprintln(std.json.encode(rec))
+}
+
 priv fn emit_cli_audit(
     event_type: str,
     principal_id: Option<str>,
@@ -983,7 +1048,7 @@ priv fn emit_cli_audit(
             std.sys.Stdio.eprintln(std.json.encode(rec))
         }
         .Err(e) => {
-            std.sys.Stdio.eprintln(std.json.encode(fallback))
+            emit_cli_audit_fallback(move fallback)
             fail map_store_err("audit", e)
         }
     }
