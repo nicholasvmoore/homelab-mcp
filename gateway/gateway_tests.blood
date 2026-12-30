@@ -3124,6 +3124,31 @@ test "gateway: p12 one-time stream, rotate endpoint revocation, and overlapping 
             let cookie = "${SESSION_COOKIE_NAME}=${extract_cookie_token(login.header("Set-Cookie") ?? "")}"
             let csrf = login.json<LoginResponse>()?.csrf_token
 
+            // Importing a signing CA whose cert does not match the configured on-disk local CA is rejected.
+            let other_ca = homelab_obs_pki.init_local_ca("Other Gateway CA", "$tmp_dir/other-ca.crt", "$tmp_dir/other-ca.key", 365)?
+            let mismatch = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/ca")
+                    .with_header("Cookie", cookie.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_json_body(std.json.encode(ImportCaRequest {
+                        id: "other-ca",
+                        cert_pem: other_ca.cert_pem,
+                        is_signing: true,
+                        active: true,
+                    })),
+            )?
+            assert mismatch.status == 422u16
+            assert mismatch.text()?.contains("ca_mismatch")
+
+            // Rotate accepts exactly one credential source.
+            let both_sources = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/clients/p12-client/rotate")
+                    .with_header("Cookie", cookie.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_json_body(r#"{"password":"BothSecret#1","csr_pem":"x"}"#),
+            )?
+            assert both_sources.status == 422u16
+
             let short_pw = http.Call.execute(
                 http.ClientRequest.post("http://127.0.0.1/api/v1/clients/p12-client/certs/p12")
                     .with_header("Cookie", cookie.clone())?

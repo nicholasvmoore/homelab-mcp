@@ -578,7 +578,7 @@ pub fn group_help_text(group: str) -> Option<str> {
         "ca" => .Some("""
             Usage:
               homelab-mcp ca show [--db <path>] [--json]
-              homelab-mcp ca import --id <id> --cert <path> [--signing] [--db <path>] [--json]
+              homelab-mcp ca import --id <id> --cert <path> [--db <path>] [--json]
               homelab-mcp ca init-local --id <id> --cn <cn> --cert-out <path> --key-out <path> [--days 3650] [--db <path>] [--json]
               homelab-mcp ca crl --ca-cert <path> --ca-key <path> --crl-number <n> [--out <path>] [--db <path>] [--json]
             """)
@@ -2030,6 +2030,9 @@ priv fn cmd_ca(args: ParsedArgs) -> () needs { std.sys.Stdio, std.sys.Process, s
             }
             let cert_path = flag_req(args, "cert")?
             let is_signing = flag_bool(args, "signing")
+            if is_signing {
+                fail usage_err("ca import --signing is not supported; use ca init-local to create a local signing CA")
+            }
             let info = match try homelab_obs_pki.inspect_ca_cert_file(cert_path) {
                 .Ok(ci) => move ci
                 .Err(homelab_obs_pki.PkiError { message }) => fail cli_err("CA import failed: $message")

@@ -409,10 +409,10 @@ priv fn new_cert_id(id: str) -> str needs { std.sys.Random } {
     }
 }
 
-priv fn active_cert_ids_for_principal(principal_id: str) -> Vec<str> needs { sql.Db, sql.sqlite.Sqlite } {
+priv fn active_cert_ids_for_principal(principal_id: str) -> Result<Vec<str>, homelab_obs_store.StoreError> needs { sql.Db, sql.sqlite.Sqlite } {
     let certs = match try homelab_obs_store.list_certs_for_principal(principal_id) {
         .Ok(cs) => move cs
-        .Err(_) => return []
+        .Err(e) => return .Err(e)
     }
     let ids: Vec<str> = []
     for i in 0..certs.len() {
@@ -420,7 +420,7 @@ priv fn active_cert_ids_for_principal(principal_id: str) -> Vec<str> needs { sql
             ids.push(certs[i].cert_id.clone())
         }
     }
-    ids
+    .Ok(ids)
 }
 
 priv fn require_revoke_permission(
@@ -457,9 +457,6 @@ priv fn issue_p12_response(
     state: GatewayState,
     ctx: AdminSessionContext,
     p: homelab_obs_store.PrincipalRecord,
-    ca_cert: str,
-    ca_key: str,
-    signing_id: str,
     password: str,
     ttl_days: u64,
     revoke_previous: bool,
@@ -487,18 +484,34 @@ priv fn issue_p12_response(
         return api_error(422u16, "invalid_ttl", "ttl_days must be in 1..=365")
     }
     let previous_active = if revoke_previous {
-        active_cert_ids_for_principal(p.id.clone())
+        match active_cert_ids_for_principal(p.id.clone()) {
+            .Ok(v) => move v
+            .Err(_) => {
+                audit_admin_mutation(state, ctx, audit_action, .None, "error")
+                return api_error(500u16, "store_error", "failed to load existing certificates")
+            }
+        }
     } else {
         []
     }
     let now_ts = now_rfc3339()
     let cert_id = new_cert_id(p.id.clone())
-    let p12_res = std.sync.Shared.with_mutex(state.ca_lock, |mut _lock: bool| -> Result<(Vec<u8>, homelab_obs_pki.CertMetadata), homelab_obs_pki.PkiError> {
-        try homelab_obs_pki.issue_client_p12(ca_cert, ca_key, p.id.clone(), p.subject.clone(), ttl_days, password)
-    })
-    let (p12_bytes, meta) = match p12_res {
-        .Ok((bytes, m)) => (move bytes, move m)
-        .Err(homelab_obs_pki.PkiError { message }) => return api_error(422u16, "p12_failed", message)
+    let p12_res = std.sync.Shared.with_mutex(
+        state.ca_lock,
+        |mut _lock: bool| -> Result<(Vec<u8>, homelab_obs_pki.CertMetadata, str), http.Response> {
+            let (ca_cert, ca_key, signing_id) = match require_local_ca_context(state) {
+                .Ok(v) => v
+                .Err(resp) => return .Err(move resp)
+            }
+            match try homelab_obs_pki.issue_client_p12(ca_cert, ca_key, p.id.clone(), p.subject.clone(), ttl_days, password) {
+                .Ok((bytes, m)) => .Ok((move bytes, move m, move signing_id))
+                .Err(homelab_obs_pki.PkiError { message }) => .Err(api_error(422u16, "p12_failed", message))
+            }
+        },
+    )
+    let (p12_bytes, meta, signing_id) = match p12_res {
+        .Ok(v) => v
+        .Err(resp) => return move resp
     }
     let crec = homelab_obs_store.CertRecord {
         cert_id: cert_id.clone(),
@@ -1176,22 +1189,25 @@ pub fn api_clients_create(
     let issued_chain: Option<str> = .None
 
     if body.csr_pem is .Some(csr) {
-        let (ca_cert, ca_key, signing_id) = match require_local_ca_context(state) {
+        let ttl = body.ttl_days ?? 90u64
+        let signed_res = std.sync.Shared.with_mutex(
+            state.ca_lock,
+            |mut _lock: bool| -> Result<(homelab_obs_pki.SignedCertResult, str), http.Response> {
+                let (ca_cert, ca_key, signing_id) = match require_local_ca_context(state) {
+                    .Ok(v) => v
+                    .Err(resp) => return .Err(move resp)
+                }
+                match try homelab_obs_pki.sign_client_csr(csr, ca_cert, ca_key, id.clone(), subject.clone(), ttl) {
+                    .Ok(s) => .Ok((move s, move signing_id))
+                    .Err(homelab_obs_pki.PkiError { message }) => .Err(api_error(422u16, "csr_sign_failed", message))
+                }
+            },
+        )
+        let (signed, signing_id) = match signed_res {
             .Ok(v) => v
             .Err(resp) => {
                 let _ = try homelab_obs_store.delete_principal(id)
                 return move resp
-            }
-        }
-        let ttl = body.ttl_days ?? 90u64
-        let signed_res = std.sync.Shared.with_mutex(state.ca_lock, |mut _lock: bool| -> Result<homelab_obs_pki.SignedCertResult, homelab_obs_pki.PkiError> {
-            try homelab_obs_pki.sign_client_csr(csr, ca_cert, ca_key, id.clone(), subject.clone(), ttl)
-        })
-        let signed = match signed_res {
-            .Ok(s) => move s
-            .Err(homelab_obs_pki.PkiError { message }) => {
-                let _ = try homelab_obs_store.delete_principal(id)
-                return api_error(422u16, "csr_sign_failed", message)
             }
         }
         let cert_id = new_cert_id(id.clone())
@@ -1349,18 +1365,24 @@ pub fn api_clients_issue_cert(
     let cert_id = new_cert_id(id.clone())
 
     if body.csr_pem is .Some(csr) {
-        let (ca_cert, ca_key, signing_id) = match require_local_ca_context(state) {
-            .Ok(v) => v
-            .Err(resp) => return move resp
-        }
         let ttl = body.ttl_days ?? 90u64
         let san = body.san_uri ?? p.subject
-        let signed_res = std.sync.Shared.with_mutex(state.ca_lock, |mut _lock: bool| -> Result<homelab_obs_pki.SignedCertResult, homelab_obs_pki.PkiError> {
-            try homelab_obs_pki.sign_client_csr(csr, ca_cert, ca_key, p.id.clone(), san, ttl)
-        })
-        let signed = match signed_res {
-            .Ok(s) => move s
-            .Err(homelab_obs_pki.PkiError { message }) => return api_error(422u16, "csr_sign_failed", message)
+        let signed_res = std.sync.Shared.with_mutex(
+            state.ca_lock,
+            |mut _lock: bool| -> Result<(homelab_obs_pki.SignedCertResult, str), http.Response> {
+                let (ca_cert, ca_key, signing_id) = match require_local_ca_context(state) {
+                    .Ok(v) => v
+                    .Err(resp) => return .Err(move resp)
+                }
+                match try homelab_obs_pki.sign_client_csr(csr, ca_cert, ca_key, p.id.clone(), san, ttl) {
+                    .Ok(s) => .Ok((move s, move signing_id))
+                    .Err(homelab_obs_pki.PkiError { message }) => .Err(api_error(422u16, "csr_sign_failed", message))
+                }
+            },
+        )
+        let (signed, signing_id) = match signed_res {
+            .Ok(v) => v
+            .Err(resp) => return move resp
         }
         let crec = homelab_obs_store.CertRecord {
             cert_id,
@@ -1453,17 +1475,10 @@ pub fn api_clients_issue_p12(
         .Ok(b) => move b
         .Err(resp) => return move resp
     }
-    let (ca_cert, ca_key, signing_id) = match require_local_ca_context(state) {
-        .Ok(v) => v
-        .Err(resp) => return move resp
-    }
     issue_p12_response(
         state,
         ctx,
         p,
-        ca_cert,
-        ca_key,
-        signing_id,
         body.password,
         body.ttl_days ?? 90u64,
         body.revoke_previous,
@@ -1499,6 +1514,12 @@ pub fn api_clients_rotate(
         .Ok(b) => move b
         .Err(resp) => return move resp
     }
+    let supplied = (if body.password is .Some(_) { 1u64 } else { 0u64 })
+        + (if body.csr_pem is .Some(_) { 1u64 } else { 0u64 })
+        + (if body.cert_pem is .Some(_) { 1u64 } else { 0u64 })
+    if supplied > 1u64 {
+        return api_error(422u16, "invalid_request", "specify only one of password, csr_pem, or cert_pem")
+    }
     if body.revoke_previous {
         match require_revoke_permission(state, ctx.clone()) {
             .Ok(_) => ()
@@ -1506,24 +1527,12 @@ pub fn api_clients_rotate(
         }
     }
     let now_ts = now_rfc3339()
-    let previous_active = if body.revoke_previous {
-        active_cert_ids_for_principal(p.id.clone())
-    } else {
-        []
-    }
 
     if body.password is .Some(password) {
-        let (ca_cert, ca_key, signing_id) = match require_local_ca_context(state) {
-            .Ok(v) => v
-            .Err(resp) => return move resp
-        }
         let resp = issue_p12_response(
             state,
             ctx,
             p,
-            ca_cert,
-            ca_key,
-            signing_id,
             password,
             body.ttl_days ?? 90u64,
             body.revoke_previous,
@@ -1533,20 +1542,37 @@ pub fn api_clients_rotate(
     }
 
     if body.csr_pem is .Some(csr) {
-        let (ca_cert, ca_key, signing_id) = match require_local_ca_context(state) {
-            .Ok(v) => v
-            .Err(resp) => return move resp
-        }
         let ttl = body.ttl_days ?? 90u64
         if ttl < 1 || ttl > 365 {
             return api_error(422u16, "invalid_ttl", "ttl_days must be in 1..=365")
         }
-        let signed_res = std.sync.Shared.with_mutex(state.ca_lock, |mut _lock: bool| -> Result<homelab_obs_pki.SignedCertResult, homelab_obs_pki.PkiError> {
-            try homelab_obs_pki.sign_client_csr(csr, ca_cert, ca_key, p.id.clone(), p.subject.clone(), ttl)
-        })
-        let signed = match signed_res {
-            .Ok(s) => move s
-            .Err(homelab_obs_pki.PkiError { message }) => return api_error(422u16, "csr_sign_failed", message)
+        let previous_active = if body.revoke_previous {
+            match active_cert_ids_for_principal(p.id.clone()) {
+                .Ok(v) => move v
+                .Err(_) => {
+                    audit_admin_mutation(state, ctx, "admin:certs:rotate", .None, "error")
+                    return api_error(500u16, "store_error", "failed to load existing certificates")
+                }
+            }
+        } else {
+            []
+        }
+        let signed_res = std.sync.Shared.with_mutex(
+            state.ca_lock,
+            |mut _lock: bool| -> Result<(homelab_obs_pki.SignedCertResult, str), http.Response> {
+                let (ca_cert, ca_key, signing_id) = match require_local_ca_context(state) {
+                    .Ok(v) => v
+                    .Err(resp) => return .Err(move resp)
+                }
+                match try homelab_obs_pki.sign_client_csr(csr, ca_cert, ca_key, p.id.clone(), p.subject.clone(), ttl) {
+                    .Ok(s) => .Ok((move s, move signing_id))
+                    .Err(homelab_obs_pki.PkiError { message }) => .Err(api_error(422u16, "csr_sign_failed", message))
+                }
+            },
+        )
+        let (signed, signing_id) = match signed_res {
+            .Ok(v) => v
+            .Err(resp) => return move resp
         }
         let cert_id = new_cert_id(p.id.clone())
         let crec = homelab_obs_store.CertRecord {
@@ -1590,6 +1616,17 @@ pub fn api_clients_rotate(
         }
         if meta.is_ca || !meta.has_client_auth_eku {
             return api_error(422u16, "invalid_cert", "certificate must be a leaf clientAuth certificate")
+        }
+        let previous_active = if body.revoke_previous {
+            match active_cert_ids_for_principal(p.id.clone()) {
+                .Ok(v) => move v
+                .Err(_) => {
+                    audit_admin_mutation(state, ctx, "admin:certs:rotate", .None, "error")
+                    return api_error(500u16, "store_error", "failed to load existing certificates")
+                }
+            }
+        } else {
+            []
         }
         let cert_id = new_cert_id(p.id.clone())
         let crec = homelab_obs_store.CertRecord {
@@ -2506,7 +2543,39 @@ pub fn allowed_tools_for_principal(principal_id: str) -> Vec<str> needs { sql.Db
                         }
                     }
                     if !exists {
-                        out.push(move name)
+                        let cls = if homelab_obs_core.is_reserved_builtin_tool(name.clone()) {
+                            homelab_obs_core.ToolAccessClass.ReadOnly
+                        } else {
+                            let found = homelab_obs_core.ToolAccessClass.Mutating
+                            match homelab_obs_core.split_upstream_tool(name.clone()) {
+                                .Some((u_id, sub)) => {
+                                    for k in 0..db_tools.len() {
+                                        if db_tools[k].upstream_id == u_id && db_tools[k].tool_name == sub {
+                                            found = if db_tools[k].access_class == "read_only" { .ReadOnly } else { .Mutating }
+                                            break
+                                        }
+                                    }
+                                }
+                                .None => ()
+                            }
+                            found
+                        }
+                        let dec = homelab_obs_core.evaluate_policy(
+                            principal,
+                            roles,
+                            homelab_obs_core.AuthzRequest {
+                                plane: .Mcp,
+                                action: "tool:$name",
+                                access_class: cls,
+                                target: .None,
+                            },
+                            obs_cfg.max_output_bytes,
+                            20,
+                        )
+                        match dec {
+                            .Allow { .. } => out.push(move name),
+                            .Deny { .. } => ()
+                        }
                     }
                 }
             }
@@ -2898,6 +2967,24 @@ pub fn api_auth_ca_post(
     }
     if !meta.is_ca {
         return api_error(422u16, "not_a_ca", "certificate must have BasicConstraints CA:TRUE")
+    }
+    if body.is_signing {
+        if !body.active {
+            return api_error(422u16, "invalid_request", "a signing CA must be active")
+        }
+        let .Some(ca_cert_path) = state.cfg.ca_cert_path.clone() else {
+            return api_error(409u16, "external_ca_mode", "cannot mark an imported CA as signing without a configured local CA certificate")
+        }
+        if state.cfg.ca_key_path.is_none() {
+            return api_error(409u16, "external_ca_mode", "cannot mark an imported CA as signing without a configured local CA key")
+        }
+        let disk_info = match try homelab_obs_pki.inspect_ca_cert_file(ca_cert_path) {
+            .Ok(i) => move i
+            .Err(homelab_obs_pki.PkiError { message }) => return api_error(500u16, "ca_read_failed", message)
+        }
+        if disk_info.sha256_hex != meta.sha256_hex {
+            return api_error(422u16, "ca_mismatch", "signing CA certificate must match the configured local CA certificate")
+        }
     }
     let rec = homelab_obs_store.TrustedCaRecord {
         id: body.id.clone(),
