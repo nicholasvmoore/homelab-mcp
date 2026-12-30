@@ -238,10 +238,6 @@ pub fn upsert_gateway_settings(s: GatewaySettings) needs { sql.Db, sql.sqlite.Sq
     }
 }
 
-pub fn update_gateway_settings(s: GatewaySettings) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
-    upsert_gateway_settings(s)?
-}
-
 // --- ObsConfig Import / Export ---
 
 pub fn import_obs_config(cfg: homelab_obs_core.ObsConfig, now_ts: str) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {

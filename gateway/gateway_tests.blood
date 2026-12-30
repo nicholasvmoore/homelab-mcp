@@ -1634,3 +1634,116 @@ test "gateway: throttled auth_fail still emits structured JSON audit line to std
         }
     }
 }
+
+test "gateway: GatewayConfig.allow_command_mutations lock precedence and scoped canonical admin role" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        seed_admin_user("lockadmin", "LockPass#2026")?
+        seed_custom_admin("clientops", "ClientPass#2026", "pr-clientops", "role-clientops", "admin:clients:manage")?
+        homelab_obs_store.upsert_upstream(homelab_obs_store.UpstreamRecord {
+            id: "up-lock",
+            description: "Upstream",
+            transport: "stdio",
+            command_or_url: "/usr/local/bin/example-mcp",
+            args_json: "[]",
+            timeout_s: 5,
+            idle_timeout_s: 0,
+            max_output_bytes: 65_536,
+            enabled: true,
+            updated_at: "2026-01-01T00:00:00Z",
+        })?
+        homelab_obs_store.upsert_probe(homelab_obs_core.NamedProbeConfig {
+            name: "probe-lock",
+            description: "Probe",
+            ssh_target: "ops@192.0.2.1",
+            command: "uptime",
+            expect_contains: .None,
+        })?
+
+        // Case 1: config lock Some(false) forces command mutations OFF even when SQLite is true.
+        let settings_on = homelab_obs_store.get_gateway_settings()?
+        settings_on.allow_command_mutations = true
+        homelab_obs_store.upsert_gateway_settings(settings_on)?
+
+        let cfg_locked = test_gateway_config(.None, .None)
+        cfg_locked.allow_command_mutations = .Some(false)
+        let state_locked = GatewayState.new(cfg_locked, TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state_locked)
+
+        provide { GatewayApp(state_locked), http.Call.Loopback } {
+            let login_resp = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"lockadmin","password":"LockPass#2026"}"#),
+            )?
+            assert login_resp.status == 200u16
+            let cookie_val = "${SESSION_COOKIE_NAME}=${extract_cookie_token(login_resp.header("Set-Cookie") ?? "")}"
+            let csrf = login_resp.json<LoginResponse>()?.csrf_token
+
+            let del_up = http.Call.execute(
+                http.ClientRequest.delete("http://127.0.0.1/api/v1/upstreams/up-lock")
+                    .with_header("Cookie", cookie_val.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?,
+            )?
+            assert del_up.status == 403u16
+            let del_probe = http.Call.execute(
+                http.ClientRequest.delete("http://127.0.0.1/api/v1/modules/probes/probe-lock")
+                    .with_header("Cookie", cookie_val)?
+                    .with_header("X-CSRF-Token", csrf)?,
+            )?
+            assert del_probe.status == 403u16
+
+            // Scoped canonical admin:clients:manage principal can read clients but cannot delete upstreams.
+            let scoped_login = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"clientops","password":"ClientPass#2026"}"#),
+            )?
+            assert scoped_login.status == 200u16
+            let scoped_cookie = "${SESSION_COOKIE_NAME}=${extract_cookie_token(scoped_login.header("Set-Cookie") ?? "")}"
+            let scoped_csrf = scoped_login.json<LoginResponse>()?.csrf_token
+
+            let clients_get = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/clients")
+                    .with_header("Cookie", scoped_cookie.clone())?,
+            )?
+            assert clients_get.status == 200u16
+
+            let up_denied = http.Call.execute(
+                http.ClientRequest.delete("http://127.0.0.1/api/v1/upstreams/up-lock")
+                    .with_header("Cookie", scoped_cookie)?
+                    .with_header("X-CSRF-Token", scoped_csrf)?,
+            )?
+            assert up_denied.status == 403u16
+        }
+
+        // Case 2: config Some(true) falls through to SQLite false (does not force-on).
+        let settings_off = homelab_obs_store.get_gateway_settings()?
+        settings_off.allow_command_mutations = false
+        homelab_obs_store.upsert_gateway_settings(settings_off)?
+
+        let cfg_open = test_gateway_config(.None, .None)
+        cfg_open.allow_command_mutations = .Some(true)
+        let state_open = GatewayState.new(cfg_open, TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state_open)
+
+        provide { GatewayApp(state_open), http.Call.Loopback } {
+            let login_resp = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"lockadmin","password":"LockPass#2026"}"#),
+            )?
+            assert login_resp.status == 200u16
+            let cookie_val = "${SESSION_COOKIE_NAME}=${extract_cookie_token(login_resp.header("Set-Cookie") ?? "")}"
+            let csrf = login_resp.json<LoginResponse>()?.csrf_token
+
+            let del_up = http.Call.execute(
+                http.ClientRequest.delete("http://127.0.0.1/api/v1/upstreams/up-lock")
+                    .with_header("Cookie", cookie_val)?
+                    .with_header("X-CSRF-Token", csrf)?,
+            )?
+            assert del_up.status == 403u16
+        }
+    }
+}
