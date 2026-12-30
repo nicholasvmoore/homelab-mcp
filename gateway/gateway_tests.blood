@@ -2479,3 +2479,130 @@ for raw in sys.stdin:
         }
     }
 }
+
+test "gateway: config import evicts persistent upstreams without latching shutdown and revoked gen suppresses calls" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        let tmp_dir = make_test_tmp_dir("homelab-gw-import-evict")?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+        let script_path = "$tmp_dir/supervised_mock.py"
+        write_supervised_mock_upstream(script_path)?
+        let pidfile = "$tmp_dir/pids.txt"
+        let ca_cert_path = "$tmp_dir/ca.crt"
+        let ca_key_path = "$tmp_dir/ca.key"
+        let ca_info = homelab_obs_pki.init_local_ca("Test Import Evict CA", ca_cert_path, ca_key_path, 365)?
+        register_trusted_ca("local-ca", ca_info, true)?
+        seed_admin_user("importadmin", "ImportPass#2026")?
+        let rfc9440 = seed_gateway_mtls_client(
+            tmp_dir,
+            ca_cert_path,
+            ca_key_path,
+            "import-client",
+            "spiffe://homelab.example.internal/agent/import",
+            "import-role",
+            false,
+            ["tool:pers-up:*"],
+        )?
+        let up_args: Vec<str> = [script_path.clone(), pidfile.clone()]
+        let up_rec = homelab_obs_store.UpstreamRecord {
+            id: "pers-up",
+            description: "Persistent upstream",
+            transport: "stdio",
+            command_or_url: "/usr/bin/python3",
+            args_json: std.json.encode(up_args.clone()),
+            timeout_s: 5,
+            idle_timeout_s: 60,
+            max_output_bytes: 65_536,
+            enabled: true,
+            updated_at: "2026-01-01T00:00:00Z",
+        }
+        homelab_obs_store.upsert_upstream(up_rec.clone())?
+        homelab_obs_store.upsert_tool(homelab_obs_store.ToolRecord {
+            upstream_id: "pers-up",
+            tool_name: "echo",
+            allowlisted: true,
+            access_class: "mutating",
+            description: "Echo",
+            input_schema_json: "{}",
+            schema_hash: "h1",
+            last_refreshed_at: .None,
+        })?
+
+        let state = GatewayState.new(test_gateway_config(.Some(ca_cert_path), .Some(ca_key_path)), TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+
+        provide { GatewayApp(state), http.Call.Loopback } {
+            let call_body = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"pers-up__echo","arguments":{}}}"#
+            let r1 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", rfc9440.clone())?
+                    .with_json_body(call_body.clone()),
+            )?
+            assert r1.status == 200u16
+            let pids1 = read_pidfile_lines(pidfile)
+            assert pids1.len() == 1
+            let pid1 = pids1[0].clone()
+            assert pid_alive(pid1)
+
+            // Admin config import evicts existing persistent child WITHOUT latching shutting_down.
+            let login_resp = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_json_body(r#"{"username":"importadmin","password":"ImportPass#2026"}"#),
+            )?
+            assert login_resp.status == 200u16
+            let cookie_val = "${SESSION_COOKIE_NAME}=${extract_cookie_token(login_resp.header("Set-Cookie") ?? "")}"
+            let csrf = login_resp.json<LoginResponse>()?.csrf_token
+
+            let import_cfg = homelab_obs_core.ObsConfig {
+                upstreams: [
+                    homelab_obs_core.UpstreamConfig {
+                        name: "pers-up",
+                        description: "Persistent upstream",
+                        command: "/usr/bin/python3",
+                        args: up_args,
+                        allowed_tools: ["echo"],
+                        timeout_s: 5,
+                    },
+                ],
+            }
+            let imp_resp = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/config/import")
+                    .with_header("Cookie", cookie_val)?
+                    .with_header("X-CSRF-Token", csrf)?
+                    .with_json_body(std.json.encode(import_cfg)),
+            )?
+            assert imp_resp.status == 200u16
+            assert !pid_alive(pid1)
+
+            // Subsequent persistent MCP call succeeds on a fresh child PID.
+            let r2 = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/mcp")
+                    .with_header("X-Proxy-Secret", TEST_PROXY_SECRET)?
+                    .with_header("Client-Cert", rfc9440)?
+                    .with_json_body(call_body),
+            )?
+            assert r2.status == 200u16
+            let r2_txt = r2.text()?
+            assert !r2_txt.contains("shutting down")
+            let pids2 = read_pidfile_lines(pidfile)
+            assert pids2.len() == 2
+            let pid2 = pids2[1].clone()
+            assert pid2 != pid1
+            assert pid_alive(pid2)
+
+            // Stale generation snapshot must fail closed after eviction.
+            let (_sd, stale_g, stale_u) = snapshot_upstream_gen(state, "pers-up")
+            state.evict_upstream("pers-up")
+            assert !pid_alive(pid2)
+            match supervised_upstream_call_with_gen(state, up_rec, "echo", "{}", stale_g, stale_u) {
+                .Err(_) => ()
+                .Ok(_) => assert false
+            }
+        }
+    }
+}

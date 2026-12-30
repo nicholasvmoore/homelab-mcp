@@ -264,9 +264,16 @@ pub struct SupervisedUpstreamChild {
     pub idle_timeout_ns: i64,
 }
 
+pub struct ActiveUpstreamPid {
+    pub upstream_id: str,
+    pub pid: u32,
+}
+
 pub struct UpstreamSupervisor {
     pub children: std.Vec<SupervisedUpstreamChild>,
     pub generations: Map<str, u64>,
+    pub global_gen: u64,
+    pub active_pids: Vec<ActiveUpstreamPid>,
     pub shutting_down: bool,
 }
 
@@ -274,8 +281,57 @@ pub fn UpstreamSupervisor.new() -> UpstreamSupervisor {
     UpstreamSupervisor {
         children: std.Vec.new_linear<SupervisedUpstreamChild>(),
         generations: Map.new<str, u64>(),
+        global_gen: 0u64,
+        active_pids: [],
         shutting_down: false,
     }
+}
+
+priv fn kill_process_group_best_effort(pid: u32) needs { std.sys.Process } {
+    if pid == 0u32 {
+        return
+    }
+    let pgid_arg = "-$pid"
+    let cmd = std.sys.command("/bin/kill")
+    cmd.args.push("-KILL")
+    cmd.args.push("--")
+    cmd.args.push(pgid_arg)
+    cmd.timeout_ns = 2_000_000_000
+    let _ = try std.sys.Process.run_status(cmd)
+    let _ = try std.sys.Process.kill(pid.to_u64(), 9i32)
+}
+
+priv fn take_active_pids_for(mut sup: UpstreamSupervisor, upstream_id: Option<str>) -> Vec<u32> {
+    let killed: Vec<u32> = []
+    let kept: Vec<ActiveUpstreamPid> = []
+    for i in 0..sup.active_pids.len() {
+        let entry = sup.active_pids[i]
+        let matches = match upstream_id {
+            .Some(ref_id) => entry.upstream_id == ref_id
+            .None => true
+        }
+        if matches {
+            killed.push(entry.pid)
+        } else {
+            kept.push(entry.clone())
+        }
+    }
+    sup.active_pids = move kept
+    move killed
+}
+
+priv fn remove_active_pid(mut sup: UpstreamSupervisor, upstream_id: str, pid: u32) {
+    let kept: Vec<ActiveUpstreamPid> = []
+    let removed = false
+    for i in 0..sup.active_pids.len() {
+        let entry = sup.active_pids[i]
+        if !removed && entry.upstream_id == upstream_id && entry.pid == pid {
+            removed = true
+        } else {
+            kept.push(entry.clone())
+        }
+    }
+    sup.active_pids = move kept
 }
 
 priv fn has_supervised_child(sup: UpstreamSupervisor, upstream_id: str) -> bool {
@@ -342,17 +398,18 @@ pub fn UpstreamSupervisor.reap_expired(mut sup: UpstreamSupervisor, now_ns: i64)
     }
 }
 
-pub fn UpstreamSupervisor.evict(mut sup: UpstreamSupervisor, upstream_id: str) needs { std.sys.Process } {
+pub fn UpstreamSupervisor.evict(mut sup: UpstreamSupervisor, upstream_id: str) -> Vec<u32> needs { std.sys.Process } {
     let prev_gen = sup.generations.get(upstream_id.clone()) ?? 0u64
     let _ = sup.generations.insert(upstream_id.clone(), prev_gen + 1u64)
-    match remove_supervised_child(mut sup, upstream_id) {
+    match remove_supervised_child(mut sup, upstream_id.clone()) {
         .Some(slot) => abort_supervised_slot(move slot),
         .None => ()
     }
+    take_active_pids_for(mut sup, .Some(upstream_id.clone()))
 }
 
-pub fn UpstreamSupervisor.abort_all(mut sup: UpstreamSupervisor) needs { std.sys.Process } {
-    sup.shutting_down = true
+pub fn UpstreamSupervisor.evict_all(mut sup: UpstreamSupervisor) -> Vec<u32> needs { std.sys.Process } {
+    sup.global_gen += 1u64
     while sup.children.len_linear() > 0 {
         let slot = match try sup.children.remove(0u64) {
             .Ok(s) => move s
@@ -360,27 +417,51 @@ pub fn UpstreamSupervisor.abort_all(mut sup: UpstreamSupervisor) needs { std.sys
         }
         abort_supervised_slot(move slot)
     }
+    take_active_pids_for(mut sup, .None)
+}
+
+pub fn UpstreamSupervisor.abort_all(mut sup: UpstreamSupervisor) -> Vec<u32> needs { std.sys.Process } {
+    sup.shutting_down = true
+    sup.evict_all()
 }
 
 pub fn UpstreamSupervisor.abort_and_release(move sup: UpstreamSupervisor) needs { std.sys.Process } {
-    let UpstreamSupervisor { children, generations: _, shutting_down: _ } = move sup
+    let UpstreamSupervisor { children, generations: _, global_gen: _, active_pids, shutting_down: _ } = move sup
     std.Vec.drain_with(move children, |move slot: SupervisedUpstreamChild| -> () {
         abort_supervised_slot(move slot)
     })
+    for i in 0..active_pids.len() {
+        kill_process_group_best_effort(active_pids[i].pid)
+    }
 }
 
 pub fn GatewayState.evict_upstream(state: GatewayState, upstream_id: str) needs { std.sys.Clock, std.sys.Process } {
-    std.sync.Shared.with_mutex(state.upstream_supervisor, |mut sup: UpstreamSupervisor| -> () {
+    let pids = std.sync.Shared.with_mutex(state.upstream_supervisor, |mut sup: UpstreamSupervisor| -> Vec<u32> {
         let now_i = std.sys.Clock.now().to_i64()
         sup.reap_expired(now_i)
         sup.evict(upstream_id.clone())
     })
+    for i in 0..pids.len() {
+        kill_process_group_best_effort(pids[i])
+    }
+}
+
+pub fn GatewayState.evict_all_upstreams(state: GatewayState) needs { std.sys.Process } {
+    let pids = std.sync.Shared.with_mutex(state.upstream_supervisor, |mut sup: UpstreamSupervisor| -> Vec<u32> {
+        sup.evict_all()
+    })
+    for i in 0..pids.len() {
+        kill_process_group_best_effort(pids[i])
+    }
 }
 
 pub fn GatewayState.shutdown_upstreams(state: GatewayState) needs { std.sys.Process } {
-    std.sync.Shared.with_mutex(state.upstream_supervisor, |mut sup: UpstreamSupervisor| -> () {
+    let pids = std.sync.Shared.with_mutex(state.upstream_supervisor, |mut sup: UpstreamSupervisor| -> Vec<u32> {
         sup.abort_all()
     })
+    for i in 0..pids.len() {
+        kill_process_group_best_effort(pids[i])
+    }
 }
 
 priv fn upstream_child_fingerprint(up: homelab_obs_store.UpstreamRecord) -> str {
@@ -670,11 +751,20 @@ pub fn run_ephemeral_upstream_call(
     }
 }
 
-pub fn supervised_upstream_call(
+priv fn snapshot_upstream_gen(state: GatewayState, upstream_id: str) -> (bool, u64, u64) {
+    std.sync.Shared.with_mutex(state.upstream_supervisor, |mut sup: UpstreamSupervisor| -> (bool, u64, u64) {
+        let g = sup.generations.get(upstream_id.clone()) ?? 0u64
+        (sup.shutting_down, sup.global_gen, g)
+    })
+}
+
+priv fn supervised_upstream_call_with_gen(
     state: GatewayState,
     up: homelab_obs_store.UpstreamRecord,
     tool_name: str,
     args_json: str,
+    start_global_gen: u64,
+    start_gen: u64,
 ) -> Result<str, homelab_obs_core.ProbeError> needs { std.sys.Clock, std.sys.Process } {
     if up.idle_timeout_s == 0 {
         return run_ephemeral_upstream_call(up, tool_name, args_json)
@@ -683,28 +773,27 @@ pub fn supervised_upstream_call(
     let timeout_ns = up.timeout_s * 1_000_000_000
 
     // Checkout phase: hold the global supervisor mutex only to reap expired idle
-    // entries, read the current eviction generation, and detach any reusable slot.
-    // All blocking spawn/initialize/I/O runs completely outside the mutex so slow
-    // upstreams never block unrelated upstreams, admin evictions, or shutdown.
-    let (shutting_down, gen, maybe_existing) = std.sync.Shared.with_mutex(
+    // entries, verify the captured eviction generation is still current, and detach
+    // any reusable slot. All blocking spawn/initialize/I/O runs outside the mutex.
+    let (revoked_early, maybe_existing) = std.sync.Shared.with_mutex(
         state.upstream_supervisor,
-        |mut sup: UpstreamSupervisor| -> (bool, u64, Option<SupervisedUpstreamChild>) {
+        |mut sup: UpstreamSupervisor| -> (bool, Option<SupervisedUpstreamChild>) {
             let now_i = std.sys.Clock.now().to_i64()
             sup.reap_expired(now_i)
-            if sup.shutting_down {
-                return (true, 0u64, .None)
-            }
             let cur_gen = sup.generations.get(up.id.clone()) ?? 0u64
+            if sup.shutting_down || sup.global_gen != start_global_gen || cur_gen != start_gen {
+                return (true, .None)
+            }
             let slot = remove_supervised_child(mut sup, up.id.clone())
-            (false, cur_gen, move slot)
+            (false, move slot)
         },
     )
-    if shutting_down {
+    if revoked_early {
         match move maybe_existing {
             .Some(discarded) => abort_supervised_slot(move discarded),
             .None => (),
         }
-        return .Err(homelab_obs_core.ProbeError { message: "gateway is shutting down" })
+        return .Err(homelab_obs_core.ProbeError { message: "upstream was evicted or gateway is shutting down" })
     }
 
     let slot_res: Result<SupervisedUpstreamChild, homelab_obs_core.ProbeError> = match move maybe_existing {
@@ -719,34 +808,84 @@ pub fn supervised_upstream_call(
         .None => spawn_supervised_slot(up.clone(), fingerprint.clone())
     }
 
-    match slot_res {
-        .Ok(slot) => match call_supervised_slot(move slot, tool_name.clone(), args_json.clone(), timeout_ns) {
-            .Ok(pair) => {
-                let (updated, resp) = pair
-                // Return phase: re-insert only if not shutting down, not evicted while
-                // in-flight, and no newer slot already occupies this upstream ID.
-                let leftover: Option<SupervisedUpstreamChild> = std.sync.Shared.with_mutex(
-                    state.upstream_supervisor,
-                    |mut sup: UpstreamSupervisor| -> Option<SupervisedUpstreamChild> {
-                        let cur_gen = sup.generations.get(up.id.clone()) ?? 0u64
-                        if !sup.shutting_down && cur_gen == gen && !has_supervised_child(sup, up.id.clone()) {
-                            sup.children.push_linear(move updated)
-                            .None
-                        } else {
-                            .Some(move updated)
-                        }
-                    },
-                )
-                match move leftover {
-                    .Some(discarded) => abort_supervised_slot(move discarded),
-                    .None => (),
-                }
+    let slot = match slot_res {
+        .Ok(s) => move s
+        .Err(e) => return .Err(move e)
+    }
+
+    // Track the live child PID while in flight so eviction/shutdown can terminate
+    // its process group immediately without waiting on blocking I/O.
+    let child_pid = slot.child.pid()
+    let revoked_before_call = std.sync.Shared.with_mutex(
+        state.upstream_supervisor,
+        |mut sup: UpstreamSupervisor| -> bool {
+            let cur_gen = sup.generations.get(up.id.clone()) ?? 0u64
+            if sup.shutting_down || sup.global_gen != start_global_gen || cur_gen != start_gen {
+                return true
+            }
+            sup.active_pids.push(ActiveUpstreamPid {
+                upstream_id: up.id.clone(),
+                pid: child_pid,
+            })
+            false
+        },
+    )
+    if revoked_before_call {
+        abort_supervised_slot(move slot)
+        return .Err(homelab_obs_core.ProbeError { message: "upstream was evicted or gateway is shutting down" })
+    }
+
+    match call_supervised_slot(move slot, tool_name.clone(), args_json.clone(), timeout_ns) {
+        .Ok(pair) => {
+            let (updated, resp) = pair
+            // Return phase: unregister active PID and check generation; if evicted or
+            // shutting down while in flight, abort the child AND suppress the stale result.
+            let (revoked_after, leftover): (bool, Option<SupervisedUpstreamChild>) = std.sync.Shared.with_mutex(
+                state.upstream_supervisor,
+                |mut sup: UpstreamSupervisor| -> (bool, Option<SupervisedUpstreamChild>) {
+                    remove_active_pid(mut sup, up.id.clone(), child_pid)
+                    let cur_gen = sup.generations.get(up.id.clone()) ?? 0u64
+                    if sup.shutting_down || sup.global_gen != start_global_gen || cur_gen != start_gen {
+                        return (true, .Some(move updated))
+                    }
+                    if !has_supervised_child(sup, up.id.clone()) {
+                        sup.children.push_linear(move updated)
+                        (false, .None)
+                    } else {
+                        (false, .Some(move updated))
+                    }
+                },
+            )
+            match move leftover {
+                .Some(discarded) => abort_supervised_slot(move discarded),
+                .None => (),
+            }
+            if revoked_after {
+                .Err(homelab_obs_core.ProbeError { message: "upstream was evicted or gateway is shutting down" })
+            } else {
                 .Ok(move resp)
             }
-            .Err(e) => .Err(move e)
-        },
-        .Err(e) => .Err(move e)
+        }
+        .Err(e) => {
+            std.sync.Shared.with_mutex(state.upstream_supervisor, |mut sup: UpstreamSupervisor| -> () {
+                remove_active_pid(mut sup, up.id.clone(), child_pid)
+            })
+            .Err(move e)
+        }
     }
+}
+
+pub fn supervised_upstream_call(
+    state: GatewayState,
+    up: homelab_obs_store.UpstreamRecord,
+    tool_name: str,
+    args_json: str,
+) -> Result<str, homelab_obs_core.ProbeError> needs { std.sys.Clock, std.sys.Process } {
+    let (shutting_down, global_gen, gen) = snapshot_upstream_gen(state, up.id.clone())
+    if shutting_down {
+        return .Err(homelab_obs_core.ProbeError { message: "upstream was evicted or gateway is shutting down" })
+    }
+    supervised_upstream_call_with_gen(state, up, tool_name, args_json, global_gen, gen)
 }
 
 priv fn dispatch_upstream_via_supervisor(
@@ -767,6 +906,12 @@ priv fn dispatch_upstream_via_supervisor(
         .Ok(a) => move a
         .Err(e) => return mcp.Tool.Result.error("invalid upstream arguments: $e")
     }
+    // Capture eviction generation BEFORE reading upstream config from SQLite so a
+    // concurrent delete/upsert/import cannot be raced by a stale record.
+    let (shutting_down, start_global_gen, start_gen) = snapshot_upstream_gen(state, up_name.clone())
+    if shutting_down {
+        return mcp.Tool.Result.error("upstream $up_name failed: gateway is shutting down")
+    }
     let up_rec = match try homelab_obs_store.get_upstream(up_name) {
         .Ok(.Some(r)) => move r
         .Ok(.None) => return mcp.Tool.Result.error("upstream $up_name failed: upstream not found")
@@ -776,7 +921,7 @@ priv fn dispatch_upstream_via_supervisor(
         return mcp.Tool.Result.error("upstream $up_name failed: upstream disabled or unsupported transport")
     }
     up_rec.timeout_s = u_cfg.timeout_s
-    let raw = match supervised_upstream_call(state, up_rec, sub_tool, valid_args) {
+    let raw = match supervised_upstream_call_with_gen(state, up_rec, sub_tool, valid_args, start_global_gen, start_gen) {
         .Ok(out) => move out
         .Err(homelab_obs_core.ProbeError { message }) => {
             return mcp.Tool.Result.error("upstream $up_name failed: $message")

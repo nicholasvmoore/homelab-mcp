@@ -2476,7 +2476,7 @@ pub fn api_config_import(
         .Err(.Config(e)) => return api_error(422u16, "invalid_config", "$e")
         .Err(_) => return api_error(500u16, "store_error", "failed to import config")
     }
-    state.shutdown_upstreams()
+    state.evict_all_upstreams()
     audit_admin_mutation(state, ctx, "admin:config:import", .Some("obs_config"), "ok")
     api_json_response(200u16, OkResponse { ok: true })
 }
