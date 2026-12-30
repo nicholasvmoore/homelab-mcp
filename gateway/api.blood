@@ -2901,10 +2901,13 @@ pub fn api_auth_ca_rotate(
             if !key_renamed || !cert_renamed {
                 let _ = try std.sys.Fs.remove(staged_cert_path)
                 let _ = try std.sys.Fs.remove(staged_key_path)
-                let _ = write_file_atomic_mode(ca_key_path.clone(), prev_key_bytes.clone(), 0o600u32)
-                let _ = write_file_atomic_mode(ca_cert_path.clone(), prev_cert_bytes.clone(), 0o644u32)
+                let key_restored = write_file_atomic_mode(ca_key_path.clone(), prev_key_bytes.clone(), 0o600u32)
+                let cert_restored = write_file_atomic_mode(ca_cert_path.clone(), prev_cert_bytes.clone(), 0o644u32)
                 let _ = try std.sys.Fs.remove(archived_cert_path)
                 let _ = try std.sys.Fs.remove(archived_key_path)
+                if !key_restored || !cert_restored {
+                    return .Err(api_error(500u16, "ca_rollback_failed", "failed to swap rotated CA files and rollback could not restore previous CA key/cert"))
+                }
                 return .Err(api_error(500u16, "ca_rotate_failed", "failed to atomically swap rotated CA files"))
             }
             let now_ts = now_rfc3339()
@@ -2922,10 +2925,13 @@ pub fn api_auth_ca_rotate(
             match try homelab_obs_store.upsert_ca(rec) {
                 .Ok(_) => .Ok(())
                 .Err(_) => {
-                    let _ = write_file_atomic_mode(ca_key_path.clone(), prev_key_bytes, 0o600u32)
-                    let _ = write_file_atomic_mode(ca_cert_path.clone(), prev_cert_bytes, 0o644u32)
+                    let key_restored = write_file_atomic_mode(ca_key_path.clone(), prev_key_bytes, 0o600u32)
+                    let cert_restored = write_file_atomic_mode(ca_cert_path.clone(), prev_cert_bytes, 0o644u32)
                     let _ = try std.sys.Fs.remove(archived_cert_path)
                     let _ = try std.sys.Fs.remove(archived_key_path)
+                    if !key_restored || !cert_restored {
+                        return .Err(api_error(500u16, "ca_rollback_failed", "failed to register rotated CA and rollback could not restore previous CA key/cert"))
+                    }
                     .Err(api_error(500u16, "store_error", "failed to register rotated CA"))
                 }
             }
@@ -2933,7 +2939,10 @@ pub fn api_auth_ca_rotate(
     )
     match rot_res {
         .Ok(_) => ()
-        .Err(resp) => return move resp
+        .Err(resp) => {
+            audit_admin_mutation(state, ctx, "admin:auth:ca:rotate", .None, "error")
+            return move resp
+        }
     }
     audit_admin_mutation(state, ctx, "admin:auth:ca:rotate", .Some(new_id), "ok")
     let cas = (try homelab_obs_store.list_cas()).ok() ?? []
@@ -3085,7 +3094,10 @@ pub fn api_auth_crl_get(
                 .None => (signing_id, base_cert, base_key)
             }
             // Strictly issuer-scoped X.509 CRL for target_ca_id.
-            let revoked_recs = (try homelab_obs_store.list_revoked_certs_for_ca(target_ca_id)).ok() ?? []
+            let revoked_recs = match try homelab_obs_store.list_revoked_certs_for_ca(target_ca_id) {
+                .Ok(v) => move v
+                .Err(_) => return .Err(api_error(500u16, "store_error", "failed to load revoked certificates"))
+            }
             let revoked: Vec<homelab_obs_pki.CrlRevokedEntry> = []
             for i in 0..revoked_recs.len() {
                 revoked.push(homelab_obs_pki.CrlRevokedEntry {
@@ -3093,7 +3105,10 @@ pub fn api_auth_crl_get(
                     revoked_at: revoked_recs[i].revoked_at.clone(),
                 })
             }
-            let (num, _ts) = (try homelab_obs_store.get_crl_state()).ok() ?? (1u64, "")
+            let (num, _ts) = match try homelab_obs_store.get_crl_state() {
+                .Ok(v) => v
+                .Err(_) => return .Err(api_error(500u16, "store_error", "failed to load CRL state"))
+            }
             match try homelab_obs_pki.generate_crl_pem(issuer_cert, issuer_key, revoked, num) {
                 .Ok(p) => .Ok(move p)
                 .Err(homelab_obs_pki.PkiError { message }) => .Err(api_error(500u16, "crl_failed", message))
@@ -3128,11 +3143,10 @@ pub fn api_auth_crl_rotate(
                 .Ok(v) => v
                 .Err(resp) => return .Err(move resp)
             }
-            let next_num = match try homelab_obs_store.increment_crl_number(ts.clone()) {
-                .Ok(n) => n
-                .Err(_) => return .Err(api_error(500u16, "store_error", "failed to persist CRL number"))
+            let revoked_recs = match try homelab_obs_store.list_revoked_certs_for_ca(signing_id) {
+                .Ok(v) => move v
+                .Err(_) => return .Err(api_error(500u16, "store_error", "failed to load revoked certificates"))
             }
-            let revoked_recs = (try homelab_obs_store.list_revoked_certs_for_ca(signing_id)).ok() ?? []
             let revoked: Vec<homelab_obs_pki.CrlRevokedEntry> = []
             for i in 0..revoked_recs.len() {
                 revoked.push(homelab_obs_pki.CrlRevokedEntry {
@@ -3140,15 +3154,28 @@ pub fn api_auth_crl_rotate(
                     revoked_at: revoked_recs[i].revoked_at.clone(),
                 })
             }
+            let (current_num, _current_ts) = match try homelab_obs_store.get_crl_state() {
+                .Ok(v) => v
+                .Err(_) => return .Err(api_error(500u16, "store_error", "failed to load CRL state"))
+            }
+            let next_num = current_num + 1u64
             match try homelab_obs_pki.generate_crl_pem(ca_cert, ca_key, revoked, next_num) {
-                .Ok(_) => .Ok(next_num)
+                .Ok(_) => {
+                    match try homelab_obs_store.persist_crl_state(next_num, ts.clone()) {
+                        .Ok(_) => .Ok(next_num)
+                        .Err(_) => .Err(api_error(500u16, "store_error", "failed to persist CRL number"))
+                    }
+                }
                 .Err(homelab_obs_pki.PkiError { message }) => .Err(api_error(500u16, "crl_failed", message))
             }
         },
     )
     let next_num = match rot_res {
         .Ok(n) => n
-        .Err(resp) => return move resp
+        .Err(resp) => {
+            audit_admin_mutation(state, ctx, "admin:auth:crl:rotate", .None, "error")
+            return move resp
+        }
     }
     std.sync.Shared.with_mutex(state.crl_number, |mut n: u64| -> () { n = next_num })
     std.sync.Shared.with_mutex(state.crl_updated_at, |mut s: str| -> () { s = ts.clone() })
