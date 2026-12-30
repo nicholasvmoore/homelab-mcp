@@ -40,6 +40,7 @@ pub struct GatewayState {
     pub admin_auth_fail_stderr_limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>
     pub crl_number: std.sync.Shared<std.sync.Mutex<u64>>
     pub crl_updated_at: std.sync.Shared<std.sync.Mutex<str>>
+    pub upstream_supervisor: std.sync.Shared<std.sync.Mutex<UpstreamSupervisor>>
 }
 
 priv fn has_ctrl(s: str) -> bool {
@@ -155,10 +156,11 @@ pub fn GatewayState.new(cfg: GatewayConfig, proxy_secret: str) -> GatewayState n
         admin_auth_fail_stderr_limiter: std.sync.Shared.new_mutex<ratelimit.Limiter>(move admin_auth_fail_stderr_lim),
         crl_number: std.sync.Shared.new_mutex<u64>(1u64),
         crl_updated_at: std.sync.Shared.new_mutex<str>("never"),
+        upstream_supervisor: std.sync.Shared.new_mutex<UpstreamSupervisor>(UpstreamSupervisor.new()),
     }
 }
 
-pub fn GatewayState.release(move s: GatewayState) {
+pub fn GatewayState.release(move s: GatewayState) needs { std.sys.Process } {
     let GatewayState {
         cfg: _,
         proxy_secret: _,
@@ -172,6 +174,7 @@ pub fn GatewayState.release(move s: GatewayState) {
         admin_auth_fail_stderr_limiter,
         crl_number,
         crl_updated_at,
+        upstream_supervisor,
     } = move s
     std.sync.Shared.release_mutex<Map<str, homelab_obs_pki.CertMetadata>>(move cert_cache)
     std.sync.Shared.release_mutex<Map<str, bool>>(move cert_trust_cache)
@@ -182,4 +185,7 @@ pub fn GatewayState.release(move s: GatewayState) {
     std.sync.Shared.release_mutex<ratelimit.Limiter>(move admin_auth_fail_stderr_limiter)
     std.sync.Shared.release_mutex<u64>(move crl_number)
     std.sync.Shared.release_mutex<str>(move crl_updated_at)
+    std.sync.Shared.release_mutex_with<UpstreamSupervisor>(move upstream_supervisor, |move sup: UpstreamSupervisor| -> () {
+        sup.abort_and_release()
+    })
 }

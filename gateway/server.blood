@@ -471,6 +471,7 @@ pub layer GatewayApp(state: GatewayState): http.App needs {
         // MCP Streamable HTTP & OAuth 2.1 Protected Resource Metadata placeholder
         b.add(.Post, "/mcp", 10)?
         b.add(.Get, "/mcp", 11)?
+        b.add(.Delete, "/mcp", 14)?
         b.add(.Get, "/.well-known/oauth-protected-resource", 12)?
         b.add(.Get, "/.well-known/oauth-protected-resource/mcp", 13)?
 
@@ -554,6 +555,7 @@ pub layer GatewayApp(state: GatewayState): http.App needs {
         match req.route_id {
             10 => handle_mcp_post(state, req)
             11 => handle_mcp_get()
+            14 => handle_mcp_delete()
             12 | 13 => handle_oauth_protected_resource()
 
             20 => api_health(state)
@@ -670,6 +672,28 @@ priv fn enforce_sqlite_db_mode_0600(db_path: str) -> () needs { std.sys.Fs, std.
     verify_sqlite_path_0600_or_absent(shm_path)?
 }
 
+/// Final graceful-shutdown sequence: abort all live supervised upstream child
+/// process trees first, then run a checked `TRUNCATE` WAL checkpoint.
+pub fn finalize_gateway_shutdown(state: GatewayState) -> Result<sql.sqlite.CheckpointStatus, GatewayError> needs {
+    sql.sqlite.Sqlite,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    state.shutdown_upstreams()
+    match try sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate) {
+        .Ok(st) => {
+            if st.busy != 0 || (st.log >= 0 && st.checkpointed != st.log) {
+                std.sys.Stdio.eprintln("homelab-obs-gateway: WAL checkpoint incomplete: busy=${st.busy} log=${st.log} checkpointed=${st.checkpointed}")
+            }
+            .Ok(st)
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("homelab-obs-gateway: WAL checkpoint failed: $e")
+            .Err(GatewayError { message: "WAL checkpoint failed: $e" })
+        }
+    }
+}
+
 /// Persistent plaintext HTTP/1.1 gateway server listening strictly on `127.0.0.1:<port>`
 /// behind an external TLS/mTLS-terminating Caddy reverse proxy.
 /// Performs clean SIGINT/SIGTERM drain and a final `TRUNCATE` WAL checkpoint on exit.
@@ -743,10 +767,18 @@ pub fn serve_gateway(cfg: GatewayConfig) -> u8 needs {
                     http.TickAction.Continue
                 })?
             }
-            // Final WAL TRUNCATE checkpoint on clean shutdown.
-            let _ = try sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)
+            // Final upstream termination + checked WAL TRUNCATE checkpoint on clean shutdown.
+            match finalize_gateway_shutdown(state) {
+                .Ok(st) => {
+                    if st.busy != 0 || (st.log >= 0 && st.checkpointed != st.log) {
+                        1u8
+                    } else {
+                        0u8
+                    }
+                }
+                .Err(_) => 1u8,
+            }
         }
-        0u8
     } catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("homelab-obs-gateway: io error: $kind")

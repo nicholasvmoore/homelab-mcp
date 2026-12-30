@@ -1445,3 +1445,50 @@ test "store: file-backed audit ring keeps .db/-wal/-shm bounded across wraps" {
         }
     }
 }
+
+test "store: delete_missing_upstream_tools prunes vanished tools and returns removed names" {
+    let migs = migrations()
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: move migs) } {
+        upsert_upstream(UpstreamRecord {
+            id: "up-prune",
+            description: "Prune upstream",
+            transport: "stdio",
+            command_or_url: "/usr/local/bin/example-mcp",
+            args_json: "[]",
+            timeout_s: 5,
+            idle_timeout_s: 0,
+            max_output_bytes: 65_536,
+            enabled: true,
+            updated_at: "2026-01-01T00:00:00Z",
+        })?
+        upsert_tool(ToolRecord {
+            upstream_id: "up-prune",
+            tool_name: "echo",
+            allowlisted: true,
+            access_class: "read_only",
+        })?
+        upsert_tool(ToolRecord {
+            upstream_id: "up-prune",
+            tool_name: "keep",
+            allowlisted: true,
+            access_class: "read_only",
+        })?
+        upsert_tool(ToolRecord {
+            upstream_id: "up-prune",
+            tool_name: "zeta",
+            allowlisted: false,
+            access_class: "read_only",
+        })?
+
+        let removed = delete_missing_upstream_tools("up-prune", ["keep"])?
+        assert removed == ["echo", "zeta"]
+        let left = list_upstream_tools("up-prune")?
+        assert left.len() == 1
+        assert left[0].tool_name == "keep"
+        assert left[0].allowlisted
+
+        let removed_all = delete_missing_upstream_tools("up-prune", [])?
+        assert removed_all == ["keep"]
+        assert list_upstream_tools("up-prune")?.len() == 0
+    }
+}
