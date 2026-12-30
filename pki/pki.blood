@@ -39,9 +39,15 @@ pub struct SignedCertResult {
     pub metadata: CertMetadata
 }
 
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CrlRevokedEntry {
+    pub serial_hex: str
+    pub revoked_at: Option<str> = .None
+}
+
 priv const OPENSSL_BIN: str = "/usr/bin/openssl"
 priv const CHMOD_BIN: str = "/usr/bin/chmod"
-priv const INSTALL_BIN: str = "/usr/bin/install"
 priv const OPENSSL_TIMEOUT_NS: u64 = 30_000_000_000
 priv const MAX_PEM_BYTES: u64 = 262_144
 priv const MAX_CRL_ENTRIES: u64 = 4096
@@ -631,6 +637,27 @@ priv fn write_file_bytes(path: str, data: Vec<u8>) -> () needs { std.sys.Fs } fa
     }
 }
 
+priv fn write_file_atomic_mode(path: str, data: Vec<u8>, mode: u32) -> () needs { std.sys.Fs } fails { PkiError } {
+    let staged = try {
+        std.sys.AtomicFile.create(path.clone(), mode)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail PkiError { message: "failed to stage $path: $kind" }
+    }
+    match try staged.write_all(data.view_of()) {
+        .Ok(_) => {
+            try {
+                std.sys.AtomicFile.commit_durable(move staged, .Stable)?
+            } catch {
+                std.sys.IoError { kind, .. } => fail PkiError { message: "failed to commit $path: $kind" }
+            }
+        }
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move staged)
+            fail PkiError { message: "failed to write $path: $e" }
+        }
+    }
+}
+
 priv fn read_file_text(path: str) -> str needs { std.sys.Fs } fails { PkiError } {
     try {
         std.sys.Fs.read_text(path)?
@@ -1024,10 +1051,8 @@ pub fn init_local_ca(
         ],
     )?
 
-    let _ = run_cmd(
-        INSTALL_BIN,
-        ["-m", "0600", "-T", "--", tmp_key, key_out_path.clone()],
-    )?
+    let key_bytes = read_file_bytes(tmp_key)?
+    write_file_atomic_mode(key_out_path, key_bytes, 0o600u32)?
     let key_st = try {
         std.sys.Fs.stat(key_out_path)?
     } catch {
@@ -1038,7 +1063,7 @@ pub fn init_local_ca(
     }
 
     let cert_bytes = read_file_bytes(tmp_cert)?
-    write_file_bytes(cert_out_path, cert_bytes)?
+    write_file_atomic_mode(cert_out_path, cert_bytes, 0o644u32)?
 
     inspect_ca_cert_file(cert_out_path)?
 }
@@ -1226,10 +1251,40 @@ pub fn issue_client_p12(
     (move p12_bytes, move signed.metadata)
 }
 
+priv fn format_crl_time_from_rfc3339(raw: str) -> str fails { PkiError } {
+    let trimmed = trim_ascii_whitespace(raw)
+    if trimmed.is_empty() {
+        fail PkiError { message: "revoked_at timestamp is empty" }
+    }
+    let ts = match try std.time.parse_rfc3339(trimmed) {
+        .Ok(t) => move t
+        .Err(_) => fail PkiError { message: "invalid revoked_at RFC 3339 timestamp" }
+    }
+    let dt = std.time.utc(ts)
+    let out = std.time.format_civil(dt, "%y%m%d%H%M%SZ")
+    if out.len() != 13 || !out.ends_with("Z") {
+        fail PkiError { message: "failed to format revoked_at as YYMMDDHHMMSSZ" }
+    }
+    move out
+}
+
+priv fn crl_revocation_time(revoked_at: Option<str>) -> str fails { PkiError } {
+    match revoked_at {
+        .Some(raw) => {
+            if trim_ascii_whitespace(raw).is_empty() {
+                "260101000000Z"
+            } else {
+                format_crl_time_from_rfc3339(raw)?
+            }
+        }
+        .None => "260101000000Z",
+    }
+}
+
 pub fn generate_crl_pem(
     ca_cert_path: str,
     ca_key_path: str,
-    revoked_serials_hex: Vec<str>,
+    revoked: Vec<CrlRevokedEntry>,
     crl_number: u64,
 ) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { PkiError } {
     validate_path(ca_cert_path, "CA certificate")?
@@ -1237,14 +1292,15 @@ pub fn generate_crl_pem(
     if crl_number < 1 {
         fail PkiError { message: "crl_number must be >= 1" }
     }
-    if revoked_serials_hex.len() > MAX_CRL_ENTRIES {
-        fail PkiError { message: "revoked_serials_hex exceeds maximum of ${MAX_CRL_ENTRIES} entries" }
+    if revoked.len() > MAX_CRL_ENTRIES {
+        fail PkiError { message: "revoked entries exceeds maximum of ${MAX_CRL_ENTRIES}" }
     }
 
     let index_buf = std.bytes.Bytes.new()
     let seen: Vec<str> = []
-    for i in 0..revoked_serials_hex.len() {
-        let serial = normalize_serial_hex(revoked_serials_hex[i], true)?
+    for i in 0..revoked.len() {
+        let serial = normalize_serial_hex(revoked[i].serial_hex.clone(), true)?
+        let rev_time = crl_revocation_time(revoked[i].revoked_at.clone())?
         let dup = false
         for j in 0..seen.len() {
             if seen[j] == serial {
@@ -1255,7 +1311,9 @@ pub fn generate_crl_pem(
         if dup {
             continue
         }
-        index_buf.push_str("R\t991231235959Z\t260101000000Z\t")
+        index_buf.push_str("R\t991231235959Z\t")
+        index_buf.push_str(rev_time)
+        index_buf.push_str("\t")
         index_buf.push_str(serial)
         index_buf.push_str("\tunknown\t/CN=revoked\n")
         seen.push(move serial)

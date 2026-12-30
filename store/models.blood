@@ -33,6 +33,8 @@ pub struct GatewaySettings {
     pub allow_command_mutations: bool = true
     pub audit_max_rows: u64 = 10_000
     pub audit_next_seq: u64 = 1
+    pub crl_number: u64 = 1
+    pub crl_updated_at: str = ""
 }
 
 @derive(Eq, Show, std.Json, sql.Row)
@@ -122,6 +124,14 @@ pub struct CertRecord {
     pub revoked_at: Option<str> = .None
     pub revoked_reason: Option<str> = .None
     pub created_at: str
+    pub issuer_ca_id: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json, sql.Row)
+@std.Json(deny_unknown_fields)
+pub struct RevokedCertRecord {
+    pub serial_hex: str
+    pub revoked_at: Option<str> = .None
 }
 
 @derive(Eq, Show, std.Json, sql.Row)

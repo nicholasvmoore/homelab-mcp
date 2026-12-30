@@ -194,7 +194,8 @@ pub fn init_schema() -> u64 needs { sql.Db, sql.sqlite.Sqlite } fails { StoreErr
 pub fn get_gateway_settings() -> GatewaySettings needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
     query_one_q<GatewaySettings>(sql"""
         SELECT id, server_name, max_output_bytes, tailscale_enabled,
-               allow_command_mutations, audit_max_rows, audit_next_seq
+               allow_command_mutations, audit_max_rows, audit_next_seq,
+               crl_number, crl_updated_at
         FROM gateway_settings
         WHERE id = 1
     """)?
@@ -213,10 +214,12 @@ pub fn upsert_gateway_settings(s: GatewaySettings) needs { sql.Db, sql.sqlite.Sq
             let _ = tx.exec(sql"""
                 INSERT INTO gateway_settings (
                     id, server_name, max_output_bytes, tailscale_enabled,
-                    allow_command_mutations, audit_max_rows, audit_next_seq
+                    allow_command_mutations, audit_max_rows, audit_next_seq,
+                    crl_number, crl_updated_at
                 ) VALUES (
                     ${s.id}, ${s.server_name}, ${s.max_output_bytes}, ${s.tailscale_enabled},
-                    ${s.allow_command_mutations}, ${s.audit_max_rows}, ${s.audit_next_seq}
+                    ${s.allow_command_mutations}, ${s.audit_max_rows}, ${s.audit_next_seq},
+                    ${s.crl_number}, ${s.crl_updated_at}
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     server_name = excluded.server_name,
@@ -232,6 +235,42 @@ pub fn upsert_gateway_settings(s: GatewaySettings) needs { sql.Db, sql.sqlite.Sq
                     DELETE FROM audit_events WHERE slot >= ${s.audit_max_rows}
                 """)?
             }
+        })?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+}
+
+// --- CRL State (SQLite-persisted monotonic crl_number) ---
+
+pub fn get_crl_state() -> (u64, str) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    let s = get_gateway_settings()?
+    (s.crl_number, move s.crl_updated_at)
+}
+
+pub fn persist_crl_state(crl_number: u64, updated_at: str) needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    if crl_number < 1 {
+        fail .InvalidInput
+    }
+    let _ = exec_q(sql"""
+        UPDATE gateway_settings
+        SET crl_number = $crl_number, crl_updated_at = $updated_at
+        WHERE id = 1
+    """)?
+}
+
+pub fn increment_crl_number(updated_at: str) -> u64 needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> u64 {
+            let _ = tx.exec(sql"""
+                UPDATE gateway_settings
+                SET crl_number = crl_number + 1, crl_updated_at = ${updated_at}
+                WHERE id = 1
+            """)?
+            let n: i64 = tx.scalar<i64>(sql"""
+                SELECT crl_number FROM gateway_settings WHERE id = 1
+            """)?
+            if n < 1 { 1u64 } else { n.to_u64() }
         })?
     } catch {
         e => fail map_sql_error(e)
@@ -400,7 +439,8 @@ pub fn export_obs_config() -> homelab_obs_core.ObsConfig needs { sql.Db, sql.sql
         sql.tx_with(sql.TxMode.ReadOnly, |mut tx: sql.Tx| -> homelab_obs_core.ObsConfig {
             let settings = tx.query_one<GatewaySettings>(sql"""
                 SELECT id, server_name, max_output_bytes, tailscale_enabled,
-                       allow_command_mutations, audit_max_rows, audit_next_seq
+                       allow_command_mutations, audit_max_rows, audit_next_seq,
+                       crl_number, crl_updated_at
                 FROM gateway_settings
                 WHERE id = 1
             """)?
@@ -1019,11 +1059,13 @@ pub fn insert_cert(c: CertRecord) needs { sql.Db, sql.sqlite.Sqlite } fails { St
     let _ = exec_q(sql"""
         INSERT INTO principal_credentials (
             cert_id, principal_id, serial_hex, sha256_hex, subject_dn, san_uri,
-            not_before, not_after, status, revoked_at, revoked_reason, created_at
+            not_before, not_after, status, revoked_at, revoked_reason, created_at,
+            issuer_ca_id
         ) VALUES (
             ${c.cert_id}, ${c.principal_id}, ${c.serial_hex}, ${c.sha256_hex},
             ${c.subject_dn}, ${c.san_uri}, ${c.not_before}, ${c.not_after},
-            ${c.status}, ${c.revoked_at}, ${c.revoked_reason}, ${c.created_at}
+            ${c.status}, ${c.revoked_at}, ${c.revoked_reason}, ${c.created_at},
+            ${c.issuer_ca_id}
         )
     """)?
 }
@@ -1031,7 +1073,8 @@ pub fn insert_cert(c: CertRecord) needs { sql.Db, sql.sqlite.Sqlite } fails { St
 pub fn get_cert_by_sha256(sha256_hex: str) -> Option<CertRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
     query_opt_q<CertRecord>(sql"""
         SELECT cert_id, principal_id, serial_hex, sha256_hex, subject_dn, san_uri,
-               not_before, not_after, status, revoked_at, revoked_reason, created_at
+               not_before, not_after, status, revoked_at, revoked_reason, created_at,
+               issuer_ca_id
         FROM principal_credentials
         WHERE sha256_hex = $sha256_hex
     """)?
@@ -1040,7 +1083,8 @@ pub fn get_cert_by_sha256(sha256_hex: str) -> Option<CertRecord> needs { sql.Db,
 pub fn get_cert_by_id(cert_id: str) -> Option<CertRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
     query_opt_q<CertRecord>(sql"""
         SELECT cert_id, principal_id, serial_hex, sha256_hex, subject_dn, san_uri,
-               not_before, not_after, status, revoked_at, revoked_reason, created_at
+               not_before, not_after, status, revoked_at, revoked_reason, created_at,
+               issuer_ca_id
         FROM principal_credentials
         WHERE cert_id = $cert_id
     """)?
@@ -1049,7 +1093,8 @@ pub fn get_cert_by_id(cert_id: str) -> Option<CertRecord> needs { sql.Db, sql.sq
 pub fn list_certs() -> Vec<CertRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
     query_all_q<CertRecord>(sql"""
         SELECT cert_id, principal_id, serial_hex, sha256_hex, subject_dn, san_uri,
-               not_before, not_after, status, revoked_at, revoked_reason, created_at
+               not_before, not_after, status, revoked_at, revoked_reason, created_at,
+               issuer_ca_id
         FROM principal_credentials
         ORDER BY cert_id ASC
     """)?
@@ -1058,7 +1103,8 @@ pub fn list_certs() -> Vec<CertRecord> needs { sql.Db, sql.sqlite.Sqlite } fails
 pub fn list_certs_for_principal(principal_id: str) -> Vec<CertRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
     query_all_q<CertRecord>(sql"""
         SELECT cert_id, principal_id, serial_hex, sha256_hex, subject_dn, san_uri,
-               not_before, not_after, status, revoked_at, revoked_reason, created_at
+               not_before, not_after, status, revoked_at, revoked_reason, created_at,
+               issuer_ca_id
         FROM principal_credentials
         WHERE principal_id = $principal_id
         ORDER BY cert_id ASC
@@ -1083,6 +1129,27 @@ pub fn list_revoked_serials() -> Vec<str> needs { sql.Db, sql.sqlite.Sqlite } fa
     let out: Vec<str> = []
     for r in rows { out.push(r.val.clone()) }
     out
+}
+
+/// Revoked certificates with their real revoked_at timestamps, scoped to the signing CA.
+/// Legacy rows with a NULL issuer_ca_id are included for backward compatibility.
+pub fn list_revoked_certs_for_ca(ca_id: str) -> Vec<RevokedCertRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    query_all_q<RevokedCertRecord>(sql"""
+        SELECT serial_hex, revoked_at
+        FROM principal_credentials
+        WHERE status = 'revoked'
+          AND (issuer_ca_id = $ca_id OR issuer_ca_id IS NULL)
+        ORDER BY serial_hex ASC
+    """)?
+}
+
+pub fn list_revoked_certs() -> Vec<RevokedCertRecord> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
+    query_all_q<RevokedCertRecord>(sql"""
+        SELECT serial_hex, revoked_at
+        FROM principal_credentials
+        WHERE status = 'revoked'
+        ORDER BY serial_hex ASC
+    """)?
 }
 
 // --- Roles & Policies ---

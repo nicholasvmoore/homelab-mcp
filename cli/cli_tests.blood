@@ -83,7 +83,7 @@ test "cli: help texts and version JSON schema" {
     let decoded = std.json.decode<VersionOutput>(encoded)?
     assert decoded == ver
     assert decoded.name == "homelab-mcp"
-    assert decoded.version == "0.0.1a"
+    assert decoded.version == "0.0.2a"
 }
 
 test "cli: read_secret_file_0600 enforces 0600 regular file and rejects loose perms, dirs, and symlinks" {

@@ -17,7 +17,7 @@ pub struct GatewayConfig {
     pub allowed_hosts: Vec<str> = ["127.0.0.1", "localhost"]
     pub admin_ui_enabled: bool = true
     pub max_body_bytes: u64 = 262_144
-    pub version: str = "0.0.1a"
+    pub version: str = "0.0.2a"
     /// Optional config lock: `.Some(false)` forces command-mutating operations
     /// OFF regardless of the SQLite `gateway_settings.allow_command_mutations` value.
     pub allow_command_mutations: Option<bool> = .None
@@ -25,6 +25,8 @@ pub struct GatewayConfig {
 
 pub const CERT_CACHE_MAX_ENTRIES: u64 = 512
 pub const ADMIN_SESSION_TTL_S: i64 = 28_800
+pub const ADMIN_SESSION_IDLE_TTL_S: i64 = 1_800
+pub const KDF_MAX_IN_FLIGHT: u64 = 4
 pub const SESSION_COOKIE_NAME: str = "homelab_mcp_session"
 
 pub struct GatewayState {
@@ -34,6 +36,9 @@ pub struct GatewayState {
     pub cert_cache: std.sync.Shared<std.sync.Mutex<Map<str, homelab_obs_pki.CertMetadata>>>
     pub cert_trust_cache: std.sync.Shared<std.sync.Mutex<Map<str, bool>>>
     pub login_limiter: std.sync.Shared<std.sync.Mutex<ratelimit.KeyedLimiter<str>>>
+    pub kdf_in_flight: std.sync.Shared<std.sync.Mutex<u64>>
+    pub session_last_active: std.sync.Shared<std.sync.Mutex<Map<str, i64>>>
+    pub schema_drift_warnings: std.sync.Shared<std.sync.Mutex<Map<str, str>>>
     pub mcp_auth_fail_audit_limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>
     pub mcp_auth_fail_stderr_limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>
     pub admin_auth_fail_audit_limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>
@@ -150,6 +155,9 @@ pub fn GatewayState.new(cfg: GatewayConfig, proxy_secret: str) -> GatewayState n
         cert_cache: std.sync.Shared.new_mutex<Map<str, homelab_obs_pki.CertMetadata>>(Map.new<str, homelab_obs_pki.CertMetadata>()),
         cert_trust_cache: std.sync.Shared.new_mutex<Map<str, bool>>(Map.new<str, bool>()),
         login_limiter: std.sync.Shared.new_mutex<ratelimit.KeyedLimiter<str>>(move login_lim),
+        kdf_in_flight: std.sync.Shared.new_mutex<u64>(0u64),
+        session_last_active: std.sync.Shared.new_mutex<Map<str, i64>>(Map.new<str, i64>()),
+        schema_drift_warnings: std.sync.Shared.new_mutex<Map<str, str>>(Map.new<str, str>()),
         mcp_auth_fail_audit_limiter: std.sync.Shared.new_mutex<ratelimit.Limiter>(move mcp_auth_fail_lim),
         mcp_auth_fail_stderr_limiter: std.sync.Shared.new_mutex<ratelimit.Limiter>(move mcp_auth_fail_stderr_lim),
         admin_auth_fail_audit_limiter: std.sync.Shared.new_mutex<ratelimit.Limiter>(move admin_auth_fail_lim),
@@ -168,6 +176,9 @@ pub fn GatewayState.release(move s: GatewayState) needs { std.sys.Process } {
         cert_cache,
         cert_trust_cache,
         login_limiter,
+        kdf_in_flight,
+        session_last_active,
+        schema_drift_warnings,
         mcp_auth_fail_audit_limiter,
         mcp_auth_fail_stderr_limiter,
         admin_auth_fail_audit_limiter,
@@ -179,6 +190,9 @@ pub fn GatewayState.release(move s: GatewayState) needs { std.sys.Process } {
     std.sync.Shared.release_mutex<Map<str, homelab_obs_pki.CertMetadata>>(move cert_cache)
     std.sync.Shared.release_mutex<Map<str, bool>>(move cert_trust_cache)
     std.sync.Shared.release_mutex<ratelimit.KeyedLimiter<str>>(move login_limiter)
+    std.sync.Shared.release_mutex<u64>(move kdf_in_flight)
+    std.sync.Shared.release_mutex<Map<str, i64>>(move session_last_active)
+    std.sync.Shared.release_mutex<Map<str, str>>(move schema_drift_warnings)
     std.sync.Shared.release_mutex<ratelimit.Limiter>(move mcp_auth_fail_audit_limiter)
     std.sync.Shared.release_mutex<ratelimit.Limiter>(move mcp_auth_fail_stderr_limiter)
     std.sync.Shared.release_mutex<ratelimit.Limiter>(move admin_auth_fail_audit_limiter)

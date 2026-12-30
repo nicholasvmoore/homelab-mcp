@@ -327,8 +327,125 @@ pub fn validate_host_header(req: http.Request, allowed_hosts: Vec<str>) -> bool 
     false
 }
 
+priv fn lower_ascii_str(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        out.push_byte(ascii_lower(raw.byte(i)))
+    }
+    out.to_str() ?? ""
+}
+
+/// Parse an `Origin` value into normalized `(scheme, host, effective_port)`.
+/// Only http/https origins with a valid host and optional explicit port are accepted.
+priv fn parse_origin_parts(origin: str) -> Option<(str, str, u16)> {
+    let trimmed = origin.trim()
+    let sep = match try trimmed.find("://") {
+        .Ok(idx) => idx
+        .Err(_) => return .None
+    }
+    if sep == 0 || sep > 8 {
+        return .None
+    }
+    let scheme = lower_ascii_str(trimmed[0..sep].clone())
+    let default_port: u16 = if scheme == "https" {
+        443u16
+    } else if scheme == "http" {
+        80u16
+    } else {
+        return .None
+    }
+    let rest = trimmed[(sep + 3)..trimmed.len()]
+    if rest.is_empty() || rest.contains("/") || rest.contains("@") || rest.contains("?") || rest.contains("#") {
+        return .None
+    }
+    let host_raw = ""
+    let port_raw: Option<str> = .None
+    if rest.starts_with("[") {
+        let close = match try rest.find("]") {
+            .Ok(idx) => idx
+            .Err(_) => return .None
+        }
+        host_raw = rest[0..(close + 1)].clone()
+        let tail = rest[(close + 1)..rest.len()]
+        if tail.is_empty() {
+            port_raw = .None
+        } else if tail.starts_with(":") {
+            port_raw = .Some(tail[1..tail.len()].clone())
+        } else {
+            return .None
+        }
+    } else {
+        let first_colon = match try rest.find(":") {
+            .Ok(idx) => idx
+            .Err(_) => {
+                host_raw = rest.clone()
+                port_raw = .None
+                return finalize_origin_parts(scheme.clone(), host_raw.clone(), port_raw, default_port)
+            }
+        }
+        host_raw = rest[0..first_colon].clone()
+        let tail = rest[(first_colon + 1)..rest.len()]
+        if tail.contains(":") {
+            return .None
+        }
+        port_raw = .Some(tail.clone())
+    }
+    finalize_origin_parts(scheme, host_raw, port_raw, default_port)
+}
+
+priv fn finalize_origin_parts(
+    scheme: str,
+    host_raw: str,
+    port_raw: Option<str>,
+    default_port: u16,
+) -> Option<(str, str, u16)> {
+    if host_raw.is_empty() || host_raw.len() > 256 {
+        return .None
+    }
+    let host = lower_ascii_str(host_raw)
+    let port = match port_raw {
+        .None => default_port
+        .Some(ps) => {
+            if ps.is_empty() {
+                return .None
+            }
+            let parsed_opt: Option<u64> = try {
+                .Some(std.num.parse_u64(ps)?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            let .Some(parsed) = parsed_opt else {
+                return .None
+            }
+            if parsed < 1 || parsed > 65_535 {
+                return .None
+            }
+            parsed.to_u16()
+        }
+    }
+    .Some((scheme.clone(), host, port))
+}
+
+priv fn origin_in_allowlist(origin: str, allowed_origins: Vec<str>) -> bool {
+    let .Some((oscheme, ohost, oport)) = parse_origin_parts(origin) else {
+        return false
+    }
+    for i in 0..allowed_origins.len() {
+        match parse_origin_parts(allowed_origins[i]) {
+            .Some((ascheme, ahost, aport)) => {
+                if ascheme == oscheme && ahost == ohost && aport == oport {
+                    return true
+                }
+            }
+            .None => ()
+        }
+    }
+    false
+}
+
 /// Validate the `Origin` header for `/mcp`: absent is allowed (non-browser MCP clients),
-/// present must be a single header matching an exact entry in `allowed_origins`.
+/// present must match `allowed_origins` by exact scheme, host, and effective port.
 pub fn validate_mcp_origin(req: http.Request, allowed_origins: Vec<str>) -> bool {
     let origin_opt = match request_single_header(req, "Origin") {
         .Ok(o) => move o
@@ -337,42 +454,7 @@ pub fn validate_mcp_origin(req: http.Request, allowed_origins: Vec<str>) -> bool
     let .Some(origin) = origin_opt else {
         return true
     }
-    for i in 0..allowed_origins.len() {
-        if origin == allowed_origins[i] {
-            return true
-        }
-    }
-    false
-}
-
-priv fn origin_host_matches_allowed(origin: str, req_host: Option<str>, allowed_hosts: Vec<str>, allowed_origins: Vec<str>) -> bool {
-    for i in 0..allowed_origins.len() {
-        if origin == allowed_origins[i] {
-            return true
-        }
-    }
-    let rest = if origin.starts_with("https://") {
-        origin[8..origin.len()].clone()
-    } else if origin.starts_with("http://") {
-        origin[7..origin.len()].clone()
-    } else {
-        return false
-    }
-    if rest.is_empty() || rest.contains("/") || rest.contains("@") {
-        return false
-    }
-    if req_host is .Some(h) {
-        if eq_ascii_ci(rest, h) {
-            return true
-        }
-    }
-    let bare = strip_host_port(rest)
-    for i in 0..allowed_hosts.len() {
-        if eq_ascii_ci(bare, allowed_hosts[i]) {
-            return true
-        }
-    }
-    false
+    origin_in_allowlist(origin, allowed_origins)
 }
 
 /// Enforce same-origin checks on browser-facing mutating requests (login, logout, API writes).
@@ -391,8 +473,7 @@ pub fn validate_same_origin(req: http.Request, cfg: GatewayConfig) -> bool {
         .Err(_) => return false
     }
     if origin_opt is .Some(origin) {
-        let req_host = req.header("Host")
-        if !origin_host_matches_allowed(origin, req_host, cfg.allowed_hosts, cfg.allowed_origins) {
+        if !origin_in_allowlist(origin, cfg.allowed_origins) {
             return false
         }
     }
@@ -447,9 +528,34 @@ pub fn check_login_rate_limit(state: GatewayState, client_key: str) -> bool need
     })
 }
 
-pub fn client_rate_limit_key(req: http.Request, username: str) -> str {
+pub fn try_acquire_kdf_slot(state: GatewayState) -> bool {
+    std.sync.Shared.with_mutex(state.kdf_in_flight, |mut n: u64| -> bool {
+        if n >= KDF_MAX_IN_FLIGHT {
+            false
+        } else {
+            n += 1
+            true
+        }
+    })
+}
+
+pub fn release_kdf_slot(state: GatewayState) {
+    std.sync.Shared.with_mutex(state.kdf_in_flight, |mut n: u64| -> () {
+        if n > 0 {
+            n -= 1
+        }
+    })
+}
+
+pub fn clear_session_activity(state: GatewayState, token_hash: str) {
+    std.sync.Shared.with_mutex(state.session_last_active, |mut m: Map<str, i64>| -> () {
+        let _ = m.remove(token_hash.clone())
+    })
+}
+
+pub fn client_rate_limit_key(req: http.Request, _username: str) -> str {
     // Behind Caddy the real client IP is appended as the last XFF hop.
-    // Use the last entry (not the attacker-controlled first) for throttling.
+    // Key strictly by client IP (not username) so rotating usernames cannot bypass throttling.
     let ip = match req.header("X-Forwarded-For") {
         .Some(xff) => {
             let start = 0u64
@@ -464,9 +570,7 @@ pub fn client_rate_limit_key(req: http.Request, username: str) -> str {
         }
         .None => "127.0.0.1"
     }
-    let safe_ip = if ip.len() > 64 { ip[0..64].clone() } else { move ip }
-    let safe_user = if username.len() > 64 { username[0..64].clone() } else { username.clone() }
-    "${safe_ip}:${safe_user}"
+    if ip.len() > 64 { ip[0..64].clone() } else { move ip }
 }
 
 priv fn emit_audit_json_fallback(move ev: homelab_obs_store.AuditEventInput) needs { std.sys.Stdio } {
@@ -807,7 +911,7 @@ priv fn parse_openssl_utc_epoch(raw: str) -> Option<i64> {
     .Some(days * 86_400i64 + hour.to_i64() * 3600i64 + minute.to_i64() * 60i64 + second.to_i64())
 }
 
-priv fn parse_cert_timestamp(raw: str) -> Option<i64> {
+pub fn parse_cert_timestamp(raw: str) -> Option<i64> {
     match parse_openssl_utc_epoch(raw) {
         .Some(epoch) => .Some(epoch)
         .None => match try std.time.parse_rfc3339(raw) {
@@ -978,6 +1082,7 @@ pub fn authenticate_mcp_request(
 /// Strictly ignores `Client-Cert` (plane separation) and verifies session expiry,
 /// enabled principal, and at least one `admin:*` role.
 pub fn authenticate_admin_request(
+    state: GatewayState,
     req: http.Request,
 ) -> AdminSessionContext needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process } fails { AuthFailure } {
     let cookie_hdr = match req.header("Cookie") {
@@ -995,15 +1100,39 @@ pub fn authenticate_admin_request(
         .Ok(h) => move h
         .Err(_) => fail AuthFailure { status: 500, reason: "hash_error" }
     }
-    let session = match try homelab_obs_store.get_admin_session(token_hash) {
+    let session = match try homelab_obs_store.get_admin_session(token_hash.clone()) {
         .Ok(.Some(s)) => move s
         .Ok(.None) => fail AuthFailure { status: 401, reason: "invalid_session" }
         .Err(_) => fail AuthFailure { status: 500, reason: "store_error" }
     }
     let now_s = now_epoch_s()
     if session.expires_at_s <= now_s {
-        let _ = try homelab_obs_store.delete_admin_session(session.token_hash)
+        // GET/auth paths never write to SQLite; expired rows are pruned lazily on login.
         fail AuthFailure { status: 401, reason: "session_expired" }
+    }
+    // Enforce idle timeout entirely in memory (zero DB writes on GET).
+    let idle_expired = std.sync.Shared.with_mutex(state.session_last_active, |mut m: Map<str, i64>| -> bool {
+        match m.lookup(token_hash.clone()) {
+            .Some(last) => {
+                if now_s - last > ADMIN_SESSION_IDLE_TTL_S {
+                    let _ = m.remove(token_hash.clone())
+                    true
+                } else {
+                    m.insert(token_hash.clone(), now_s)
+                    false
+                }
+            }
+            .None => {
+                if m.len() >= 4096 {
+                    m.clear()
+                }
+                m.insert(token_hash.clone(), now_s)
+                false
+            }
+        }
+    })
+    if idle_expired {
+        fail AuthFailure { status: 401, reason: "session_idle_timeout" }
     }
     let .Some((principal, roles)) = load_principal_and_roles(session.principal_id) else {
         fail AuthFailure { status: 401, reason: "unknown_principal" }

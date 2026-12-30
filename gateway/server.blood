@@ -72,7 +72,7 @@ priv fn require_ui_session(
     if !validate_host_header(req, state.cfg.allowed_hosts) {
         return .Err(http.Response.text(403u16, "disallowed host"))
     }
-    match try authenticate_admin_request(req) {
+    match try authenticate_admin_request(state, req) {
         .Ok(ctx) => .Ok(move ctx)
         .Err(_) => .Err(redirect_response("/login", ""))
     }
@@ -87,9 +87,27 @@ priv fn ui_query_pairs(req: http.Request) -> Vec<(str, str)> {
     }
 }
 
-priv fn audit_record_to_ui_row(r: homelab_obs_store.AuditRecord) -> homelab_obs_ui.AuditRow {
+priv fn find_principal_display_name(
+    principals: Vec<homelab_obs_store.PrincipalRecord>,
+    principal_id: str,
+) -> Option<str> {
+    for i in 0..principals.len() {
+        if principals[i].id == principal_id {
+            return .Some(principals[i].display_name.clone())
+        }
+    }
+    .None
+}
+
+priv fn audit_record_to_ui_row(
+    r: homelab_obs_store.AuditRecord,
+    display_name: Option<str>,
+) -> homelab_obs_ui.AuditRow {
     let client_name = match r.principal_id {
-        .Some(p) => p.clone()
+        .Some(p) => match display_name {
+            .Some(dn) => dn.clone()
+            .None => p.clone()
+        }
         .None => "anonymous"
     }
     let client_id = match r.principal_id {
@@ -112,10 +130,58 @@ priv fn audit_record_to_ui_row(r: homelab_obs_store.AuditRecord) -> homelab_obs_
         tool_name: r.action.clone(),
         upstream: r.plane.clone(),
         decision: r.decision.clone(),
+        outcome: r.outcome.clone(),
         duration_ms: r.duration_ms,
         summary,
         redacted_payload,
     }
+}
+
+priv fn cert_expiring_within_30_days(not_after: str, now_s: i64) -> bool {
+    match parse_cert_timestamp(not_after) {
+        .Some(na) => na <= now_s + (30i64 * 86_400i64),
+        .None => false
+    }
+}
+
+priv fn days_until_timestamp(raw: str, now_s: i64) -> u64 {
+    match parse_cert_timestamp(raw) {
+        .Some(na) => if na <= now_s { 0u64 } else { ((na - now_s) / 86_400i64).to_u64() },
+        .None => 0u64
+    }
+}
+
+priv fn audit_timestamp_in_last_24h(ts: str, now_s: i64) -> bool {
+    match parse_cert_timestamp(ts) {
+        .Some(t) => t >= now_s - 86_400i64,
+        .None => false
+    }
+}
+
+priv fn gateway_endpoint_display(cfg: GatewayConfig) -> str {
+    if !cfg.allowed_origins.is_empty() {
+        let origin = cfg.allowed_origins[0].trim()
+        let base = if origin.ends_with("/") {
+            origin[0..(origin.len() - 1)].clone()
+        } else {
+            origin.clone()
+        }
+        return "${base}/mcp"
+    }
+    if !cfg.allowed_hosts.is_empty() {
+        return "${cfg.allowed_hosts[0]}:${cfg.port}/mcp"
+    }
+    "127.0.0.1:${cfg.port}/mcp"
+}
+
+priv fn builtin_module_tools() -> Vec<homelab_obs_ui.UpstreamToolRow> {
+    [
+        homelab_obs_ui.UpstreamToolRow { name: "dns_probe", description: "Authoritative DNS resolution lookup via dig", allowed: true },
+        homelab_obs_ui.UpstreamToolRow { name: "prom_query", description: "Instant PromQL query via SSH + curl", allowed: true },
+        homelab_obs_ui.UpstreamToolRow { name: "proxmox_inventory", description: "Read-only Proxmox resources, storage, and zpools", allowed: true },
+        homelab_obs_ui.UpstreamToolRow { name: "run_probe", description: "Allowlisted read-only SSH health probe", allowed: true },
+        homelab_obs_ui.UpstreamToolRow { name: "tailnet_status", description: "Local Tailscale status --json summary", allowed: true },
+    ]
 }
 
 priv fn ui_login_get(state: GatewayState, req: http.Request) -> http.Response {
@@ -178,7 +244,8 @@ priv fn ui_logout_post(
     if !verify_admin_csrf(req, state.cfg, ctx.session, form_csrf) {
         return http.Response.text(403u16, "CSRF verification failed")
     }
-    let _ = try homelab_obs_store.delete_admin_session(ctx.session.token_hash)
+    let _ = try homelab_obs_store.delete_admin_session(ctx.session.token_hash.clone())
+    clear_session_activity(state, ctx.session.token_hash.clone())
     let clear_cookie = format_clear_session_cookie(is_https_request(req))
     redirect_response("/login", "Set-Cookie: ${clear_cookie}\r\n")
 }
@@ -192,27 +259,61 @@ priv fn ui_overview(
         .Err(resp) => return move resp
     }
     let counts = (try homelab_obs_store.get_overview_counts()).ok() ?? homelab_obs_store.OverviewCounts {}
-    let recent_db = (try homelab_obs_store.list_audit_events(homelab_obs_store.AuditFilter { limit: 15 })).ok() ?? []
-    let recent_rows: Vec<homelab_obs_ui.AuditRow> = []
-    let denied_cnt: u64 = 0
-    for i in 0..recent_db.len() {
-        if recent_db[i].decision == "deny" {
-            denied_cnt += 1
-        }
-        recent_rows.push(audit_record_to_ui_row(recent_db[i].clone()))
-    }
     let now_s = now_epoch_s()
+    let all_certs = (try homelab_obs_store.list_certs()).ok() ?? []
+    let expiring_clients = 0u64
+    for i in 0..all_certs.len() {
+        if all_certs[i].status == "active" && cert_expiring_within_30_days(all_certs[i].not_after.clone(), now_s) {
+            expiring_clients += 1
+        }
+    }
+    let all_audit = (try homelab_obs_store.list_audit_events(homelab_obs_store.AuditFilter { limit: 1000 })).ok() ?? []
+    let requests_24h = 0u64
+    let denied_24h = 0u64
+    for i in 0..all_audit.len() {
+        if audit_timestamp_in_last_24h(all_audit[i].ts.clone(), now_s) {
+            requests_24h += 1
+            if all_audit[i].decision == "deny" || all_audit[i].outcome == "denied" {
+                denied_24h += 1
+            }
+        }
+    }
+    let principals = (try homelab_obs_store.list_principals()).ok() ?? []
+    let recent_rows: Vec<homelab_obs_ui.AuditRow> = []
+    for i in 0..all_audit.len() {
+        if i >= 15 {
+            break
+        }
+        let r = all_audit[i].clone()
+        let dn: Option<str> = match r.principal_id {
+            .Some(pid) => find_principal_display_name(principals.clone(), pid),
+            .None => .None
+        }
+        recent_rows.push(audit_record_to_ui_row(r, dn))
+    }
+    let active_cas = (try homelab_obs_store.get_active_cas()).ok() ?? []
+    let ca_na = ""
+    for i in 0..active_cas.len() {
+        if active_cas[i].is_signing {
+            ca_na = active_cas[i].not_after.clone()
+            break
+        }
+    }
+    if ca_na.is_empty() && !active_cas.is_empty() {
+        ca_na = active_cas[0].not_after.clone()
+    }
+    let ca_expiry_days = if ca_na.is_empty() { 0u64 } else { days_until_timestamp(ca_na, now_s) }
     let uptime_s: u64 = if now_s > state.started_at_s { (now_s - state.started_at_s).to_u64() } else { 0u64 }
     let data = homelab_obs_ui.OverviewData {
         active_clients: counts.active_certs,
-        expiring_clients: 0,
+        expiring_clients,
         healthy_upstreams: counts.enabled_upstreams,
         total_upstreams: counts.upstreams,
-        requests_24h: counts.audit_events,
-        denied_24h: denied_cnt,
-        ca_expiry_days: 365,
+        requests_24h,
+        denied_24h,
+        ca_expiry_days,
         gateway_uptime: format_uptime(uptime_s),
-        gateway_endpoint: "http://127.0.0.1:${state.cfg.port}/mcp",
+        gateway_endpoint: gateway_endpoint_display(state.cfg),
         recent_events: move recent_rows,
     }
     let pctx = build_page_context(state, ctx, .Overview)
@@ -230,6 +331,8 @@ priv fn ui_clients(
     let q = ui_query_pairs(req)
     let selected_id = http.Form.get_cloned(q.view_of(), "selected")
     let principals = (try homelab_obs_store.list_principals()).ok() ?? []
+    let now_s = now_epoch_s()
+    let local_mode = local_ca_mode_enabled(state)
     let rows: Vec<homelab_obs_ui.ClientRow> = []
     let selected_detail: Option<homelab_obs_ui.ClientDetail> = .None
 
@@ -239,15 +342,56 @@ priv fn ui_clients(
         let groups = (try homelab_obs_store.list_principal_group_ids(p.id)).ok() ?? []
         let certs = (try homelab_obs_store.list_certs_for_principal(p.id)).ok() ?? []
         let primary_role = if roles.is_empty() { "none" } else { roles[0].clone() }
-        let (status, fp_short, fp_full, serial, subj_dn, issued, expires) = if certs.is_empty() {
-            let st = if p.enabled { "active" } else { "revoked" }
-            (st, "no-cert", "", "", p.subject.clone(), p.created_at.clone(), "-")
-        } else {
-            let c = certs[0]
+        let cert_rows: Vec<homelab_obs_ui.ClientCertRow> = []
+        for k in 0..certs.len() {
+            let c = certs[k]
             let short = if c.sha256_hex.len() >= 12 { c.sha256_hex[0..12].clone() } else { c.sha256_hex.clone() }
-            let st = if !p.enabled { "revoked" } else { c.status.clone() }
-            (st, short, c.sha256_hex.clone(), c.serial_hex.clone(), c.subject_dn.clone(), c.not_before.clone(), c.not_after.clone())
+            let expiring = c.status == "active" && cert_expiring_within_30_days(c.not_after.clone(), now_s)
+            let cst = if !p.enabled {
+                "revoked"
+            } else if expiring {
+                "expiring"
+            } else {
+                c.status.clone()
+            }
+            cert_rows.push(homelab_obs_ui.ClientCertRow {
+                cert_id: c.cert_id.clone(),
+                status: cst,
+                serial_hex: c.serial_hex.clone(),
+                fingerprint_short: short,
+                issued_at: c.not_before.clone(),
+                expires_at: c.not_after.clone(),
+            })
         }
+        // Prefer an active certificate as the primary row summary.
+        let primary_cert: Option<homelab_obs_store.CertRecord> = .None
+        for k in 0..certs.len() {
+            if certs[k].status == "active" {
+                primary_cert = .Some(certs[k].clone())
+                break
+            }
+        }
+        if primary_cert is .None && !certs.is_empty() {
+            primary_cert = .Some(certs[0].clone())
+        }
+        let (status, fp_short, fp_full, serial, subj_dn, issued, expires) = match primary_cert {
+            .Some(c) => {
+                let short = if c.sha256_hex.len() >= 12 { c.sha256_hex[0..12].clone() } else { c.sha256_hex.clone() }
+                let st = if !p.enabled {
+                    "revoked"
+                } else if c.status == "active" && cert_expiring_within_30_days(c.not_after.clone(), now_s) {
+                    "expiring"
+                } else {
+                    c.status.clone()
+                }
+                (st, short, c.sha256_hex.clone(), c.serial_hex.clone(), c.subject_dn.clone(), c.not_before.clone(), c.not_after.clone())
+            }
+            .None => {
+                let st = if p.enabled { "active" } else { "revoked" }
+                (st, "no-cert", "", "", p.subject.clone(), p.created_at.clone(), "-")
+            }
+        }
+        let allowed_tools = allowed_tools_for_principal(p.id.clone())
         rows.push(homelab_obs_ui.ClientRow {
             id: p.id.clone(),
             name: p.display_name.clone(),
@@ -257,6 +401,7 @@ priv fn ui_clients(
             cert_expires_at: expires.clone(),
             last_seen: "-",
             tool_calls_24h: 0,
+            certs: cert_rows.clone(),
         })
         if selected_id is .Some(sid) {
             if sid == p.id {
@@ -273,8 +418,10 @@ priv fn ui_clients(
                     expires_at: expires,
                     last_seen: "-",
                     last_ip: "",
-                    allowed_tools: [],
+                    allowed_tools,
                     connect_snippet: "homelab-mcp-connect --url https://mcp.example.internal/mcp --cert ./client.crt --key ./client.key --ca ./ca.crt",
+                    certs: cert_rows,
+                    local_ca_mode: local_mode,
                 })
             }
         }
@@ -311,14 +458,31 @@ priv fn ui_upstreams(
                 allowed: db_tools[j].allowlisted,
             })
         }
+        let args: Vec<str> = match try std.json.decode<Vec<str>>(u.args_json.clone()) {
+            .Ok(v) => move v
+            .Err(_) => []
+        }
+        let drift_warning = std.sync.Shared.with_mutex(
+            state.schema_drift_warnings,
+            |mut m: Map<str, str>| -> str {
+                match m.lookup(u.id.clone()) {
+                    .Some(v) => v.clone()
+                    .None => ""
+                }
+            },
+        )
         up_rows.push(homelab_obs_ui.UpstreamRow {
             name: u.id.clone(),
             description: u.description.clone(),
             transport: u.transport.clone(),
             command: u.command_or_url.clone(),
             status: if u.enabled { "healthy" } else { "offline" },
+            args,
             timeout_s: u.timeout_s,
+            max_output_bytes: u.max_output_bytes,
+            idle_timeout_s: u.idle_timeout_s,
             last_inspected: last_insp,
+            schema_drift_warning: drift_warning,
             tools: move trows,
         })
     }
@@ -328,7 +492,7 @@ priv fn ui_upstreams(
         proxmox_count: counts.proxmox_nodes,
         probes_count: counts.named_probes,
         tailscale_enabled: settings.tailscale_enabled,
-        tools: [],
+        tools: builtin_module_tools(),
     }
     let pctx = build_page_context(state, ctx, .Upstreams)
     html_response(200u16, homelab_obs_ui.render_upstreams(pctx, up_rows, modules))
@@ -343,6 +507,8 @@ priv fn ui_iam(
         .Err(resp) => return move resp
     }
     let db_roles = (try homelab_obs_store.list_roles()).ok() ?? []
+    let db_groups = (try homelab_obs_store.list_groups()).ok() ?? []
+    let db_principals = (try homelab_obs_store.list_principals()).ok() ?? []
     let role_rows: Vec<homelab_obs_ui.IamRoleRow> = []
     for i in 0..db_roles.len() {
         let r = db_roles[i]
@@ -351,13 +517,60 @@ priv fn ui_iam(
         for j in 0..pols.len() {
             patterns.push("${pols[j].effect}:${pols[j].action}")
         }
+        let role_groups: Vec<str> = []
+        for j in 0..db_groups.len() {
+            let gr = (try homelab_obs_store.list_group_role_ids(db_groups[j].id.clone())).ok() ?? []
+            for k in 0..gr.len() {
+                if gr[k] == r.id {
+                    role_groups.push(db_groups[j].id.clone())
+                    break
+                }
+            }
+        }
+        let member_count = 0u64
+        for j in 0..db_principals.len() {
+            let eff = (try homelab_obs_store.list_effective_role_ids(db_principals[j].id.clone())).ok() ?? []
+            for k in 0..eff.len() {
+                if eff[k] == r.id {
+                    member_count += 1
+                    break
+                }
+            }
+        }
         role_rows.push(homelab_obs_ui.IamRoleRow {
             name: r.id.clone(),
             description: r.description.clone(),
-            member_count: 0,
-            groups: [],
+            member_count,
+            groups: role_groups,
             tool_patterns: move patterns,
             rate_limit_rpm: 60,
+        })
+    }
+    let group_rows: Vec<homelab_obs_ui.IamGroupRow> = []
+    for i in 0..db_groups.len() {
+        let g = db_groups[i]
+        let gr = (try homelab_obs_store.list_group_role_ids(g.id.clone())).ok() ?? []
+        let gm = (try homelab_obs_store.list_group_principal_ids(g.id.clone())).ok() ?? []
+        group_rows.push(homelab_obs_ui.IamGroupRow {
+            id: g.id.clone(),
+            display_name: g.display_name.clone(),
+            role_ids: gr,
+            member_count: gm.len(),
+        })
+    }
+    let principal_rows: Vec<homelab_obs_ui.IamPrincipalRow> = []
+    for i in 0..db_principals.len() {
+        let p = db_principals[i]
+        let eff = (try homelab_obs_store.list_effective_role_ids(p.id.clone())).ok() ?? []
+        let groups = (try homelab_obs_store.list_principal_group_ids(p.id.clone())).ok() ?? []
+        principal_rows.push(homelab_obs_ui.IamPrincipalRow {
+            id: p.id.clone(),
+            display_name: p.display_name.clone(),
+            kind: p.kind.clone(),
+            auth_method: p.auth_method.clone(),
+            enabled: p.enabled,
+            roles: eff,
+            groups,
         })
     }
     let raw_matrix = compute_iam_matrix()
@@ -374,7 +587,7 @@ priv fn ui_iam(
         })
     }
     let pctx = build_page_context(state, ctx, .Iam)
-    html_response(200u16, homelab_obs_ui.render_iam(pctx, role_rows, ui_matrix))
+    html_response(200u16, homelab_obs_ui.render_iam_with(pctx, role_rows, ui_matrix, group_rows, principal_rows))
 }
 
 priv fn ui_auth(
@@ -387,11 +600,22 @@ priv fn ui_auth(
     }
     let counts = (try homelab_obs_store.get_overview_counts()).ok() ?? homelab_obs_store.OverviewCounts {}
     let cas = (try homelab_obs_store.get_active_cas()).ok() ?? []
-    let crl_ts = std.sync.Shared.with_mutex(state.crl_updated_at, |mut s: str| -> str { s.clone() })
-    let auth_data = if !cas.is_empty() {
-        let ca = cas[0]
-        homelab_obs_ui.AuthProviderData {
-            active_mode: "mTLS (X.509 Client Certificates)",
+    let local_mode = local_ca_mode_enabled(state)
+    let (_crl_num, stored_ts) = (try homelab_obs_store.get_crl_state()).ok() ?? (1u64, "")
+    let crl_ts = if stored_ts.is_empty() { "never" } else { stored_ts }
+    let primary_ca: Option<homelab_obs_store.TrustedCaRecord> = .None
+    for i in 0..cas.len() {
+        if cas[i].is_signing {
+            primary_ca = .Some(cas[i].clone())
+            break
+        }
+    }
+    if primary_ca is .None && !cas.is_empty() {
+        primary_ca = .Some(cas[0].clone())
+    }
+    let auth_data = match primary_ca {
+        .Some(ca) => homelab_obs_ui.AuthProviderData {
+            active_mode: if local_mode { "mTLS (X.509 Client Certificates)" } else { "External CA (X.509 Client Certificates)" },
             ca_subject: ca.subject_dn.clone(),
             ca_fingerprint_sha256: ca.sha256_hex.clone(),
             ca_not_before: ca.not_before.clone(),
@@ -402,12 +626,13 @@ priv fn ui_auth(
             ca_pem_url: "/api/v1/auth/ca.pem",
             crl_pem_url: "/api/v1/auth/crl.pem",
             oidc_status: "Planned",
+            local_signing_enabled: local_mode,
         }
-    } else {
-        homelab_obs_ui.AuthProviderData {
+        .None => homelab_obs_ui.AuthProviderData {
             issued_certs_count: counts.active_certs + counts.revoked_certs,
             revoked_certs_count: counts.revoked_certs,
             crl_updated_at: crl_ts,
+            local_signing_enabled: local_mode,
         }
     }
     let pctx = build_page_context(state, ctx, .Auth)
@@ -426,29 +651,58 @@ priv fn ui_audit(
     let client_q = http.Form.get_cloned(q.view_of(), "client")
     let tool_q = http.Form.get_cloned(q.view_of(), "tool")
     let decision_q = http.Form.get_cloned(q.view_of(), "decision")
-
-    let principal_filter: Option<str> = match client_q {
-        .Some(c) => if c.trim().is_empty() { .None } else { .Some(c.trim()) }
-        .None => .None
-    }
+    let principals = (try homelab_obs_store.list_principals()).ok() ?? []
     let db_rows = (try homelab_obs_store.list_audit_events(homelab_obs_store.AuditFilter {
-        limit: 100,
-        principal_id: principal_filter,
+        limit: 1000,
     })).ok() ?? []
     let rows: Vec<homelab_obs_ui.AuditRow> = []
     for i in 0..db_rows.len() {
-        let r = db_rows[i]
+        if rows.len() >= 100 {
+            break
+        }
+        let r = db_rows[i].clone()
+        if client_q is .Some(cq) {
+            let cf = cq.trim()
+            if !cf.is_empty() {
+                let ok_client = false
+                if r.principal_id is .Some(pid) {
+                    if pid.contains(cf) {
+                        ok_client = true
+                    }
+                    for j in 0..principals.len() {
+                        if principals[j].id == pid && principals[j].display_name.contains(cf) {
+                            ok_client = true
+                            break
+                        }
+                    }
+                }
+                if !ok_client {
+                    continue
+                }
+            }
+        }
         if tool_q is .Some(tf) {
             if !tf.trim().is_empty() && !r.action.contains(tf.trim()) {
                 continue
             }
         }
         if decision_q is .Some(df) {
-            if !df.trim().is_empty() && r.decision != df.trim() {
-                continue
+            let df_trim = df.trim()
+            if !df_trim.is_empty() {
+                if df_trim == "error" {
+                    if r.decision != "error" && r.outcome != "error" {
+                        continue
+                    }
+                } else if r.decision != df_trim {
+                    continue
+                }
             }
         }
-        rows.push(audit_record_to_ui_row(r.clone()))
+        let dn: Option<str> = match r.principal_id {
+            .Some(pid) => find_principal_display_name(principals.clone(), pid),
+            .None => .None
+        }
+        rows.push(audit_record_to_ui_row(r, dn))
     }
     let pctx = build_page_context(state, ctx, .Audit)
     html_response(200u16, homelab_obs_ui.render_audit(pctx, rows))
@@ -492,6 +746,7 @@ pub layer GatewayApp(state: GatewayState): http.App needs {
         b.add(.Post, "/api/v1/clients/{id}/certs/{cert_id}/revoke", 36)?
         b.add(.Post, "/api/v1/clients/{id}/revoke", 37)?
         b.add(.Post, "/api/v1/clients/{id}/rotate", 38)?
+        b.add(.Post, "/api/v1/clients/{id}/certs/p12", 39)?
 
         // Upstreams & Tools
         b.add(.Get, "/api/v1/upstreams", 40)?
@@ -506,6 +761,7 @@ pub layer GatewayApp(state: GatewayState): http.App needs {
         b.add(.Get, "/api/v1/modules/{kind}", 50)?
         b.add(.Post, "/api/v1/modules/{kind}", 51)?
         b.add(.Delete, "/api/v1/modules/{kind}/{name}", 52)?
+        b.add(.Put, "/api/v1/modules/{kind}", 53)?
 
         // IAM
         b.add(.Get, "/api/v1/iam/roles", 60)?
@@ -516,6 +772,8 @@ pub layer GatewayApp(state: GatewayState): http.App needs {
         b.add(.Delete, "/api/v1/iam/groups/{id}", 65)?
         b.add(.Get, "/api/v1/iam/matrix", 66)?
         b.add(.Post, "/api/v1/iam/evaluate", 67)?
+        b.add(.Put, "/api/v1/iam/roles", 68)?
+        b.add(.Put, "/api/v1/iam/groups", 69)?
 
         // Auth Providers, CA, CRL
         b.add(.Get, "/api/v1/auth/providers", 70)?
@@ -526,6 +784,7 @@ pub layer GatewayApp(state: GatewayState): http.App needs {
         b.add(.Get, "/api/v1/auth/ca.pem", 75)?
         b.add(.Get, "/api/v1/auth/crl.pem", 76)?
         b.add(.Post, "/api/v1/auth/crl/rotate", 77)?
+        b.add(.Post, "/api/v1/auth/ca/rotate", 78)?
 
         // Audit & Config
         b.add(.Get, "/api/v1/audit", 80)?
@@ -569,9 +828,11 @@ pub layer GatewayApp(state: GatewayState): http.App needs {
             32 => api_clients_get(state, req)
             33 => api_clients_patch(state, req)
             34 => api_clients_delete(state, req)
-            35 | 38 => api_clients_issue_cert(state, req)
+            35 => api_clients_issue_cert(state, req)
             36 => api_clients_revoke_cert(state, req)
             37 => api_clients_revoke_all(state, req)
+            38 => api_clients_rotate(state, req)
+            39 => api_clients_issue_p12(state, req)
 
             40 => api_upstreams_list(state, req)
             41 => api_upstreams_upsert(state, req, .None)
@@ -582,14 +843,14 @@ pub layer GatewayApp(state: GatewayState): http.App needs {
             46 => api_upstreams_toggle_tool(state, req)
 
             50 => api_modules_get(state, req)
-            51 => api_modules_post(state, req)
+            51 | 53 => api_modules_post(state, req)
             52 => api_modules_delete(state, req)
 
             60 => api_iam_roles_list(state, req)
-            61 => api_iam_roles_upsert(state, req)
+            61 | 68 => api_iam_roles_upsert(state, req)
             62 => api_iam_roles_delete(state, req)
             63 => api_iam_groups_list(state, req)
-            64 => api_iam_groups_upsert(state, req)
+            64 | 69 => api_iam_groups_upsert(state, req)
             65 => api_iam_groups_delete(state, req)
             66 => api_iam_matrix(state, req)
             67 => api_iam_evaluate(state, req)
@@ -601,6 +862,7 @@ pub layer GatewayApp(state: GatewayState): http.App needs {
             74 | 76 => api_auth_crl_get(state, req)
             75 => api_auth_ca_pem(state, req)
             77 => api_auth_crl_rotate(state, req)
+            78 => api_auth_ca_rotate(state, req)
 
             80 => api_audit_list(state, req)
             81 => api_audit_stream(state, req)

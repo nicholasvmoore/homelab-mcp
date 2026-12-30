@@ -48,6 +48,14 @@ priv fn filter_value_for(status: str) -> str {
     }
 }
 
+priv fn audit_filter_value(r: AuditRow) -> str {
+    if r.decision == "error" || r.outcome == "error" {
+        "error"
+    } else {
+        filter_value_for(r.decision)
+    }
+}
+
 priv fn tab_label(tab: NavTab) -> str {
     match tab {
         .Overview => "Overview"
@@ -402,6 +410,48 @@ priv fn render_client_drawer(selected: Option<ClientDetail>) -> html.Html {
             } else {
                 c.connect_snippet
             }
+            let certs_html = if c.certs.is_empty() {
+                html"""
+                <p class="row-sub">No certificates issued yet.</p>
+                """
+            } else {
+                let cert_trs = html.each(c.certs) { cert =>
+                    html"""
+                    <tr>
+                      <td class="mono">${cert.cert_id}</td>
+                      <td><span class="${status_badge_class(cert.status)}"><span class="badge-dot"></span>${cert.status}</span></td>
+                      <td class="mono">${cert.serial_hex}</td>
+                      <td class="mono">${cert.fingerprint_short}</td>
+                      <td class="mono">${cert.expires_at}</td>
+                    </tr>
+                    """
+                }
+                html"""
+                <div class="table-wrap">
+                  <table class="editorial-table">
+                    <thead>
+                      <tr>
+                        <th>Cert ID</th>
+                        <th>Status</th>
+                        <th>Serial</th>
+                        <th>Fingerprint</th>
+                        <th>Expires</th>
+                      </tr>
+                    </thead>
+                    <tbody>${cert_trs}</tbody>
+                  </table>
+                </div>
+                """
+            }
+            let p12_btn = if c.local_ca_mode {
+                html"""
+                <button type="button" class="btn" data-action="download-p12" data-client-id="${c.id}" data-client-name="${c.name}">Download .p12</button>
+                """
+            } else {
+                html"""
+                <button type="button" class="btn" disabled aria-disabled="true" title="Disabled in external CA mode">Download .p12</button>
+                """
+            }
             html"""
             <aside id="client-drawer" class="drawer is-open" aria-hidden="false" aria-label="Client details">
               <div class="drawer-head">
@@ -446,10 +496,18 @@ priv fn render_client_drawer(selected: Option<ClientDetail>) -> html.Html {
                   </div>
                   <div class="tag-list">${tool_tags}</div>
                 </div>
+
+                <div class="section">
+                  <div class="section-head">
+                    <h3 class="section-title">Certificates</h3>
+                  </div>
+                  ${certs_html}
+                </div>
               </div>
 
               <div class="drawer-footer">
-                <button type="button" class="btn" data-action="rotate-client" data-client-id="${c.id}" data-confirm="Rotate mTLS certificate for this client?">Rotate certificate</button>
+                <button type="button" class="btn" data-action="rotate-client" data-client-id="${c.id}" data-client-name="${c.name}">Rotate certificate</button>
+                ${p12_btn}
                 <button type="button" class="btn btn-danger" data-action="revoke-client" data-client-id="${c.id}" data-confirm="Revoke this client certificate immediately?">Revoke</button>
               </div>
             </aside>
@@ -492,6 +550,87 @@ priv fn render_register_client_modal(csrf_token: str) -> html.Html {
     """
 }
 
+priv fn render_rotate_client_modal(csrf_token: str) -> html.Html {
+    html"""
+    <div id="modal-rotate-client" class="modal-backdrop" aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="rotate-client-title">
+      <div class="modal">
+        <div class="modal-head">
+          <h2 id="rotate-client-title" class="modal-title">Rotate Client Certificate</h2>
+          <button type="button" class="btn btn-sm" data-modal-close="true">Close</button>
+        </div>
+        <form id="rotate-client-form" method="post" action="/api/v1/clients" data-rotate-client-form="true">
+          <input type="hidden" name="csrf_token" value="${csrf_token}">
+          <input type="hidden" name="client_id" value="">
+          <div class="modal-body">
+            <p class="row-sub">Client: <span id="rotate-client-label" class="mono"></span></p>
+            <div class="field">
+              <label class="field-label" for="rotate-csr-pem">Certificate Signing Request (PEM)</label>
+              <textarea id="rotate-csr-pem" class="textarea" name="csr_pem" placeholder="-----BEGIN CERTIFICATE REQUEST-----"></textarea>
+            </div>
+            <div class="field">
+              <label class="field-label" for="rotate-password">PKCS#12 password (optional; leave blank to return signed PEM)</label>
+              <input id="rotate-password" class="input" type="password" name="password" minlength="8" maxlength="256" autocomplete="new-password">
+            </div>
+            <div class="field">
+              <label class="field-label" for="rotate-ttl-days">TTL (days)</label>
+              <input id="rotate-ttl-days" class="input" type="number" name="ttl_days" min="1" max="365" value="90" required>
+            </div>
+            <div class="field">
+              <label class="field-label" for="rotate-revoke-previous">
+                <input id="rotate-revoke-previous" type="checkbox" name="revoke_previous" checked>
+                Revoke previous active certificates
+              </label>
+            </div>
+          </div>
+          <div class="modal-foot">
+            <button type="button" class="btn" data-modal-close="true">Cancel</button>
+            <button type="submit" class="btn btn-primary">Rotate Certificate</button>
+          </div>
+        </form>
+      </div>
+    </div>
+    """
+}
+
+priv fn render_p12_client_modal(csrf_token: str) -> html.Html {
+    html"""
+    <div id="modal-p12-client" class="modal-backdrop" aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="p12-client-title">
+      <div class="modal">
+        <div class="modal-head">
+          <h2 id="p12-client-title" class="modal-title">Download One-Time PKCS#12 Bundle</h2>
+          <button type="button" class="btn btn-sm" data-modal-close="true">Close</button>
+        </div>
+        <form id="p12-client-form" method="post" action="/api/v1/clients" data-p12-client-form="true">
+          <input type="hidden" name="csrf_token" value="${csrf_token}">
+          <input type="hidden" name="client_id" value="">
+          <div class="modal-body">
+            <p class="row-sub">Client: <span id="p12-client-label" class="mono"></span></p>
+            <div class="field">
+              <label class="field-label" for="p12-password">Bundle password (min 8 characters)</label>
+              <input id="p12-password" class="input" type="password" name="password" minlength="8" maxlength="256" required autocomplete="new-password">
+            </div>
+            <div class="field">
+              <label class="field-label" for="p12-ttl-days">TTL (days)</label>
+              <input id="p12-ttl-days" class="input" type="number" name="ttl_days" min="1" max="365" value="90" required>
+            </div>
+            <div class="field">
+              <label class="field-label" for="p12-revoke-previous">
+                <input id="p12-revoke-previous" type="checkbox" name="revoke_previous">
+                Revoke previous active certificates
+              </label>
+            </div>
+            <p class="row-sub">The private key is generated ephemerally via audited openssl, never stored in SQLite, and streamed once with Cache-Control: no-store.</p>
+          </div>
+          <div class="modal-foot">
+            <button type="button" class="btn" data-modal-close="true">Cancel</button>
+            <button type="submit" class="btn btn-primary">Download .p12</button>
+          </div>
+        </form>
+      </div>
+    </div>
+    """
+}
+
 pub fn render_clients(ctx: PageContext, rows: Vec<ClientRow>, selected: Option<ClientDetail>) -> str {
     let selected_id = match selected {
         .Some(c) => c.id.clone()
@@ -508,11 +647,17 @@ pub fn render_clients(ctx: PageContext, rows: Vec<ClientRow>, selected: Option<C
         let trs = html.each(rows) { r =>
             let row_class = if !selected_id.is_empty() && r.id == selected_id { "is-selected" } else { "" }
             let href = client_select_url(r.id)
+            let cert_summary = html.each(r.certs) { cert =>
+                html"""
+                <span class="row-sub mono">${cert.serial_hex} · ${cert.status} · ${cert.expires_at}</span>
+                """
+            }
             html"""
             <tr class="${row_class}" data-filter-row="clients" data-filter-value="${filter_value_for(r.status)}" data-search-item="${r.name}" data-search-meta="Client · ${r.role}" data-search-href="${href}">
               <td>
                 <a class="row-link" href="${href}">${r.name}</a>
                 <span class="row-sub mono">${r.id}</span>
+                ${cert_summary}
               </td>
               <td class="mono">${r.role}</td>
               <td><span class="${status_badge_class(r.status)}"><span class="badge-dot"></span>${r.status}</span></td>
@@ -565,13 +710,18 @@ pub fn render_clients(ctx: PageContext, rows: Vec<ClientRow>, selected: Option<C
     ${table_html}
     """
 
+    let modals = html"""
+    ${render_register_client_modal(ctx.csrf_token)}
+    ${render_rotate_client_modal(ctx.csrf_token)}
+    ${render_p12_client_modal(ctx.csrf_token)}
+    """
     render_shell(
         ctx,
         "Clients",
         has_drawer,
         body,
         render_client_drawer(selected),
-        render_register_client_modal(ctx.csrf_token),
+        modals,
     )
 }
 
@@ -589,6 +739,81 @@ priv fn render_tool_toggle(upstream_name: str, t: UpstreamToolRow) -> html.Html 
     """
 }
 
+priv fn render_builtin_tool(t: UpstreamToolRow) -> html.Html {
+    html"""
+    <div class="tool-row">
+      <div>
+        <span class="mono">${t.name}</span>
+        <span class="row-sub">${t.description}</span>
+      </div>
+      <span class="badge badge-ok"><span class="badge-dot"></span>Built-in read-only</span>
+    </div>
+    """
+}
+
+priv fn render_upstream_modal(csrf_token: str) -> html.Html {
+    html"""
+    <div id="modal-upstream" class="modal-backdrop" aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="upstream-modal-title">
+      <div class="modal">
+        <div class="modal-head">
+          <h2 id="upstream-modal-title" class="modal-title">Add / Edit External Upstream</h2>
+          <button type="button" class="btn btn-sm" data-modal-close="true">Close</button>
+        </div>
+        <form id="upstream-form" method="post" action="/api/v1/upstreams" data-upstream-form="true">
+          <input type="hidden" name="csrf_token" value="${csrf_token}">
+          <div class="modal-body">
+            <div class="field">
+              <label class="field-label" for="upstream-id-input">Upstream ID</label>
+              <input id="upstream-id-input" class="input" type="text" name="id" placeholder="docs-upstream" required>
+            </div>
+            <div class="field">
+              <label class="field-label" for="upstream-description-input">Description</label>
+              <input id="upstream-description-input" class="input" type="text" name="description" placeholder="Read-only docs MCP server">
+            </div>
+            <div class="field">
+              <label class="field-label" for="upstream-transport-input">Transport</label>
+              <select id="upstream-transport-input" class="select" name="transport">
+                <option value="stdio">stdio</option>
+                <option value="streamable_http">streamable_http</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label" for="upstream-command-input">Command or URL</label>
+              <input id="upstream-command-input" class="input" type="text" name="command_or_url" placeholder="/usr/local/bin/example-mcp" required>
+            </div>
+            <div class="field">
+              <label class="field-label" for="upstream-args-input">Arguments (space-separated or JSON array)</label>
+              <input id="upstream-args-input" class="input" type="text" name="args" placeholder="--read-only">
+            </div>
+            <div class="field">
+              <label class="field-label" for="upstream-timeout-input">Timeout (1-20s)</label>
+              <input id="upstream-timeout-input" class="input" type="number" name="timeout_s" min="1" max="20" value="20" required>
+            </div>
+            <div class="field">
+              <label class="field-label" for="upstream-max-output-input">Max output bytes (1024-262144)</label>
+              <input id="upstream-max-output-input" class="input" type="number" name="max_output_bytes" min="1024" max="262144" value="65536" required>
+            </div>
+            <div class="field">
+              <label class="field-label" for="upstream-idle-timeout-input">Idle timeout seconds (0-3600)</label>
+              <input id="upstream-idle-timeout-input" class="input" type="number" name="idle_timeout_s" min="0" max="3600" value="0" required>
+            </div>
+            <div class="field">
+              <label class="field-label" for="upstream-enabled-input">
+                <input id="upstream-enabled-input" type="checkbox" name="enabled" checked>
+                Enabled
+              </label>
+            </div>
+          </div>
+          <div class="modal-foot">
+            <button type="button" class="btn" data-modal-close="true">Cancel</button>
+            <button type="submit" class="btn btn-primary">Save Upstream</button>
+          </div>
+        </form>
+      </div>
+    </div>
+    """
+}
+
 pub fn render_upstreams(ctx: PageContext, upstreams: Vec<UpstreamRow>, modules: BuiltinModuleSummary) -> str {
     let total_count: u64 = upstreams.len()
     let ts_label = if modules.tailscale_enabled { "Enabled" } else { "Disabled" }
@@ -600,7 +825,7 @@ pub fn render_upstreams(ctx: PageContext, upstreams: Vec<UpstreamRow>, modules: 
         """
     } else {
         html.each(modules.tools) { t =>
-            render_tool_toggle("builtin", t)
+            render_builtin_tool(t)
         }
     }
 
@@ -612,13 +837,21 @@ pub fn render_upstreams(ctx: PageContext, upstreams: Vec<UpstreamRow>, modules: 
         html.each(upstreams) { u =>
             let tools_list = if u.tools.is_empty() {
                 html"""
-                <p class="row-sub">No tools discovered yet. Click Inspect to enumerate tools on demand.</p>
+                <p class="row-sub">No tools discovered yet. Click Test / Inspect to enumerate tools on demand.</p>
                 """
             } else {
                 html.each(u.tools) { t =>
                     render_tool_toggle(u.name, t)
                 }
             }
+            let drift_html = if u.schema_drift_warning.is_empty() {
+                html.Html.empty()
+            } else {
+                html"""
+                <div class="alert" role="alert">Schema drift detected: ${u.schema_drift_warning} (re-inspect and re-approve affected tools).</div>
+                """
+            }
+            let args_str = std.text.join(u.args.clone(), " ")
             html"""
             <article class="section" data-search-item="${u.name}" data-search-meta="Upstream · ${u.status}">
               <div class="section-head">
@@ -627,10 +860,12 @@ pub fn render_upstreams(ctx: PageContext, upstreams: Vec<UpstreamRow>, modules: 
                   <p class="row-sub">${u.description}</p>
                 </div>
                 <div class="page-actions">
-                  <span class="section-meta mono">${u.transport} · ${u.timeout_s}s · inspected ${u.last_inspected}</span>
-                  <button type="button" class="btn btn-sm" data-action="inspect-upstream" data-upstream="${u.name}">Inspect</button>
+                  <span class="section-meta mono">${u.transport} · ${u.timeout_s}s · out ${u.max_output_bytes} · idle ${u.idle_timeout_s}s · inspected ${u.last_inspected}</span>
+                  <button type="button" class="btn btn-sm" data-action="edit-upstream" data-upstream-id="${u.name}" data-upstream-description="${u.description}" data-upstream-transport="${u.transport}" data-upstream-command="${u.command}" data-upstream-args="${args_str}" data-upstream-timeout="${u.timeout_s}" data-upstream-max-output="${u.max_output_bytes}" data-upstream-idle-timeout="${u.idle_timeout_s}">Edit</button>
+                  <button type="button" class="btn btn-sm" data-action="inspect-upstream" data-upstream="${u.name}">Test / Inspect</button>
                 </div>
               </div>
+              ${drift_html}
               <div class="kv-row">
                 <span class="kv-key">Command</span>
                 <span class="kv-val mono">${u.command}</span>
@@ -649,6 +884,7 @@ pub fn render_upstreams(ctx: PageContext, upstreams: Vec<UpstreamRow>, modules: 
       </div>
       <div class="page-actions">
         <button type="button" class="btn" data-action="refresh-page">Refresh</button>
+        <button type="button" class="btn btn-primary" data-modal-open="modal-upstream">Add Upstream</button>
       </div>
     </header>
 
@@ -691,10 +927,20 @@ pub fn render_upstreams(ctx: PageContext, upstreams: Vec<UpstreamRow>, modules: 
     </section>
     """
 
-    render_shell(ctx, "Upstreams", false, body, html.Html.empty(), html.Html.empty())
+    render_shell(ctx, "Upstreams", false, body, html.Html.empty(), render_upstream_modal(ctx.csrf_token))
 }
 
 pub fn render_iam(ctx: PageContext, roles: Vec<IamRoleRow>, matrix: Vec<IamMatrixRow>) -> str {
+    render_iam_with(ctx, roles, matrix, [], [])
+}
+
+pub fn render_iam_with(
+    ctx: PageContext,
+    roles: Vec<IamRoleRow>,
+    matrix: Vec<IamMatrixRow>,
+    groups: Vec<IamGroupRow>,
+    principals: Vec<IamPrincipalRow>,
+) -> str {
     let roles_count: u64 = roles.len()
 
     let roles_html = if roles.is_empty() {
@@ -781,6 +1027,94 @@ pub fn render_iam(ctx: PageContext, roles: Vec<IamRoleRow>, matrix: Vec<IamMatri
         """
     }
 
+    let groups_html = if groups.is_empty() {
+        html"""
+        <p class="empty-state">No IAM groups defined.</p>
+        """
+    } else {
+        let trs = html.each(groups) { g =>
+            let role_tags = html.each(g.role_ids) { r =>
+                html"""
+                <span class="tag">${r}</span>
+                """
+            }
+            html"""
+            <tr data-search-item="${g.id}" data-search-meta="IAM Group">
+              <td>
+                <span class="row-link mono">${g.id}</span>
+                <span class="row-sub">${g.display_name}</span>
+              </td>
+              <td><div class="tag-list">${role_tags}</div></td>
+              <td class="mono">${g.member_count}</td>
+            </tr>
+            """
+        }
+        html"""
+        <div class="table-wrap">
+          <table class="editorial-table">
+            <thead>
+              <tr>
+                <th>Group</th>
+                <th>Roles</th>
+                <th>Members</th>
+              </tr>
+            </thead>
+            <tbody>${trs}</tbody>
+          </table>
+        </div>
+        """
+    }
+
+    let principals_html = if principals.is_empty() {
+        html"""
+        <p class="empty-state">No IAM principals registered.</p>
+        """
+    } else {
+        let trs = html.each(principals) { p =>
+            let role_tags = html.each(p.roles) { r =>
+                html"""
+                <span class="tag">${r}</span>
+                """
+            }
+            let group_tags = html.each(p.groups) { g =>
+                html"""
+                <span class="tag">${g}</span>
+                """
+            }
+            let p_status = if p.enabled { "active" } else { "revoked" }
+            html"""
+            <tr data-search-item="${p.id}" data-search-meta="IAM Principal">
+              <td>
+                <span class="row-link mono">${p.id}</span>
+                <span class="row-sub">${p.display_name}</span>
+              </td>
+              <td class="mono">${p.kind}</td>
+              <td class="mono">${p.auth_method}</td>
+              <td><span class="${status_badge_class(p_status)}"><span class="badge-dot"></span>${p_status}</span></td>
+              <td><div class="tag-list">${role_tags}</div></td>
+              <td><div class="tag-list">${group_tags}</div></td>
+            </tr>
+            """
+        }
+        html"""
+        <div class="table-wrap">
+          <table class="editorial-table">
+            <thead>
+              <tr>
+                <th>Principal</th>
+                <th>Kind</th>
+                <th>Auth</th>
+                <th>Status</th>
+                <th>Roles</th>
+                <th>Groups</th>
+              </tr>
+            </thead>
+            <tbody>${trs}</tbody>
+          </table>
+        </div>
+        """
+    }
+
     let body = html"""
     <header class="page-head">
       <div>
@@ -825,6 +1159,20 @@ pub fn render_iam(ctx: PageContext, roles: Vec<IamRoleRow>, matrix: Vec<IamMatri
       ${roles_html}
     </section>
 
+    <section class="section" aria-labelledby="iam-groups-heading">
+      <div class="section-head">
+        <h2 id="iam-groups-heading" class="section-title">Groups</h2>
+      </div>
+      ${groups_html}
+    </section>
+
+    <section class="section" aria-labelledby="iam-principals-heading">
+      <div class="section-head">
+        <h2 id="iam-principals-heading" class="section-title">Principals</h2>
+      </div>
+      ${principals_html}
+    </section>
+
     <section class="section" aria-labelledby="iam-matrix-heading">
       <div class="section-head">
         <h2 id="iam-matrix-heading" class="section-title">Access Matrix</h2>
@@ -844,6 +1192,24 @@ pub fn render_iam(ctx: PageContext, roles: Vec<IamRoleRow>, matrix: Vec<IamMatri
 pub fn render_auth_providers(ctx: PageContext, auth: AuthProviderData) -> str {
     let ca_url = safe_local_url(auth.ca_pem_url, "/api/v1/auth/ca.pem")
     let crl_url = safe_local_url(auth.crl_pem_url, "/api/v1/auth/crl.pem")
+    let crl_actions = if auth.local_signing_enabled {
+        html"""
+        <a class="btn" href="${crl_url}" download="crl.pem">Export CRL PEM</a>
+        <button type="button" class="btn btn-primary" data-action="rotate-crl" data-confirm="Regenerate and publish the Certificate Revocation List?">Refresh CRL</button>
+        <button type="button" class="btn" data-action="rotate-ca" data-confirm="Generate and activate a new local CA? Previous CAs stay trusted for overlap.">Rotate CA</button>
+        """
+    } else {
+        html"""
+        <button type="button" class="btn" disabled aria-disabled="true" title="CRL export is disabled in external CA mode">Export CRL PEM (External CA)</button>
+        <button type="button" class="btn btn-primary" disabled aria-disabled="true">Refresh CRL</button>
+        <button type="button" class="btn" disabled aria-disabled="true" title="Disabled in external CA mode">Rotate CA</button>
+        """
+    }
+    let active_mode = if auth.local_signing_enabled {
+        auth.active_mode.clone()
+    } else {
+        "External CA"
+    }
 
     let body = html"""
     <header class="page-head">
@@ -853,14 +1219,13 @@ pub fn render_auth_providers(ctx: PageContext, auth: AuthProviderData) -> str {
       </div>
       <div class="page-actions">
         <a class="btn" href="${ca_url}" download="ca.pem">Export CA PEM</a>
-        <a class="btn" href="${crl_url}" download="crl.pem">Export CRL PEM</a>
-        <button type="button" class="btn btn-primary" data-action="rotate-crl" data-confirm="Regenerate and publish the Certificate Revocation List?">Refresh CRL</button>
+        ${crl_actions}
       </div>
     </header>
 
     <section class="section" aria-labelledby="mtls-ca-heading">
       <div class="section-head">
-        <h2 id="mtls-ca-heading" class="section-title">${auth.active_mode}</h2>
+        <h2 id="mtls-ca-heading" class="section-title">${active_mode}</h2>
         <span class="badge badge-ok"><span class="badge-dot"></span>Active</span>
       </div>
       <div class="kv-list">
@@ -931,7 +1296,7 @@ pub fn render_audit(ctx: PageContext, rows: Vec<AuditRow>) -> str {
     let total_count: u64 = rows.len()
     let trs = html.each(rows) { r =>
         html"""
-        <tr class="clickable-row" data-audit-row="true" data-filter-row="audit" data-filter-value="${filter_value_for(r.decision)}" data-audit-id="${r.id}" data-audit-timestamp="${r.timestamp}" data-audit-client="${r.client_name}" data-audit-tool="${r.tool_name}" data-audit-upstream="${r.upstream}" data-audit-decision="${r.decision}" data-audit-duration="${r.duration_ms} ms" data-audit-summary="${r.summary}" data-audit-payload="${r.redacted_payload}" data-search-item="${r.tool_name} · ${r.client_name}" data-search-meta="Audit · ${r.decision}">
+        <tr class="clickable-row" data-audit-row="true" data-filter-row="audit" data-filter-value="${audit_filter_value(r)}" data-audit-id="${r.id}" data-audit-timestamp="${r.timestamp}" data-audit-client="${r.client_name}" data-audit-tool="${r.tool_name}" data-audit-upstream="${r.upstream}" data-audit-decision="${r.decision}" data-audit-outcome="${r.outcome}" data-audit-duration="${r.duration_ms} ms" data-audit-summary="${r.summary}" data-audit-payload="${r.redacted_payload}" data-search-item="${r.tool_name} · ${r.client_name}" data-search-meta="Audit · ${r.decision}">
           <td class="mono">${r.timestamp}</td>
           <td>
             <span>${r.client_name}</span>

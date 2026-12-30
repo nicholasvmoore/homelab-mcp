@@ -453,6 +453,176 @@ test "embedded CSS and JS enforce zero external CDN links, zero eval, zero auto-
     assert APP_JS.contains("pagehide")
     assert APP_JS.contains("localStorage")
     assert APP_JS.contains("data-theme")
+
+    // Phase 1 flows: p12 blob download, rotate modal, upstream form, CA rotate, error filter.
+    assert APP_JS.contains("/certs/p12")
+    assert APP_JS.contains("application/x-pkcs12")
+    assert APP_JS.contains("triggerDownload")
+    assert APP_JS.contains("data-rotate-client-form")
+    assert APP_JS.contains("data-p12-client-form")
+    assert APP_JS.contains("data-upstream-form")
+    assert APP_JS.contains("/api/v1/auth/ca/rotate")
+    assert APP_JS.contains("data-edit-id")
+    assert !APP_JS.contains("setInterval(")
+}
+
+test "Phase 1 UI renders p12 controls, rotate modals, upstream form, IAM groups/principals, and external CA disablement" {
+    let clients_local = render_clients(
+        sample_ctx(.Clients),
+        [
+            ClientRow {
+                id: "cli-02",
+                name: "agent-beta",
+                role: "readonly-ops",
+                status: "expiring",
+                fingerprint_short: "cd34ef56",
+                cert_expires_at: "2026-05-01",
+                last_seen: "-",
+                tool_calls_24h: 0,
+                certs: [
+                    ClientCertRow {
+                        cert_id: "cert-1",
+                        status: "expiring",
+                        serial_hex: "A1B2",
+                        fingerprint_short: "cd34ef56",
+                        issued_at: "2026-01-01",
+                        expires_at: "2026-05-01",
+                    },
+                    ClientCertRow {
+                        cert_id: "cert-2",
+                        status: "revoked",
+                        serial_hex: "C3D4",
+                        fingerprint_short: "ef56ab78",
+                        issued_at: "2025-01-01",
+                        expires_at: "2026-01-01",
+                    },
+                ],
+            },
+        ],
+        .Some(ClientDetail {
+            id: "cli-02",
+            name: "agent-beta",
+            role: "readonly-ops",
+            status: "expiring",
+            subject_dn: "CN=agent-beta.example.internal",
+            serial_hex: "A1B2",
+            fingerprint_sha256: "SHA256:0123456789abcdef",
+            issued_at: "2026-01-01",
+            expires_at: "2026-05-01",
+            last_seen: "-",
+            allowed_tools: ["dns_probe"],
+            certs: [
+                ClientCertRow {
+                    cert_id: "cert-1",
+                    status: "expiring",
+                    serial_hex: "A1B2",
+                    fingerprint_short: "cd34ef56",
+                    issued_at: "2026-01-01",
+                    expires_at: "2026-05-01",
+                },
+            ],
+            local_ca_mode: true,
+        }),
+    )
+    assert_valid_document(clients_local)
+    assert_strict_csp_and_no_cdn(clients_local)
+    assert clients_local.contains("data-action=\"rotate-client\"")
+    assert clients_local.contains("data-action=\"download-p12\"")
+    assert clients_local.contains("id=\"modal-rotate-client\"")
+    assert clients_local.contains("id=\"modal-p12-client\"")
+    assert clients_local.contains("C3D4")
+
+    let clients_ext = render_clients(
+        sample_ctx(.Clients),
+        [],
+        .Some(ClientDetail {
+            id: "cli-03",
+            name: "ext-agent",
+            role: "none",
+            status: "active",
+            subject_dn: "CN=ext-agent",
+            serial_hex: "",
+            fingerprint_sha256: "",
+            issued_at: "-",
+            expires_at: "-",
+            last_seen: "-",
+            local_ca_mode: false,
+        }),
+    )
+    assert_valid_document(clients_ext)
+    assert_strict_csp_and_no_cdn(clients_ext)
+    assert clients_ext.contains("Disabled in external CA mode")
+
+    let upstreams = render_upstreams(
+        sample_ctx(.Upstreams),
+        [
+            UpstreamRow {
+                name: "docs-upstream",
+                description: "Docs",
+                command: "/usr/local/bin/docs-mcp",
+                args: ["--read-only"],
+                timeout_s: 7,
+                max_output_bytes: 4096,
+                idle_timeout_s: 60,
+                schema_drift_warning: "search_docs",
+                tools: [UpstreamToolRow { name: "search_docs", description: "Search", allowed: false }],
+            },
+        ],
+        BuiltinModuleSummary {
+            tools: [UpstreamToolRow { name: "dns_probe", description: "DNS", allowed: true }],
+        },
+    )
+    assert_valid_document(upstreams)
+    assert_strict_csp_and_no_cdn(upstreams)
+    assert upstreams.contains("id=\"modal-upstream\"")
+    assert upstreams.contains("name=\"command_or_url\"")
+    assert upstreams.contains("name=\"args\"")
+    assert upstreams.contains("name=\"timeout_s\"")
+    assert upstreams.contains("name=\"max_output_bytes\"")
+    assert upstreams.contains("name=\"idle_timeout_s\"")
+    assert upstreams.contains("Test / Inspect")
+    assert upstreams.contains("Schema drift detected: search_docs")
+
+    let iam = render_iam_with(
+        sample_ctx(.Iam),
+        [],
+        [],
+        [IamGroupRow { id: "group-a", display_name: "Group A", role_ids: ["role-a"], member_count: 2 }],
+        [
+            IamPrincipalRow {
+                id: "client-a",
+                display_name: "Client A",
+                kind: "agent",
+                auth_method: "mtls",
+                enabled: true,
+                roles: ["role-a"],
+                groups: ["group-a"],
+            },
+        ],
+    )
+    assert_valid_document(iam)
+    assert_strict_csp_and_no_cdn(iam)
+    assert iam.contains("id=\"iam-groups-heading\"")
+    assert iam.contains("id=\"iam-principals-heading\"")
+    assert iam.contains("group-a")
+    assert iam.contains("Client A")
+
+    let auth_local = render_auth_providers(
+        sample_ctx(.Auth),
+        AuthProviderData { local_signing_enabled: true },
+    )
+    assert auth_local.contains("data-action=\"rotate-ca\"")
+    assert auth_local.contains("data-action=\"rotate-crl\"")
+
+    let auth_ext = render_auth_providers(
+        sample_ctx(.Auth),
+        AuthProviderData { local_signing_enabled: false },
+    )
+    assert_valid_document(auth_ext)
+    assert_strict_csp_and_no_cdn(auth_ext)
+    assert auth_ext.contains("External CA")
+    assert auth_ext.contains("Disabled in external CA mode")
+    assert !auth_ext.contains("data-action=\"rotate-ca\"")
 }
 
 test "proof: randomized adversarial markup payloads never emit unescaped script tags or inline handlers" {

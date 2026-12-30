@@ -113,6 +113,24 @@ pub struct IssueCertRequest {
 
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
+pub struct IssueP12Request {
+    pub password: str
+    pub ttl_days: Option<u64> = .None
+    pub revoke_previous: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RotateClientRequest {
+    pub csr_pem: Option<str> = .None
+    pub cert_pem: Option<str> = .None
+    pub password: Option<str> = .None
+    pub ttl_days: Option<u64> = .None
+    pub revoke_previous: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct IssueCertResponse {
     pub cert: homelab_obs_store.CertRecord
     pub cert_pem: Option<str> = .None
@@ -257,6 +275,7 @@ pub struct ImportCaRequest {
 @std.Json(deny_unknown_fields)
 pub struct CaSummaryResponse {
     pub local_signing_enabled: bool
+    pub crl_number: u64 = 1
     pub crl_updated_at: str
     pub cas: Vec<homelab_obs_store.TrustedCaRecord>
 }
@@ -291,6 +310,193 @@ pub fn api_json_raw(status: u16, raw_json: str) -> http.Response {
 
 pub fn api_error(status: u16, code: str, message: str) -> http.Response {
     api_json_response(status, ApiErrorBody { error: code.clone(), message: message.clone() })
+}
+
+pub fn external_ca_mode_error() -> http.Response {
+    api_error(409u16, "external_ca_mode", "operation is disabled in external CA mode")
+}
+
+/// Returns the active signing CA id only when local CA paths are configured AND a
+/// trusted_cas row is active with is_signing = true. Active CAs with no signing CA
+/// are treated as external CA mode (fail closed).
+pub fn find_active_signing_ca_id() -> Option<str> needs { sql.Db, sql.sqlite.Sqlite } {
+    let cas = match try homelab_obs_store.get_active_cas() {
+        .Ok(cs) => move cs
+        .Err(_) => return .None
+    }
+    for i in 0..cas.len() {
+        if cas[i].is_signing {
+            return .Some(cas[i].id.clone())
+        }
+    }
+    .None
+}
+
+pub fn local_ca_mode_enabled(state: GatewayState) -> bool needs { sql.Db, sql.sqlite.Sqlite } {
+    if state.cfg.ca_cert_path.is_none() || state.cfg.ca_key_path.is_none() {
+        return false
+    }
+    find_active_signing_ca_id().is_some()
+}
+
+priv fn require_local_ca_context(
+    state: GatewayState,
+) -> Result<(str, str, str), http.Response> needs { sql.Db, sql.sqlite.Sqlite } {
+    let (.Some(ca_cert), .Some(ca_key)) = (state.cfg.ca_cert_path.clone(), state.cfg.ca_key_path.clone()) else {
+        return .Err(external_ca_mode_error())
+    }
+    let .Some(signing_id) = find_active_signing_ca_id() else {
+        return .Err(external_ca_mode_error())
+    }
+    .Ok((ca_cert, ca_key, signing_id))
+}
+
+priv fn validate_p12_password(password: str) -> Result<(), http.Response> {
+    if password.len() < 8 || password.len() > 256 {
+        return .Err(api_error(422u16, "invalid_password", "password must be 8..=256 bytes"))
+    }
+    for i in 0..password.len() {
+        let b = password.byte(i)
+        if b == 0u8 || b == '\r' || b == '\n' {
+            return .Err(api_error(422u16, "invalid_password", "password must not contain NUL or newline"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn sanitize_attachment_name(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..raw.len() {
+        if out.len() >= 64 {
+            break
+        }
+        let b = raw.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    if out.len() == 0 {
+        "client"
+    } else {
+        out.to_str() ?? "client"
+    }
+}
+
+priv fn api_deny_reason_str(reason: homelab_obs_core.DenyReason) -> str {
+    match reason {
+        .PrincipalDisabled => "principal_disabled"
+        .PlaneMismatch => "plane_mismatch"
+        .ExplicitDeny => "explicit_deny"
+        .NoMatchingGrant => "no_matching_grant"
+        .MutatingToolDenied => "mutating_tool_denied"
+        .TargetOutOfScope => "target_out_of_scope"
+        .InvalidRequest => "invalid_request"
+    }
+}
+
+priv fn new_cert_id(id: str) -> str needs { std.sys.Random } {
+    match try generate_random_hex(8) {
+        .Ok(h) => "cert_$h"
+        .Err(_) => "cert_${id}"
+    }
+}
+
+priv fn active_cert_ids_for_principal(principal_id: str) -> Vec<str> needs { sql.Db, sql.sqlite.Sqlite } {
+    let certs = match try homelab_obs_store.list_certs_for_principal(principal_id) {
+        .Ok(cs) => move cs
+        .Err(_) => return []
+    }
+    let ids: Vec<str> = []
+    for i in 0..certs.len() {
+        if certs[i].status == "active" {
+            ids.push(certs[i].cert_id.clone())
+        }
+    }
+    ids
+}
+
+priv fn revoke_cert_ids(ids: Vec<str>, revoked_at: str, reason: str) needs { sql.Db, sql.sqlite.Sqlite } {
+    for i in 0..ids.len() {
+        let _ = try homelab_obs_store.revoke_cert(ids[i].clone(), revoked_at.clone(), .Some(reason.clone()))
+    }
+}
+
+priv fn issue_p12_response(
+    state: GatewayState,
+    ctx: AdminSessionContext,
+    p: homelab_obs_store.PrincipalRecord,
+    ca_cert: str,
+    ca_key: str,
+    signing_id: str,
+    password: str,
+    ttl_days: u64,
+    revoke_previous: bool,
+    audit_action: str,
+) -> http.Response needs {
+    sql.Db,
+    sql.sqlite.Sqlite,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    match validate_p12_password(password.clone()) {
+        .Ok(_) => ()
+        .Err(resp) => return move resp
+    }
+    if ttl_days < 1 || ttl_days > 365 {
+        return api_error(422u16, "invalid_ttl", "ttl_days must be in 1..=365")
+    }
+    let previous_active = if revoke_previous {
+        active_cert_ids_for_principal(p.id.clone())
+    } else {
+        []
+    }
+    let now_ts = now_rfc3339()
+    let cert_id = new_cert_id(p.id.clone())
+    let (p12_bytes, meta) = match try homelab_obs_pki.issue_client_p12(ca_cert, ca_key, p.id.clone(), p.subject.clone(), ttl_days, password) {
+        .Ok((bytes, m)) => (move bytes, move m)
+        .Err(homelab_obs_pki.PkiError { message }) => return api_error(422u16, "p12_failed", message)
+    }
+    let crec = homelab_obs_store.CertRecord {
+        cert_id: cert_id.clone(),
+        principal_id: p.id.clone(),
+        serial_hex: meta.serial_hex,
+        sha256_hex: meta.sha256_hex,
+        subject_dn: meta.subject_dn,
+        san_uri: meta.san_uri,
+        not_before: meta.not_before,
+        not_after: meta.not_after,
+        status: "active",
+        created_at: now_ts.clone(),
+        issuer_ca_id: .Some(signing_id.clone()),
+    }
+    match try homelab_obs_store.insert_cert(crec) {
+        .Ok(_) => ()
+        .Err(.Conflict) => return api_error(409u16, "conflict", "certificate already registered")
+        .Err(_) => return api_error(500u16, "store_error", "failed to insert certificate")
+    }
+    if revoke_previous {
+        revoke_cert_ids(previous_active, now_ts, "rotated")
+    }
+    audit_admin_mutation(state, ctx, audit_action, .Some(cert_id), "ok")
+    let safe_name = sanitize_attachment_name(p.id.clone())
+    let headers = "${API_SECURITY_HEADERS}Content-Disposition: attachment; filename=\"${safe_name}.p12\"\r\n"
+    http.Response {
+        status: 200u16,
+        content_type: "application/x-pkcs12",
+        headers,
+        body: http.Body.Bytes(p12_bytes),
+    }
 }
 
 pub fn is_https_request(req: http.Request) -> bool {
@@ -376,7 +582,7 @@ priv fn require_admin_api_any(
         return .Err(api_error(403u16, "disallowed_host", "host header rejected"))
     }
     let first_action = actions[0].clone()
-    let ctx = match try authenticate_admin_request(req) {
+    let ctx = match try authenticate_admin_request(state, req) {
         .Ok(c) => move c
         .Err(AuthFailure { status, reason }) => {
             let _ = emit_audit_event(
@@ -570,6 +776,11 @@ pub fn create_admin_login_session(
         }
         .Err(_) => return .Err((500u16, "database error"))
     }
+    // Bounded KDF concurrency cap around /usr/bin/openssl passwd verification.
+    if !try_acquire_kdf_slot(state) {
+        return .Err((429u16, "too many concurrent login attempts; retry later"))
+    }
+    defer release_kdf_slot(state)
     if !verify_password(password, cred.password_hash) {
         let _ = emit_audit_event(
             state,
@@ -623,9 +834,29 @@ pub fn create_admin_login_session(
         .Err(_) => return .Err((500u16, "random failure"))
     }
     let now_s = now_epoch_s()
+    // Rotate session on re-login: revoke any existing session cookie hash presented.
+    match req.header("Cookie") {
+        .Some(cookie_hdr) => {
+            match http.Cookie.get(cookie_hdr, SESSION_COOKIE_NAME) {
+                .Some(old_token) => {
+                    if old_token.len() >= 32 && old_token.len() <= 128 {
+                        match try sha256_hex(old_token) {
+                            .Ok(old_hash) => {
+                                let _ = try homelab_obs_store.delete_admin_session(old_hash.clone())
+                                clear_session_activity(state, old_hash)
+                            }
+                            .Err(_) => ()
+                        }
+                    }
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
     let _ = try homelab_obs_store.prune_expired_sessions(now_s)
     let sess = homelab_obs_store.AdminSessionRecord {
-        token_hash,
+        token_hash: token_hash.clone(),
         username: cred.username.clone(),
         principal_id: cred.principal_id.clone(),
         csrf_token,
@@ -636,6 +867,12 @@ pub fn create_admin_login_session(
         .Ok(_) => ()
         .Err(_) => return .Err((500u16, "failed to create session"))
     }
+    std.sync.Shared.with_mutex(state.session_last_active, |mut m: Map<str, i64>| -> () {
+        if m.len() >= 4096 {
+            m.clear()
+        }
+        m.insert(token_hash.clone(), now_s)
+    })
     let _ = emit_audit_event(
         state,
         homelab_obs_store.AuditEventInput {
@@ -706,7 +943,8 @@ pub fn api_auth_logout(
         .Ok(c) => move c
         .Err(resp) => return move resp
     }
-    let _ = try homelab_obs_store.delete_admin_session(ctx.session.token_hash)
+    let _ = try homelab_obs_store.delete_admin_session(ctx.session.token_hash.clone())
+    clear_session_activity(state, ctx.session.token_hash.clone())
     audit_admin_mutation(state, ctx, "admin:session:logout", .Some(ctx.session.username.clone()), "ok")
     let clear_cookie = format_clear_session_cookie(is_https_request(req))
     http.Response {
@@ -900,47 +1138,44 @@ pub fn api_clients_create(
     let issued_chain: Option<str> = .None
 
     if body.csr_pem is .Some(csr) {
-        match (state.cfg.ca_cert_path, state.cfg.ca_key_path) {
-            (.Some(ca_cert), .Some(ca_key)) => {
-                let ttl = body.ttl_days ?? 90u64
-                let signed = match try homelab_obs_pki.sign_client_csr(csr, ca_cert, ca_key, id, subject, ttl) {
-                    .Ok(s) => move s
-                    .Err(homelab_obs_pki.PkiError { message }) => {
-                        let _ = try homelab_obs_store.delete_principal(id)
-                        return api_error(422u16, "csr_sign_failed", message)
-                    }
-                }
-                let cert_id = match try generate_random_hex(8) {
-                    .Ok(h) => "cert_$h"
-                    .Err(_) => "cert_${id}"
-                }
-                let crec = homelab_obs_store.CertRecord {
-                    cert_id,
-                    principal_id: id.clone(),
-                    serial_hex: signed.metadata.serial_hex,
-                    sha256_hex: signed.metadata.sha256_hex,
-                    subject_dn: signed.metadata.subject_dn,
-                    san_uri: signed.metadata.san_uri,
-                    not_before: signed.metadata.not_before,
-                    not_after: signed.metadata.not_after,
-                    status: "active",
-                    created_at: now_ts,
-                }
-                match try homelab_obs_store.insert_cert(crec.clone()) {
-                    .Ok(_) => {
-                        issued_cert = .Some(move crec)
-                        issued_pem = .Some(signed.cert_pem)
-                        issued_chain = .Some(signed.chain_pem)
-                    }
-                    .Err(_) => {
-                        let _ = try homelab_obs_store.delete_principal(id)
-                        return api_error(500u16, "store_error", "failed to store signed certificate")
-                    }
-                }
-            }
-            _ => {
+        let (ca_cert, ca_key, signing_id) = match require_local_ca_context(state) {
+            .Ok(v) => v
+            .Err(resp) => {
                 let _ = try homelab_obs_store.delete_principal(id)
-                return api_error(501u16, "local_ca_disabled", "local CA signing is not configured")
+                return move resp
+            }
+        }
+        let ttl = body.ttl_days ?? 90u64
+        let signed = match try homelab_obs_pki.sign_client_csr(csr, ca_cert, ca_key, id, subject, ttl) {
+            .Ok(s) => move s
+            .Err(homelab_obs_pki.PkiError { message }) => {
+                let _ = try homelab_obs_store.delete_principal(id)
+                return api_error(422u16, "csr_sign_failed", message)
+            }
+        }
+        let cert_id = new_cert_id(id.clone())
+        let crec = homelab_obs_store.CertRecord {
+            cert_id,
+            principal_id: id.clone(),
+            serial_hex: signed.metadata.serial_hex,
+            sha256_hex: signed.metadata.sha256_hex,
+            subject_dn: signed.metadata.subject_dn,
+            san_uri: signed.metadata.san_uri,
+            not_before: signed.metadata.not_before,
+            not_after: signed.metadata.not_after,
+            status: "active",
+            created_at: now_ts,
+            issuer_ca_id: .Some(signing_id),
+        }
+        match try homelab_obs_store.insert_cert(crec.clone()) {
+            .Ok(_) => {
+                issued_cert = .Some(move crec)
+                issued_pem = .Some(signed.cert_pem)
+                issued_chain = .Some(signed.chain_pem)
+            }
+            .Err(_) => {
+                let _ = try homelab_obs_store.delete_principal(id)
+                return api_error(500u16, "store_error", "failed to store signed certificate")
             }
         }
     }
@@ -1070,14 +1305,12 @@ pub fn api_clients_issue_cert(
         .Err(resp) => return move resp
     }
     let now_ts = now_rfc3339()
-    let cert_id = match try generate_random_hex(8) {
-        .Ok(h) => "cert_$h"
-        .Err(_) => "cert_${id}"
-    }
+    let cert_id = new_cert_id(id.clone())
 
     if body.csr_pem is .Some(csr) {
-        let (.Some(ca_cert), .Some(ca_key)) = (state.cfg.ca_cert_path.clone(), state.cfg.ca_key_path.clone()) else {
-            return api_error(501u16, "local_ca_disabled", "local CA signing is not configured")
+        let (ca_cert, ca_key, signing_id) = match require_local_ca_context(state) {
+            .Ok(v) => v
+            .Err(resp) => return move resp
         }
         let ttl = body.ttl_days ?? 90u64
         let san = body.san_uri ?? p.subject
@@ -1096,6 +1329,7 @@ pub fn api_clients_issue_cert(
             not_after: signed.metadata.not_after,
             status: "active",
             created_at: now_ts,
+            issuer_ca_id: .Some(signing_id),
         }
         match try homelab_obs_store.insert_cert(crec.clone()) {
             .Ok(_) => ()
@@ -1129,6 +1363,7 @@ pub fn api_clients_issue_cert(
             not_after: meta.not_after,
             status: "active",
             created_at: now_ts,
+            issuer_ca_id: .None,
         }
         match try homelab_obs_store.insert_cert(crec.clone()) {
             .Ok(_) => ()
@@ -1144,6 +1379,217 @@ pub fn api_clients_issue_cert(
     }
 
     api_error(422u16, "invalid_request", "either csr_pem or cert_pem is required")
+}
+
+pub fn api_clients_issue_p12(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs {
+    sql.Db,
+    sql.sqlite.Sqlite,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    let ctx = match require_admin_api(state, req, "admin:certs:issue", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let .Some(id) = req.param(0) else {
+        return api_error(400u16, "bad_request", "missing client id")
+    }
+    let p = match try homelab_obs_store.get_principal(id) {
+        .Ok(.Some(rec)) => move rec
+        .Ok(.None) => return api_error(404u16, "not_found", "client not found")
+        .Err(_) => return api_error(500u16, "store_error", "failed to load client")
+    }
+    let body = match decode_json_body<IssueP12Request>(req, state.cfg.max_body_bytes) {
+        .Ok(b) => move b
+        .Err(resp) => return move resp
+    }
+    let (ca_cert, ca_key, signing_id) = match require_local_ca_context(state) {
+        .Ok(v) => v
+        .Err(resp) => return move resp
+    }
+    issue_p12_response(
+        state,
+        ctx,
+        p,
+        ca_cert,
+        ca_key,
+        signing_id,
+        body.password,
+        body.ttl_days ?? 90u64,
+        body.revoke_previous,
+        "admin:certs:issue_p12",
+    )
+}
+
+pub fn api_clients_rotate(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs {
+    sql.Db,
+    sql.sqlite.Sqlite,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    let ctx = match require_admin_api(state, req, "admin:certs:issue", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let .Some(id) = req.param(0) else {
+        return api_error(400u16, "bad_request", "missing client id")
+    }
+    let p = match try homelab_obs_store.get_principal(id) {
+        .Ok(.Some(rec)) => move rec
+        .Ok(.None) => return api_error(404u16, "not_found", "client not found")
+        .Err(_) => return api_error(500u16, "store_error", "failed to load client")
+    }
+    let body = match decode_json_body<RotateClientRequest>(req, state.cfg.max_body_bytes) {
+        .Ok(b) => move b
+        .Err(resp) => return move resp
+    }
+    if body.revoke_previous {
+        match authorize_admin_action(ctx, "admin:certs:revoke") {
+            .Allow { .. } => ()
+            .Deny { reason, rule_id } => {
+                let reason_str = api_deny_reason_str(reason)
+                let _ = emit_audit_event(
+                    state,
+                    homelab_obs_store.AuditEventInput {
+                        ts: now_rfc3339(),
+                        event_id: make_event_id(),
+                        plane: "admin",
+                        event_type: "authz_deny",
+                        principal_id: .Some(ctx.principal.id.clone()),
+                        auth_method: .Some("session"),
+                        action: "admin:certs:revoke",
+                        decision: "deny",
+                        deny_reason: .Some(reason_str.clone()),
+                        rule_id,
+                        outcome: "denied",
+                    },
+                    false,
+                )
+                return api_error(403u16, "forbidden", reason_str)
+            }
+        }
+    }
+    let now_ts = now_rfc3339()
+    let previous_active = if body.revoke_previous {
+        active_cert_ids_for_principal(p.id.clone())
+    } else {
+        []
+    }
+
+    if body.password is .Some(password) {
+        let (ca_cert, ca_key, signing_id) = match require_local_ca_context(state) {
+            .Ok(v) => v
+            .Err(resp) => return move resp
+        }
+        let resp = issue_p12_response(
+            state,
+            ctx,
+            p,
+            ca_cert,
+            ca_key,
+            signing_id,
+            password,
+            body.ttl_days ?? 90u64,
+            body.revoke_previous,
+            "admin:certs:rotate_p12",
+        )
+        return move resp
+    }
+
+    if body.csr_pem is .Some(csr) {
+        let (ca_cert, ca_key, signing_id) = match require_local_ca_context(state) {
+            .Ok(v) => v
+            .Err(resp) => return move resp
+        }
+        let ttl = body.ttl_days ?? 90u64
+        if ttl < 1 || ttl > 365 {
+            return api_error(422u16, "invalid_ttl", "ttl_days must be in 1..=365")
+        }
+        let signed = match try homelab_obs_pki.sign_client_csr(csr, ca_cert, ca_key, p.id.clone(), p.subject.clone(), ttl) {
+            .Ok(s) => move s
+            .Err(homelab_obs_pki.PkiError { message }) => return api_error(422u16, "csr_sign_failed", message)
+        }
+        let cert_id = new_cert_id(p.id.clone())
+        let crec = homelab_obs_store.CertRecord {
+            cert_id,
+            principal_id: p.id.clone(),
+            serial_hex: signed.metadata.serial_hex,
+            sha256_hex: signed.metadata.sha256_hex,
+            subject_dn: signed.metadata.subject_dn,
+            san_uri: signed.metadata.san_uri,
+            not_before: signed.metadata.not_before,
+            not_after: signed.metadata.not_after,
+            status: "active",
+            created_at: now_ts.clone(),
+            issuer_ca_id: .Some(signing_id),
+        }
+        match try homelab_obs_store.insert_cert(crec.clone()) {
+            .Ok(_) => ()
+            .Err(.Conflict) => return api_error(409u16, "conflict", "certificate already registered")
+            .Err(_) => return api_error(500u16, "store_error", "failed to insert certificate")
+        }
+        if body.revoke_previous {
+            revoke_cert_ids(previous_active, now_ts, "rotated")
+        }
+        audit_admin_mutation(state, ctx, "admin:certs:rotate", .Some(crec.cert_id.clone()), "ok")
+        return api_json_response(200u16, IssueCertResponse {
+            cert: crec,
+            cert_pem: .Some(signed.cert_pem),
+            chain_pem: .Some(signed.chain_pem),
+        })
+    }
+
+    if body.cert_pem is .Some(pem) {
+        let meta = match try homelab_obs_pki.inspect_cert_pem(pem) {
+            .Ok(m) => move m
+            .Err(homelab_obs_pki.PkiError { message }) => return api_error(422u16, "invalid_cert", message)
+        }
+        if meta.is_ca || !meta.has_client_auth_eku {
+            return api_error(422u16, "invalid_cert", "certificate must be a leaf clientAuth certificate")
+        }
+        let cert_id = new_cert_id(p.id.clone())
+        let crec = homelab_obs_store.CertRecord {
+            cert_id,
+            principal_id: p.id.clone(),
+            serial_hex: meta.serial_hex,
+            sha256_hex: meta.sha256_hex,
+            subject_dn: meta.subject_dn,
+            san_uri: meta.san_uri,
+            not_before: meta.not_before,
+            not_after: meta.not_after,
+            status: "active",
+            created_at: now_ts.clone(),
+            issuer_ca_id: .None,
+        }
+        match try homelab_obs_store.insert_cert(crec.clone()) {
+            .Ok(_) => ()
+            .Err(.Conflict) => return api_error(409u16, "conflict", "certificate already registered")
+            .Err(_) => return api_error(500u16, "store_error", "failed to insert certificate")
+        }
+        if body.revoke_previous {
+            revoke_cert_ids(previous_active, now_ts, "rotated")
+        }
+        audit_admin_mutation(state, ctx, "admin:certs:rotate", .Some(crec.cert_id.clone()), "ok")
+        return api_json_response(200u16, IssueCertResponse {
+            cert: crec,
+            cert_pem: .Some(pem),
+            chain_pem: .None,
+        })
+    }
+
+    api_error(422u16, "invalid_request", "csr_pem, cert_pem, or password is required")
 }
 
 pub fn api_clients_revoke_cert(
@@ -1425,6 +1871,18 @@ pub fn api_upstreams_inspect(
     for i in 0..drifted_tools.len() {
         std.sys.Stdio.eprintln("homelab-obs-gateway: upstream '$name' tool '${drifted_tools[i]}' schema drifted; allowlist reset")
     }
+    let drift_msg: str = if drifted_tools.is_empty() {
+        ""
+    } else {
+        std.text.join(drifted_tools.clone(), ", ")
+    }
+    std.sync.Shared.with_mutex(state.schema_drift_warnings, |mut m: Map<str, str>| -> () {
+        if drift_msg.is_empty() {
+            let _ = m.remove(name.clone())
+        } else {
+            m.insert(name.clone(), drift_msg.clone())
+        }
+    })
     audit_admin_mutation(state, ctx, "admin:upstreams:inspect", .Some(name), "ok")
     api_json_response(200u16, InspectUpstreamResponse {
         tools: discovered,
@@ -1943,6 +2401,83 @@ pub fn api_iam_groups_delete(
     api_json_response(200u16, OkResponse { ok: true })
 }
 
+/// Resolve tool names currently allowed for a principal from its effective role policies.
+pub fn allowed_tools_for_principal(principal_id: str) -> Vec<str> needs { sql.Db, sql.sqlite.Sqlite } {
+    let .Some((principal, roles)) = load_principal_and_roles(principal_id) else {
+        return []
+    }
+    let obs_cfg = match try homelab_obs_store.export_obs_config() {
+        .Ok(c) => move c
+        .Err(_) => return []
+    }
+    let catalog = match try homelab_obs_core.build_catalog(obs_cfg.clone()) {
+        .Ok(c) => move c
+        .Err(_) => return []
+    }
+    let db_tools = (try homelab_obs_store.list_tools()).ok() ?? []
+    let tools = catalog.tools()
+    let out: Vec<str> = []
+    for j in 0..tools.len() {
+        let tname = tools[j].name.clone()
+        let cls = if homelab_obs_core.is_reserved_builtin_tool(tname.clone()) {
+            homelab_obs_core.ToolAccessClass.ReadOnly
+        } else {
+            let found = homelab_obs_core.ToolAccessClass.Mutating
+            match homelab_obs_core.split_upstream_tool(tname.clone()) {
+                .Some((u_id, sub)) => {
+                    for k in 0..db_tools.len() {
+                        if db_tools[k].upstream_id == u_id && db_tools[k].tool_name == sub {
+                            found = if db_tools[k].access_class == "read_only" { .ReadOnly } else { .Mutating }
+                            break
+                        }
+                    }
+                }
+                .None => ()
+            }
+            found
+        }
+        let dec = homelab_obs_core.evaluate_policy(
+            principal,
+            roles,
+            homelab_obs_core.AuthzRequest {
+                plane: .Mcp,
+                action: "tool:$tname",
+                access_class: cls,
+                target: .None,
+            },
+            obs_cfg.max_output_bytes,
+            20,
+        )
+        match dec {
+            .Allow { .. } => out.push(tname),
+            .Deny { .. } => ()
+        }
+    }
+    // Include literal (non-wildcard) tool:* allow grants even when the tool is not currently
+    // configured, so effective role grants remain visible in the admin console.
+    for i in 0..roles.len() {
+        for j in 0..roles[i].allows.len() {
+            let action = roles[i].allows[j].action.clone()
+            if action.starts_with("tool:") {
+                let name = action[5..action.len()].clone()
+                if !name.is_empty() && !name.contains("*") {
+                    let exists = false
+                    for k in 0..out.len() {
+                        if out[k] == name {
+                            exists = true
+                            break
+                        }
+                    }
+                    if !exists {
+                        out.push(move name)
+                    }
+                }
+            }
+        }
+    }
+    move out
+}
+
 pub fn compute_iam_matrix() -> Vec<IamMatrixEntryDto> needs { sql.Db, sql.sqlite.Sqlite } {
     let obs_cfg = match try homelab_obs_store.export_obs_config() {
         .Ok(c) => move c
@@ -2029,7 +2564,7 @@ pub fn api_iam_evaluate(
     state: GatewayState,
     req: http.Request,
 ) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
-    let _ = match require_admin_api_any(state, req, ["admin:iam:read", "admin:iam:manage"], true) {
+    let _ = match require_admin_api(state, req, "admin:iam:manage", true) {
         .Ok(c) => move c
         .Err(resp) => return move resp
     }
@@ -2167,9 +2702,67 @@ pub fn api_auth_ca_get(
         .Err(resp) => return move resp
     }
     let cas = (try homelab_obs_store.list_cas()).ok() ?? []
-    let crl_ts = std.sync.Shared.with_mutex(state.crl_updated_at, |mut s: str| -> str { s.clone() })
+    let (crl_num, crl_ts) = (try homelab_obs_store.get_crl_state()).ok() ?? (1u64, "")
     api_json_response(200u16, CaSummaryResponse {
-        local_signing_enabled: state.cfg.ca_cert_path.is_some() && state.cfg.ca_key_path.is_some(),
+        local_signing_enabled: local_ca_mode_enabled(state),
+        crl_number: crl_num,
+        crl_updated_at: crl_ts,
+        cas,
+    })
+}
+
+pub fn api_auth_ca_rotate(
+    state: GatewayState,
+    req: http.Request,
+) -> http.Response needs {
+    sql.Db,
+    sql.sqlite.Sqlite,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    let ctx = match require_admin_api(state, req, "admin:auth:configure", true) {
+        .Ok(c) => move c
+        .Err(resp) => return move resp
+    }
+    let (ca_cert_path, ca_key_path, _old_signing) = match require_local_ca_context(state) {
+        .Ok(v) => v
+        .Err(resp) => return move resp
+    }
+    let suffix = match try generate_random_hex(4) {
+        .Ok(h) => move h
+        .Err(_) => return api_error(500u16, "random_failed", "failed to generate CA id")
+    }
+    let new_id = "local-ca-$suffix"
+    let cn = "homelab-obs-mcp Local CA $suffix"
+    let info = match try homelab_obs_pki.init_local_ca(cn, ca_cert_path, ca_key_path, 3650u64) {
+        .Ok(i) => move i
+        .Err(homelab_obs_pki.PkiError { message }) => return api_error(500u16, "ca_rotate_failed", message)
+    }
+    let now_ts = now_rfc3339()
+    let rec = homelab_obs_store.TrustedCaRecord {
+        id: new_id.clone(),
+        subject_dn: info.subject_dn,
+        sha256_hex: info.sha256_hex,
+        cert_pem: info.cert_pem,
+        is_signing: true,
+        active: true,
+        not_before: info.not_before,
+        not_after: info.not_after,
+        created_at: now_ts,
+    }
+    match try homelab_obs_store.upsert_ca(rec) {
+        .Ok(_) => ()
+        .Err(_) => return api_error(500u16, "store_error", "failed to register rotated CA")
+    }
+    audit_admin_mutation(state, ctx, "admin:auth:ca:rotate", .Some(new_id), "ok")
+    let cas = (try homelab_obs_store.list_cas()).ok() ?? []
+    let (crl_num, crl_ts) = (try homelab_obs_store.get_crl_state()).ok() ?? (1u64, "")
+    api_json_response(200u16, CaSummaryResponse {
+        local_signing_enabled: true,
+        crl_number: crl_num,
         crl_updated_at: crl_ts,
         cas,
     })
@@ -2225,22 +2818,36 @@ pub fn api_auth_ca_pem(
         .Err(resp) => return move resp
     }
     let cas = (try homelab_obs_store.get_active_cas()).ok() ?? []
-    let pem = if !cas.is_empty() {
-        cas[0].cert_pem.clone()
-    } else if state.cfg.ca_cert_path is .Some(p) {
-        let read_opt: Option<str> = try std.sys.Fs.read_text(p)
-        match read_opt {
-            .Some(txt) => move txt
-            .None => return api_error(404u16, "not_found", "CA certificate not found")
+    let selected: Option<homelab_obs_store.TrustedCaRecord> = .None
+    for i in 0..cas.len() {
+        if cas[i].is_signing {
+            selected = .Some(cas[i].clone())
+            break
         }
-    } else {
-        return api_error(404u16, "not_found", "no active CA configured")
+    }
+    if selected is .None && !cas.is_empty() {
+        selected = .Some(cas[0].clone())
+    }
+    let pem: str = match selected {
+        .Some(ca) => ca.cert_pem.clone()
+        .None => {
+            match state.cfg.ca_cert_path {
+                .Some(p) => {
+                    let read_opt: Option<str> = try std.sys.Fs.read_text(p)
+                    match read_opt {
+                        .Some(txt) => move txt
+                        .None => return api_error(404u16, "not_found", "CA certificate not found")
+                    }
+                }
+                .None => return api_error(404u16, "not_found", "no active CA configured")
+            }
+        }
     }
     http.Response {
         status: 200u16,
         content_type: "application/x-pem-file",
         headers: API_SECURITY_HEADERS,
-        body: http.Body.Text(move pem),
+        body: http.Body.Text(pem),
     }
 }
 
@@ -2252,11 +2859,19 @@ pub fn api_auth_crl_get(
         .Ok(c) => move c
         .Err(resp) => return move resp
     }
-    let (.Some(ca_cert), .Some(ca_key)) = (state.cfg.ca_cert_path.clone(), state.cfg.ca_key_path.clone()) else {
-        return api_error(501u16, "local_ca_disabled", "local CA key not configured for CRL generation")
+    let (ca_cert, ca_key, signing_id) = match require_local_ca_context(state) {
+        .Ok(v) => v
+        .Err(resp) => return move resp
     }
-    let revoked = (try homelab_obs_store.list_revoked_serials()).ok() ?? []
-    let num = std.sync.Shared.with_mutex(state.crl_number, |mut n: u64| -> u64 { n })
+    let revoked_recs = (try homelab_obs_store.list_revoked_certs_for_ca(signing_id)).ok() ?? []
+    let revoked: Vec<homelab_obs_pki.CrlRevokedEntry> = []
+    for i in 0..revoked_recs.len() {
+        revoked.push(homelab_obs_pki.CrlRevokedEntry {
+            serial_hex: revoked_recs[i].serial_hex.clone(),
+            revoked_at: revoked_recs[i].revoked_at.clone(),
+        })
+    }
+    let (num, _ts) = (try homelab_obs_store.get_crl_state()).ok() ?? (1u64, "")
     let crl_pem = match try homelab_obs_pki.generate_crl_pem(ca_cert, ca_key, revoked, num) {
         .Ok(p) => move p
         .Err(homelab_obs_pki.PkiError { message }) => return api_error(500u16, "crl_failed", message)
@@ -2277,19 +2892,28 @@ pub fn api_auth_crl_rotate(
         .Ok(c) => move c
         .Err(resp) => return move resp
     }
-    let (.Some(ca_cert), .Some(ca_key)) = (state.cfg.ca_cert_path.clone(), state.cfg.ca_key_path.clone()) else {
-        return api_error(501u16, "local_ca_disabled", "local CA key not configured for CRL generation")
+    let (ca_cert, ca_key, signing_id) = match require_local_ca_context(state) {
+        .Ok(v) => v
+        .Err(resp) => return move resp
     }
-    let next_num = std.sync.Shared.with_mutex(state.crl_number, |mut n: u64| -> u64 {
-        n += 1
-        n
-    })
-    let revoked = (try homelab_obs_store.list_revoked_serials()).ok() ?? []
+    let ts = now_rfc3339()
+    let next_num = match try homelab_obs_store.increment_crl_number(ts.clone()) {
+        .Ok(n) => n
+        .Err(_) => return api_error(500u16, "store_error", "failed to persist CRL number")
+    }
+    let revoked_recs = (try homelab_obs_store.list_revoked_certs_for_ca(signing_id)).ok() ?? []
+    let revoked: Vec<homelab_obs_pki.CrlRevokedEntry> = []
+    for i in 0..revoked_recs.len() {
+        revoked.push(homelab_obs_pki.CrlRevokedEntry {
+            serial_hex: revoked_recs[i].serial_hex.clone(),
+            revoked_at: revoked_recs[i].revoked_at.clone(),
+        })
+    }
     let _ = match try homelab_obs_pki.generate_crl_pem(ca_cert, ca_key, revoked, next_num) {
         .Ok(p) => move p
         .Err(homelab_obs_pki.PkiError { message }) => return api_error(500u16, "crl_failed", message)
     }
-    let ts = now_rfc3339()
+    std.sync.Shared.with_mutex(state.crl_number, |mut n: u64| -> () { n = next_num })
     std.sync.Shared.with_mutex(state.crl_updated_at, |mut s: str| -> () { s = ts.clone() })
     audit_admin_mutation(state, ctx, "admin:auth:crl:rotate", .Some("crl#$next_num"), "ok")
     api_json_response(200u16, OkResponse { ok: true })
@@ -2351,13 +2975,76 @@ pub fn api_audit_stream(
     if !validate_sec_fetch_same_origin_if_present(req) {
         return api_error(403u16, "cross_origin_denied", "Sec-Fetch-Site must be same-origin")
     }
-    // Phase 1: fixed 25-row snapshot (not a live stream). Kept as text/event-stream
-    // so the UI can poll/refresh without protocol changes when live streaming lands.
-    let rows = (try homelab_obs_store.list_audit_events(homelab_obs_store.AuditFilter { limit: 25 })).ok() ?? []
+    let q = parse_query_pairs(req)
+    let client_q = http.Form.get_cloned(q.view_of(), "client")
+    let tool_q = http.Form.get_cloned(q.view_of(), "tool")
+    let decision_q = http.Form.get_cloned(q.view_of(), "decision")
+    let last_event_id: u64 = match request_single_header(req, "Last-Event-ID") {
+        .Ok(.Some(raw)) => {
+            let parsed_opt: Option<u64> = try {
+                .Some(std.num.parse_u64(raw.trim())?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            parsed_opt ?? 0u64
+        }
+        _ => 0u64
+    }
+    let principals = (try homelab_obs_store.list_principals()).ok() ?? []
+    let db_rows = (try homelab_obs_store.list_audit_events(homelab_obs_store.AuditFilter { limit: 1000 })).ok() ?? []
+    let matched: Vec<homelab_obs_store.AuditRecord> = []
+    for i in 0..db_rows.len() {
+        let r = db_rows[i].clone()
+        if r.seq <= last_event_id {
+            continue
+        }
+        if client_q is .Some(cf) {
+            let cf_trim = cf.trim()
+            if !cf_trim.is_empty() {
+                let ok_client = false
+                if r.principal_id is .Some(pid) {
+                    if pid.contains(cf_trim) {
+                        ok_client = true
+                    }
+                    for j in 0..principals.len() {
+                        if principals[j].id == pid && principals[j].display_name.contains(cf_trim) {
+                            ok_client = true
+                            break
+                        }
+                    }
+                }
+                if !ok_client {
+                    continue
+                }
+            }
+        }
+        if tool_q is .Some(tf) {
+            let tf_trim = tf.trim()
+            if !tf_trim.is_empty() && !r.action.contains(tf_trim) {
+                continue
+            }
+        }
+        if decision_q is .Some(df) {
+            let df_trim = df.trim()
+            if !df_trim.is_empty() {
+                if df_trim == "error" {
+                    if r.decision != "error" && r.outcome != "error" {
+                        continue
+                    }
+                } else if r.decision != df_trim {
+                    continue
+                }
+            }
+        }
+        matched.push(move r)
+    }
     let buf = std.bytes.Bytes.new()
-    buf.push_str("event: snapshot\nretry: 5000\n\n")
-    for i in 0..rows.len() {
-        let r = rows[i]
+    buf.push_str("retry: 3000\n\n")
+    let idx = matched.len()
+    while idx > 0 {
+        idx -= 1
+        let r = matched[idx].clone()
         let client_name = match r.principal_id {
             .Some(p) => p.clone()
             .None => "anonymous"
@@ -2382,6 +3069,7 @@ pub fn api_audit_stream(
             tool_name: r.action.clone(),
             upstream: r.plane.clone(),
             decision: r.decision.clone(),
+            outcome: r.outcome.clone(),
             duration_ms: r.duration_ms,
             summary,
             redacted_payload,
