@@ -640,7 +640,7 @@ priv fn spawn_supervised_slot(
             return .Err(homelab_obs_core.ProbeError { message: "failed to spawn upstream: $kind" })
         }
     }
-    let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"homelab-obs-gateway\",\"version\":\"0.0.2a\"}}}"
+    let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"homelab-obs-gateway\",\"version\":\"0.0.3a\"}}}"
     let notif = r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#
     let payload = "${init}\n${notif}\n"
     let payload_bytes = std.bytes.of_str(payload)
@@ -942,7 +942,7 @@ pub fn inspect_stdio_upstream(
         .Ok(a) => move a
         .Err(_) => fail GatewayError { message: "invalid upstream args_json" }
     }
-    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"homelab-obs-gateway","version":"0.0.2a"}}}"#
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"homelab-obs-gateway","version":"0.0.3a"}}}"#
     let notif = r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#
     let list_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#
     let envelope = "$init\n$notif\n$list_req\n"
@@ -1413,10 +1413,10 @@ pub fn handle_mcp_post(
     if !validate_host_header(req, state.cfg.allowed_hosts) {
         return mcp_json_response(403u16, r#"{"error":"disallowed_host"}"#)
     }
-    if !validate_mcp_origin(req, state.cfg.allowed_origins) {
+    if !validate_mcp_origin(req, state.cfg) {
         return mcp_json_response(403u16, r#"{"error":"disallowed_origin"}"#)
     }
-    if !validate_sec_fetch_same_origin_if_present(req) {
+    if !validate_sec_fetch_same_origin_if_present(req, state.cfg.disable_origin_checks) {
         return mcp_json_response(403u16, r#"{"error":"disallowed_sec_fetch_site"}"#)
     }
     match request_single_header(req, "Mcp-Protocol-Version") {

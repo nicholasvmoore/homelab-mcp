@@ -3236,7 +3236,7 @@ pub fn api_audit_stream(
         .Ok(c) => move c
         .Err(resp) => return move resp
     }
-    if !validate_sec_fetch_same_origin_if_present(req) {
+    if !validate_sec_fetch_same_origin_if_present(req, state.cfg.disable_origin_checks) {
         return api_error(403u16, "cross_origin_denied", "Sec-Fetch-Site must be same-origin")
     }
     let q = parse_query_pairs(req)
@@ -3358,7 +3358,7 @@ pub fn api_config_export(
         .Ok(c) => move c
         .Err(resp) => return move resp
     }
-    if !validate_sec_fetch_same_origin_if_present(req) {
+    if !validate_sec_fetch_same_origin_if_present(req, state.cfg.disable_origin_checks) {
         return api_error(403u16, "cross_origin_denied", "Sec-Fetch-Site must be same-origin")
     }
     let cfg = match try homelab_obs_store.export_obs_config() {

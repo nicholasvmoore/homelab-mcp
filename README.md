@@ -48,7 +48,7 @@ The single `homelab-mcp` binary also includes local administration, PKI, IAM, an
 
 See [ops/DEPLOYMENT.md](ops/DEPLOYMENT.md) for the single-binary release build, hardened `systemd` unit ([ops/homelab-mcp.service](ops/homelab-mcp.service)), Caddy mTLS split-vhost configuration ([ops/Caddyfile.example](ops/Caddyfile.example)), and backup/restore steps.
 
-### Gateway config (v0.0.2a)
+### Gateway config (v0.0.3a)
 
 `serve` reads a `GatewayConfig` JSON file (see [config.gateway.example.json](config.gateway.example.json)):
 
@@ -59,6 +59,7 @@ See [ops/DEPLOYMENT.md](ops/DEPLOYMENT.md) for the single-binary release build, 
 - `allowed_origins` / `allowed_hosts`: strict Origin/Host allowlists.
 - `admin_ui_enabled`: serves the embedded Style G UI when `true`.
 - `allow_command_mutations`: optional config lock; `false` forces command-mutating operations OFF regardless of the SQLite `gateway_settings.allow_command_mutations` value.
+- `disable_origin_checks`: lab escape hatch (default `false`); when `true`, skips Origin/Sec-Fetch-Site cross-origin checks on admin UI/API/MCP routes. Host allowlist, session auth, and CSRF token checks still apply.
 
 Canonical admin actions are `admin:clients:manage`, `admin:certs:issue`, `admin:certs:revoke`, `admin:upstreams:manage`, `admin:iam:manage`, `admin:audit:read`, and `admin:auth:configure`; read-only GETs also accept `admin:<resource>:read`, and `admin:*` / `admin:<resource>:*` wildcards remain supported.
 

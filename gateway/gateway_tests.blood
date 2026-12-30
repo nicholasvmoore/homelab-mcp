@@ -43,7 +43,8 @@ priv fn test_gateway_config(ca_cert: Option<str>, ca_key: Option<str>) -> Gatewa
         allowed_hosts: ["127.0.0.1", "localhost", "local"],
         admin_ui_enabled: true,
         max_body_bytes: 262_144,
-        version: "0.0.2a",
+        version: "0.0.3a",
+        disable_origin_checks: false,
     }
 }
 
@@ -225,7 +226,7 @@ test "gateway: health, oauth metadata, and GET /mcp 405" {
             assert h.status == 200u16
             let h_body = h.text()?
             assert h_body.contains("\"status\":\"ok\"")
-            assert h_body.contains("\"version\":\"0.0.2a\"")
+            assert h_body.contains("\"version\":\"0.0.3a\"")
 
             let mget = http.Call.execute(http.ClientRequest.get("http://127.0.0.1/mcp"))?
             assert mget.status == 405u16
@@ -665,7 +666,7 @@ test "gateway: /api/v1 login cookie, CSRF enforcement, IAM evaluate, and machine
             )?
             assert ov.status == 200u16
             let ov_txt = ov.text()?
-            assert ov_txt.contains("\"version\":\"0.0.2a\"")
+            assert ov_txt.contains("\"version\":\"0.0.3a\"")
 
             // 4. Mutating POST WITHOUT X-CSRF-Token -> 403
             let no_csrf = http.Call.execute(
@@ -2708,6 +2709,63 @@ test "gateway: strict Origin scheme/host/port, Sec-Fetch-Site, and mismatched CS
                     .with_json_body(r#"{"username":"originadmin","password":"OriginPass#2026"}"#),
             )?
             assert login_cross.status == 403u16
+        }
+    }
+}
+
+test "gateway: disable_origin_checks skips Origin and Sec-Fetch-Site checks while keeping CSRF" {
+    provide {
+        std.sys.Host,
+        TestProbeRunner,
+        TestUpstreamRunner,
+        sql.sqlite.MemoryWith(sql.sqlite.MemoryOptions { migrations: homelab_obs_store.migrations() }),
+    } {
+        seed_admin_user("laborigin", "LabOriginPass#2026")?
+        let cfg = test_gateway_config(.None, .None)
+        cfg.disable_origin_checks = true
+        let state = GatewayState.new(cfg, TEST_PROXY_SECRET)?
+        defer GatewayState.release(move state)
+        provide { GatewayApp(state), http.Call.Loopback } {
+            let login = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/auth/login")
+                    .with_header("Origin", "https://evil.example.net")?
+                    .with_header("Sec-Fetch-Site", "cross-site")?
+                    .with_json_body(r#"{"username":"laborigin","password":"LabOriginPass#2026"}"#),
+            )?
+            assert login.status == 200u16
+            let cookie = "${SESSION_COOKIE_NAME}=${extract_cookie_token(login.header("Set-Cookie") ?? "")}"
+            let csrf = login.json<LoginResponse>()?.csrf_token
+            let body = r#"{"name":"lab-dns","ip":"198.51.100.77"}"#
+
+            // Cross-origin mutation with a valid CSRF token succeeds.
+            let ok = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/modules/resolvers")
+                    .with_header("Cookie", cookie.clone())?
+                    .with_header("X-CSRF-Token", csrf.clone())?
+                    .with_header("Origin", "https://evil.example.net")?
+                    .with_header("Sec-Fetch-Site", "cross-site")?
+                    .with_json_body(body),
+            )?
+            assert ok.status == 200u16
+
+            // Missing CSRF token is still rejected.
+            let no_csrf = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1/api/v1/modules/resolvers")
+                    .with_header("Cookie", cookie.clone())?
+                    .with_header("Origin", "https://evil.example.net")?
+                    .with_header("Sec-Fetch-Site", "cross-site")?
+                    .with_json_body(r#"{"name":"lab-dns2","ip":"198.51.100.78"}"#),
+            )?
+            assert no_csrf.status == 403u16
+            assert homelab_obs_store.list_resolvers()?.len() == 1u64
+
+            // Sensitive GETs also skip the Sec-Fetch-Site guard.
+            let exp = http.Call.execute(
+                http.ClientRequest.get("http://127.0.0.1/api/v1/config/export")
+                    .with_header("Cookie", cookie.clone())?
+                    .with_header("Sec-Fetch-Site", "cross-site")?,
+            )?
+            assert exp.status == 200u16
         }
     }
 }

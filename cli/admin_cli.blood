@@ -1,7 +1,7 @@
 namespace homelab_obs_mcp
 
 pub const CLI_NAME: str = "homelab-mcp"
-pub const CLI_VERSION: str = "0.0.2a"
+pub const CLI_VERSION: str = "0.0.3a"
 
 priv const OPENSSL_BIN: str = "/usr/bin/openssl"
 priv const CRYPT_SALT_ALPHABET: str = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"

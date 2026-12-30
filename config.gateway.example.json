@@ -8,6 +8,7 @@
   "allowed_hosts": ["admin-mcp.example.internal", "mcp.example.internal", "127.0.0.1", "localhost"],
   "admin_ui_enabled": true,
   "allow_command_mutations": true,
+  "disable_origin_checks": false,
   "max_body_bytes": 262144,
-  "version": "0.0.2a"
+  "version": "0.0.3a"
 }
