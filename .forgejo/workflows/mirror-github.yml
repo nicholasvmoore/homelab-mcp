@@ -1,0 +1,60 @@
+name: Mirror to GitHub
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror-github
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    name: Push SHA-1 mirror to GitHub
+    runs-on: workspace
+    timeout-minutes: 15
+    steps:
+      - name: Convert SHA-256 refs and push to GitHub
+        shell: bash
+        env:
+          SERVER_URL: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          MIRROR_REPO: ${{ vars.MIRROR_GITHUB_REPO }}
+          MIRROR_KEY: ${{ secrets.MIRROR_GITHUB_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MIRROR_KEY:-}" ] || [ -z "${MIRROR_REPO:-}" ]; then
+            echo "::error::MIRROR_GITHUB_SSH_KEY and MIRROR_GITHUB_REPO must be configured"
+            exit 1
+          fi
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+          umask 077
+
+          # Mirror only the protected default branch and version tags; never
+          # publish unreviewed branches or run with a branch-controlled workflow.
+          git init --quiet --bare --object-format=sha256 "$WORK/src.git"
+          git -C "$WORK/src.git" remote add origin "${SERVER_URL}/${REPO}.git"
+          git -C "$WORK/src.git" fetch --quiet --no-tags origin \
+            '+refs/heads/master:refs/heads/master' \
+            '+refs/tags/v*:refs/tags/v*'
+
+          git init --quiet --bare --initial-branch=master "$WORK/dst.git"
+          # SHA-256 -> SHA-1 conversion changes every object ID, so tag
+          # signatures cannot verify on the mirror and are intentionally stripped.
+          (cd "$WORK/src.git" && git fast-export --all --signed-tags=strip) \
+            | (cd "$WORK/dst.git" && git fast-import --quiet)
+
+          printf '%s\n' "$MIRROR_KEY" > "$WORK/deploy_key"
+          # Pin GitHub's published SSH host key from https://api.github.com/meta.
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$WORK/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $WORK/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$WORK/known_hosts -o HostKeyAlgorithms=ssh-ed25519"
+          export GIT_TERMINAL_PROMPT=0
+          git -C "$WORK/dst.git" push --quiet --force --prune \
+            "git@github.com:${MIRROR_REPO}.git" \
+            'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'
+          echo "Mirrored ${REPO} to ${MIRROR_REPO}"
