@@ -1,0 +1,48 @@
+name: Mirror to GitHub
+
+on:
+  push:
+  workflow_dispatch:
+
+concurrency:
+  group: mirror-github
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    name: Push SHA-1 mirror to GitHub
+    runs-on: workspace
+    timeout-minutes: 15
+    steps:
+      - name: Convert SHA-256 refs and push to GitHub
+        shell: bash
+        env:
+          SERVER_URL: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          MIRROR_KEY: ${{ secrets.MIRROR_GITHUB_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MIRROR_KEY:-}" ]; then
+            echo "::error::MIRROR_GITHUB_SSH_KEY is not configured"
+            exit 1
+          fi
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+          umask 077
+
+          git init --quiet --bare --object-format=sha256 "$WORK/src.git"
+          git -C "$WORK/src.git" remote add origin "${SERVER_URL}/${REPO}.git"
+          git -C "$WORK/src.git" fetch --quiet --no-tags origin \
+            '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
+
+          git init --quiet --bare --initial-branch=master "$WORK/dst.git"
+          (cd "$WORK/src.git" && git fast-export --all --signed-tags=strip) \
+            | (cd "$WORK/dst.git" && git fast-import --quiet)
+
+          printf '%s\n' "$MIRROR_KEY" > "$WORK/deploy_key"
+          export GIT_SSH_COMMAND="ssh -i $WORK/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$WORK/known_hosts"
+          export GIT_TERMINAL_PROMPT=0
+          git -C "$WORK/dst.git" push --quiet --prune \
+            git@github.com:nicholasvmoore/homelab-mcp.git \
+            'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'
+          echo "Mirrored ${REPO} to nicholasvmoore/homelab-mcp"
